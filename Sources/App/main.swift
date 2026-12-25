@@ -251,9 +251,9 @@ private func runSelfTest() -> Int32 {
     check((gaitBefore == .walk || gaitBefore == .run) && fWalkPaw.state == gaitBefore && fWalkPaw.effectiveState == .pawLeft, "边走边点击叠加拍爪不打断步态 (gait=\(fWalkPaw.state), eff=\(fWalkPaw.effectiveState))")
 
     // 12. 异构 DPI 接缝偏移 Shader 补偿验证（窗口被左钳 -100pt 时猫脚底 NDC 误差 < 0.5pt）
-    let winW: CGFloat = 280
+    let winW: CGFloat = 260
     let shiftX: CGFloat = -100
-    let vs = OverlayCoordinator.compensatedViewScale(windowWidth: winW, shrinkFactor: 1.0, clampedShiftPt: CGPoint(x: shiftX, y: 0))
+    let vs = OverlayCoordinator.compensatedViewScale(windowWidth: winW, effectiveScale: 1.16, clampedShiftPt: CGPoint(x: shiftX, y: 0))
     let ndcX = -vs.z / vs.x // logicPos.x = 0 对应的 NDC X
     let footOffsetFromCenterPt = CGFloat(ndcX) * (winW * 0.5)
     check(abs(footOffsetFromCenterPt - (-shiftX)) < 0.5, "异构 DPI 接缝 Shader 补偿精确零脱离 (偏差=\(abs(footOffsetFromCenterPt - (-shiftX)))pt)")
@@ -386,16 +386,38 @@ private func runSelfTest() -> Int32 {
     let s1 = CGRect(x: 2056, y: 212, width: 2560, height: 1440)
     let winSz = CGSize(width: 260, height: 260)
     let seamCat = CGPoint(x: 2040, y: 600)
-    let p0 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, screenFrame: s0, screenScale: 2.0, otherScreens: [(s1, 1.0)])
-    let p1 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, screenFrame: s1, screenScale: 1.0, otherScreens: [(s0, 2.0)])
-    let vs0 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, shrinkFactor: 1.0, clampedShiftPt: p0.shiftPt)
-    let vs1 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, shrinkFactor: 1.0, clampedShiftPt: p1.shiftPt)
+    let p0 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, effectiveScale: 1.16, screenFrame: s0, screenScale: 2.0, otherScreens: [(s1, 1.0)])
+    let p1 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, effectiveScale: 1.16, screenFrame: s1, screenScale: 1.0, otherScreens: [(s0, 2.0)])
+    let vs0 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, effectiveScale: 1.16, clampedShiftPt: p0.shiftPt)
+    let vs1 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, effectiveScale: 1.16, clampedShiftPt: p1.shiftPt)
     let footWorldX0 = p0.origin.x + winSz.width * 0.5 + CGFloat(-vs0.z / vs0.x) * (winSz.width * 0.5)
     let footWorldX1 = p1.origin.x + winSz.width * 0.5 + CGFloat(-vs1.z / vs1.x) * (winSz.width * 0.5)
     let seamBounded = (p0.origin.x + winSz.width <= s0.maxX + 0.01) && (p1.origin.x >= s1.minX - 0.01)
     let seamErr0 = abs(footWorldX0 - seamCat.x)
     let seamErr1 = abs(footWorldX1 - seamCat.x)
     check(seamBounded && seamErr0 < 0.5 && seamErr1 < 0.5, "异构 DPI 双屏接缝零重影与无缝交接通过 (bound=\(seamBounded), err0=\(String(format: "%.5f", seamErr0))pt, err1=\(String(format: "%.5f", seamErr1))pt)")
+
+    // 19. 50% / 100% / 150% 缩放精度与 PreviewActionSequencer 不相邻重复随机轮播验证
+    var scaleErrMax: CGFloat = 0
+    for sc in [Float(0.5), 1.0, 1.5] {
+        let side = max(160.0, (OverlayCoordinator.baseWindowSize * CGFloat(sc / 1.16)).rounded(.up))
+        let sz = CGSize(width: side, height: side)
+        let cat = CGPoint(x: 500, y: 600)
+        let res = OverlayCoordinator.clampedWindowOrigin(catPos: cat, windowSize: sz, effectiveScale: sc, screenFrame: s0, screenScale: 2.0, otherScreens: [])
+        let cvs = OverlayCoordinator.compensatedViewScale(windowWidth: side, effectiveScale: sc, clampedShiftPt: res.shiftPt)
+        let fx = res.origin.x + side * 0.5 + CGFloat(-cvs.z / cvs.x) * (side * 0.5)
+        let err = abs(fx - cat.x)
+        if err > scaleErrMax { scaleErrMax = err }
+    }
+    let seq = PreviewActionSequencer()
+    var prevClip = seq.currentClip
+    var seqOk = true
+    for _ in 0..<20 {
+        let next = seq.advanceToNext()
+        if next == prevClip { seqOk = false }
+        prevClip = next
+    }
+    check(scaleErrMax < 0.01 && seqOk, "50%-150% 缩放零误差与预览随机动作不重复通过 (err=\(String(format: "%.5f", scaleErrMax))pt, seqOk=\(seqOk))")
 
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0

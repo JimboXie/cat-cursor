@@ -73,12 +73,12 @@ final class OverlayCoordinator: NSObject {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
     }
 
-    /// 供自检验证 Shader 接缝偏移补偿数学公式
-    static func compensatedViewScale(windowWidth: CGFloat, shrinkFactor: Float, clampedShiftPt: CGPoint) -> V4 {
-        let halfLogic = baseViewHalfLogic / max(0.35, shrinkFactor)
-        let effPxPerLogic = Float(windowWidth) / (halfLogic * 2.0)
-        let compX = Float(clampedShiftPt.x) / effPxPerLogic
-        let compY = (baseCenterOffsetY / max(0.35, shrinkFactor)) - Float(clampedShiftPt.y) / effPxPerLogic
+    /// 供自检验证 Shader 接缝偏移补偿数学公式（与 clampedWindowOrigin 精确互逆，50%~150% 全程零误差）
+    static func compensatedViewScale(windowWidth: CGFloat, effectiveScale: Float, clampedShiftPt: CGPoint) -> V4 {
+        let eff = max(0.30, effectiveScale)
+        let halfLogic = Float(windowWidth) / (2.0 * eff)
+        let compX = Float(clampedShiftPt.x) / eff
+        let compY = baseCenterOffsetY - Float(clampedShiftPt.y) / eff
         return V4(halfLogic, halfLogic, compX, compY)
     }
 
@@ -86,14 +86,15 @@ final class OverlayCoordinator: NSObject {
     static func clampedWindowOrigin(
         catPos: CGPoint,
         windowSize: CGSize,
+        effectiveScale: Float,
         screenFrame: CGRect,
         screenScale: CGFloat,
         otherScreens: [(frame: CGRect, scale: CGFloat)]
     ) -> (origin: CGPoint, shiftPt: CGPoint) {
-        let k = windowSize.width / CGFloat(baseViewHalfLogic * 2.0)
+        let eff = CGFloat(max(0.30, effectiveScale))
         let bs = max(1.0, screenScale)
         let rawX = catPos.x - windowSize.width * 0.5
-        let rawY = catPos.y - (windowSize.height * 0.5 + CGFloat(baseCenterOffsetY) * k)
+        let rawY = catPos.y - (windowSize.height * 0.5 + CGFloat(baseCenterOffsetY) * eff)
         var clampedX = rawX
         var clampedY = rawY
 
@@ -118,7 +119,7 @@ final class OverlayCoordinator: NSObject {
 
     private func targetWindowSize() -> CGSize {
         let s = CGFloat(Preferences.shared.scale / 1.16)
-        let side = (Self.baseWindowSize * max(0.85, s)).rounded(.up)
+        let side = max(160.0, (Self.baseWindowSize * s).rounded(.up))
         return CGSize(width: side, height: side)
     }
 
@@ -272,7 +273,16 @@ final class OverlayCoordinator: NSObject {
             }
         }
         applyPanelSize(fallbackPanel, size: sz, explicitScale: activeScreen?.backingScaleFactor ?? 2.0)
-        updateWindowOrigin(panel: activePanel, screen: activeScreen)
+        let cur = activePanel
+        updateWindowOrigin(panel: cur, screen: activeScreen)
+        if running && !screenLocked && !pausedForFullscreen && follower.typingAlpha > 0.01 {
+            renderCurrentFrame(into: cur, prefs: Preferences.shared)
+        }
+    }
+
+    func refreshCoat() {
+        guard running && !screenLocked && !pausedForFullscreen && follower.typingAlpha > 0.01 else { return }
+        renderCurrentFrame(into: activePanel, prefs: Preferences.shared)
     }
 
     func triggerDemo(_ clip: ClipId) {
@@ -396,9 +406,11 @@ final class OverlayCoordinator: NSObject {
             return
         }
         let others = cachedScreens.filter { $0 !== scr }.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
+        let effScale = Preferences.shared.scale * follower.shrinkFactor
         let res = Self.clampedWindowOrigin(
             catPos: follower.catPos,
             windowSize: sz,
+            effectiveScale: effScale,
             screenFrame: scr.frame,
             screenScale: scr.backingScaleFactor,
             otherScreens: others
@@ -413,7 +425,7 @@ final class OverlayCoordinator: NSObject {
         let effScale = prefs.scale * follower.shrinkFactor
         let viewScale = Self.compensatedViewScale(
             windowWidth: panel.frame.size.width,
-            shrinkFactor: follower.shrinkFactor,
+            effectiveScale: effScale,
             clampedShiftPt: clampedShiftPt
         )
 

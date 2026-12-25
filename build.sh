@@ -51,6 +51,7 @@ FRAMEWORKS=(
   -framework CoreAudio
   -framework AVFoundation
   -framework Carbon
+  -framework ServiceManagement
 )
 
 compile_arch() {

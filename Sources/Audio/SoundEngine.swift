@@ -1,6 +1,11 @@
 import AVFoundation
 import Foundation
 
+/// 设置页试听音效枚举（对应全部 14 段猫/共用音频）
+enum SoundPreviewKind: Equatable {
+    case meowLoud, meowSoft, pat, pats, purr, roll, sleep, rub, drop, fall
+}
+
 /// 14 段原网页音效引擎（22.05kHz 单声道懒加载、3 节点极简拓扑、空闲 1.5s pause / 10s stop 回收大缓冲）
 final class SoundEngine {
     static let shared = SoundEngine()
@@ -48,6 +53,9 @@ final class SoundEngine {
     private var meowIndex = 0
     private var activeFallPlayer: AVAudioPlayerNode?
     private var idleTimer: DispatchSourceTimer?
+    private var previewStopWork: DispatchWorkItem?
+    private var previewLoopActive = false
+    private var previewMeowCursor = 0
 
     private init() {
         loadManifest()
@@ -275,7 +283,7 @@ final class SoundEngine {
         }
 
         let anyShort = shortNodes.contains { $0.player.isPlaying }
-        if anyShort {
+        if anyShort || previewLoopActive {
             lastActivityTime = now
             return
         }
@@ -342,6 +350,8 @@ final class SoundEngine {
 
     func syncLoops(state: ClipId, coat: CoatId) {
         queue.async {
+            // 设置页试听循环音期间不被桌面猫 idle 状态掐断
+            if self.previewLoopActive { return }
             let rate = coat.config.playbackRate
             let now = ProcessInfo.processInfo.systemUptime
             if state == .purr360 {
@@ -371,8 +381,121 @@ final class SoundEngine {
         }
     }
 
+    /// 设置面板试听接口（按当前选中猫音调播放；试听音量不低于 0.4；循环音 3s 自动淡出）
+    func previewSound(_ kind: SoundPreviewKind, coat: CoatId, onFinish: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.previewStopWork?.cancel()
+            self.previewStopWork = nil
+            self.previewLoopActive = false
+
+            guard self.startEngineIfNeededLocked() else {
+                if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                return
+            }
+            self.masterMixer.outputVolume = max(0.4, Preferences.shared.volume)
+
+            let catRate = coat.config.playbackRate
+            let isLoop: Bool
+            let key: String
+            let rate: Float
+            switch kind {
+            case .meowLoud:
+                let list = ["meow1", "meow2", "meow3", "meow4"]
+                key = list[self.previewMeowCursor % list.count]
+                self.previewMeowCursor += 1
+                rate = catRate; isLoop = false
+            case .meowSoft:
+                let list = ["mew1", "mew2"]
+                key = list[self.previewMeowCursor % list.count]
+                self.previewMeowCursor += 1
+                rate = catRate; isLoop = false
+            case .pat:  key = "pat";  rate = 1.0;     isLoop = false
+            case .pats: key = "pats"; rate = 1.0;     isLoop = false
+            case .rub:  key = "rub";  rate = 1.0;     isLoop = false
+            case .drop: key = "drop"; rate = 1.0;     isLoop = false
+            case .fall: key = "fall"; rate = 1.0;     isLoop = false
+            case .purr: key = "purr"; rate = catRate; isLoop = true
+            case .roll: key = "roll"; rate = 1.0;     isLoop = true
+            case .sleep: key = "sleep"; rate = catRate; isLoop = true
+            }
+
+            if isLoop {
+                guard let buf = self.loadLoopBufferLocked(key) else {
+                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                    return
+                }
+                self.loopPlayer.stop()
+                self.loopVarispeed.rate = max(0.5, min(2.0, rate))
+                self.loopPlayer.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+                self.loopPlayer.volume = 0.01
+                self.loopCurrentGain = 0.01
+                self.loopTargetGain = 1.0
+                self.loopFadeSpeed = 1.0 / 0.18
+                self.activeLoopKey = key
+                self.loopPlaying = true
+                self.previewLoopActive = true
+                self.loopPlayer.play()
+                self.lastActivityTime = ProcessInfo.processInfo.systemUptime
+
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.previewLoopActive = false
+                    self.previewStopWork = nil
+                    self.setLoopLocked(nil, fadeOut: 0.35)
+                    self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                }
+                self.previewStopWork = work
+                self.queue.asyncAfter(deadline: .now() + 3.0, execute: work)
+            } else {
+                guard let buf = self.loadBufferLocked(key) else {
+                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                    return
+                }
+                let slot = self.shortNodes[self.shortIdx]
+                self.shortIdx = (self.shortIdx + 1) % self.shortNodes.count
+                slot.player.stop()
+                slot.speed.rate = max(0.5, min(2.0, rate))
+                slot.player.volume = 1.0
+                slot.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+                slot.player.play()
+                self.lastActivityTime = ProcessInfo.processInfo.systemUptime
+
+                let delay = max(0.35, min(1.8, Double(buf.frameLength) / buf.format.sampleRate / Double(max(0.5, rate))))
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.previewStopWork = nil
+                    self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                }
+                self.previewStopWork = work
+                self.queue.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        }
+    }
+
+    func stopPreview() {
+        queue.async {
+            self.previewStopWork?.cancel()
+            self.previewStopWork = nil
+            if self.previewLoopActive {
+                self.previewLoopActive = false
+                self.loopPlayer.stop()
+                self.loopPlaying = false
+                self.activeLoopKey = nil
+                self.loopTargetGain = 0
+            }
+            for n in self.shortNodes { n.player.stop() }
+            self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+        }
+    }
+
     func stopAll() {
         queue.sync {
+            previewStopWork?.cancel()
+            previewStopWork = nil
+            previewLoopActive = false
             loopPlayer.stop()
             loopPlaying = false
             activeLoopKey = nil

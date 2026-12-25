@@ -146,6 +146,10 @@ final class InputMonitor {
             monitors.append(g)
         }
         if let l = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { ev in
+            // 设置面板等普通层级窗口内的滚轮操作不触发桌面猫咪翻滚
+            if let win = ev.window, win.level.rawValue < 2000 {
+                return ev
+            }
             onScroll(ev)
             return ev
         }) {

@@ -43,9 +43,9 @@ final class Preferences {
         didSet { defaults.set(CatMath.clamp(volume, 0.0, 1.0), forKey: Key.volume) }
     }
 
-    /// 默认缩放 1.16（对齐原网页桌面端）
+    /// 默认缩放 1.16（116%），支持滑块/滚轮调节 50% ~ 150%
     var scale: Float {
-        didSet { defaults.set(CatMath.clamp(scale, 0.6, 2.2), forKey: Key.scale) }
+        didSet { defaults.set(CatMath.clamp(scale, 0.5, 1.5), forKey: Key.scale) }
     }
 
     /// 前台全屏应用/视频时自动 0Hz 暂停（默认关闭）
@@ -64,7 +64,7 @@ final class Preferences {
         hideTyping = defaults.object(forKey: Key.hideTyping) as? Bool ?? true
         soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
         volume = defaults.object(forKey: Key.volume) as? Float ?? 0.8
-        scale = defaults.object(forKey: Key.scale) as? Float ?? 1.16
+        scale = CatMath.clamp(defaults.object(forKey: Key.scale) as? Float ?? 1.16, 0.5, 1.5)
         pauseInFullscreen = defaults.object(forKey: Key.pauseInFullscreen) as? Bool ?? false
     }
 }
