@@ -59,67 +59,27 @@ final class InputMonitor {
 
     private var prevMouseCounts: [UInt32] = [0, 0, 0]
     private var prevKeyCount: UInt32 = 0
-    /// 双向计数配对合并器：把低延迟 NSEvent 推送与保底 CGEventSource 计数器合并为严格 1:1 点击流。
-    /// 无论 NSEvent 先到、counter 先到还是同帧到达，单次物理点击都严格输出 1 次。
-    struct ClickMerger {
-        /// 正值：NSEvent 已先发出，等待后续 counter 抵消；负值：counter 已先发出，等待后续 NSEvent 抵消
-        var balance: Int = 0
-        var lastBalanceTime: CFTimeInterval = -10
+    /// 单键事件去重器：按 ev.eventNumber 过滤 Global/Local 双监听对同一点击的重复回调
+    struct EventDeduplicator {
         var lastEventNumber: Int = Int.min
 
-        mutating func acceptEvent(eventNumber: Int) -> Bool {
+        mutating func accept(eventNumber: Int) -> Bool {
             if eventNumber != 0 && eventNumber == lastEventNumber {
                 return false
             }
             lastEventNumber = eventNumber
             return true
         }
-
-        mutating func ingest(eventDelta: Int, counterDelta: Int, now: CFTimeInterval, windowSec: CFTimeInterval = 0.20) -> Int {
-            if balance != 0 && (now - lastBalanceTime) > windowSec {
-                balance = 0
-            }
-            var emitted = 0
-
-            if eventDelta > 0 {
-                if balance < 0 {
-                    let paired = min(eventDelta, -balance)
-                    balance += paired
-                    let fresh = eventDelta - paired
-                    if fresh > 0 {
-                        emitted += fresh
-                        balance += fresh
-                        lastBalanceTime = now
-                    }
-                } else {
-                    emitted += eventDelta
-                    balance += eventDelta
-                    lastBalanceTime = now
-                }
-            }
-
-            if counterDelta > 0 {
-                if balance > 0 {
-                    let paired = min(counterDelta, balance)
-                    balance -= paired
-                    let fresh = counterDelta - paired
-                    if fresh > 0 {
-                        emitted += fresh
-                        balance -= fresh
-                        lastBalanceTime = now
-                    }
-                } else {
-                    emitted += counterDelta
-                    balance -= counterDelta
-                    lastBalanceTime = now
-                }
-            }
-
-            return emitted
-        }
     }
 
-    private var clickMergers: [ClickMerger] = [ClickMerger(), ClickMerger(), ClickMerger()]
+    /// 当全局 NSEvent 鼠标监听已就绪时，独占采用零延迟事件通道，彻底屏蔽存在 >200ms 延迟的 CGEventSource counter；
+    /// 仅在全局监听返回 nil 时降级使用 counter 差值兜底。
+    static func resolveClickCount(hasGlobalMonitor: Bool, eventClicks: Int, counterDelta: Int) -> Int {
+        hasGlobalMonitor ? eventClicks : counterDelta
+    }
+
+    private var eventDedup: [EventDeduplicator] = [EventDeduplicator(), EventDeduplicator(), EventDeduplicator()]
+    private var hasGlobalClickMonitor = false
     private var eventClicks: [Int] = [0, 0, 0]
     private var pendingScroll: Float = 0
     private var lastMoveWakeTime: CFTimeInterval = 0
@@ -143,8 +103,9 @@ final class InputMonitor {
         started = true
         prevMouseCounts = readMouseCounts()
         prevKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
-        clickMergers = [ClickMerger(), ClickMerger(), ClickMerger()]
+        eventDedup = [EventDeduplicator(), EventDeduplicator(), EventDeduplicator()]
         eventClicks = [0, 0, 0]
+        hasGlobalClickMonitor = false
         pendingScroll = 0
 
         os_unfair_lock_lock(&stateLock)
@@ -191,7 +152,7 @@ final class InputMonitor {
                 self.notifyUrgent(isClick: false)
                 return
             }
-            guard self.clickMergers[idx].acceptEvent(eventNumber: ev.eventNumber) else {
+            guard self.eventDedup[idx].accept(eventNumber: ev.eventNumber) else {
                 if self.traceClicks {
                     print(String(format: "[click-ev] btn=%d num=%ld DUP ignored", idx, ev.eventNumber))
                 }
@@ -199,12 +160,12 @@ final class InputMonitor {
             }
             self.eventClicks[idx] += 1
             if self.traceClicks {
-                let c = self.readMouseCounts()[idx]
-                print(String(format: "[click-ev] btn=%d num=%ld cnt=%u prev=%u bal=%d", idx, ev.eventNumber, c, self.prevMouseCounts[idx], self.clickMergers[idx].balance))
+                print(String(format: "[click-ev] btn=%d num=%ld", idx, ev.eventNumber))
             }
             self.notifyUrgent(isClick: true)
         }
         if let gm = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: onMouse) {
+            hasGlobalClickMonitor = true
             monitors.append(gm)
         }
         if let lm = NSEvent.addLocalMonitorForEvents(matching: clickMask, handler: { ev in
@@ -239,6 +200,7 @@ final class InputMonitor {
     func stop() {
         guard started else { return }
         started = false
+        hasGlobalClickMonitor = false
         pollTimer?.cancel()
         pollTimer = nil
         for m in monitors { NSEvent.removeMonitor(m) }
@@ -280,21 +242,24 @@ final class InputMonitor {
         s.rightHeld = (buttons & 2) != 0
         s.otherHeld = (buttons & 4) != 0
 
-        // 双向计数配对合并（prevMouseCounts 仅在此处推进，与 ClickMerger 增量严格守恒）
-        let now = CACurrentMediaTime()
-        let mc = readMouseCounts()
+        // 全局 NSEvent 监听就绪时独占点击通道（省掉每秒 ~360 次 IPC 并彻底避免延迟 >200ms 的 counter 误触发）
         var emitted = [0, 0, 0]
-        for i in 0..<3 {
-            let raw = mc[i] &- prevMouseCounts[i]
-            let cDelta = raw <= 16 ? Int(raw) : 0
-            let eDelta = eventClicks[i]
-            let out = clickMergers[i].ingest(eventDelta: eDelta, counterDelta: cDelta, now: now)
-            emitted[i] = out
-            if traceClicks && (eDelta > 0 || cDelta > 0 || out > 0) {
-                print(String(format: "[click-sample] btn=%d ev=%d cnt=%d -> out=%d bal=%d", i, eDelta, cDelta, out, clickMergers[i].balance))
+        if hasGlobalClickMonitor {
+            for i in 0..<3 {
+                emitted[i] = Self.resolveClickCount(hasGlobalMonitor: true, eventClicks: eventClicks[i], counterDelta: 0)
             }
+        } else {
+            let mc = readMouseCounts()
+            for i in 0..<3 {
+                let raw = mc[i] &- prevMouseCounts[i]
+                let cDelta = raw <= 16 ? Int(raw) : 0
+                emitted[i] = Self.resolveClickCount(hasGlobalMonitor: false, eventClicks: eventClicks[i], counterDelta: cDelta)
+            }
+            prevMouseCounts = mc
         }
-        prevMouseCounts = mc
+        if traceClicks && (emitted[0] > 0 || emitted[1] > 0 || emitted[2] > 0) {
+            print(String(format: "[click-sample] global=%d out=[%d,%d,%d]", hasGlobalClickMonitor ? 1 : 0, emitted[0], emitted[1], emitted[2]))
+        }
         eventClicks = [0, 0, 0]
         s.leftClicks = emitted[0]
         s.rightClicks = emitted[1]

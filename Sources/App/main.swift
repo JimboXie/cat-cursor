@@ -258,30 +258,14 @@ private func runSelfTest() -> Int32 {
     let footOffsetFromCenterPt = CGFloat(ndcX) * (winW * 0.5)
     check(abs(footOffsetFromCenterPt - (-shiftX)) < 0.5, "异构 DPI 接缝 Shader 补偿精确零脱离 (偏差=\(abs(footOffsetFromCenterPt - (-shiftX)))pt)")
 
-    // 13. 双向 ClickMerger 与 eventNumber 去重回归（覆盖 C->E / E->C / 同帧 / 连点交错 / 重复编号 / 过期兜底）
-    var merger = InputMonitor.ClickMerger()
-    let rev1 = merger.ingest(eventDelta: 0, counterDelta: 1, now: 0.0)
-    let rev2 = merger.ingest(eventDelta: 1, counterDelta: 0, now: 0.003)
-    let revOk = (rev1 == 1 && rev2 == 0 && merger.balance == 0)
-
-    let fwd1 = merger.ingest(eventDelta: 1, counterDelta: 0, now: 0.5)
-    let fwd2 = merger.ingest(eventDelta: 0, counterDelta: 1, now: 0.508)
-    let fwdOk = (fwd1 == 1 && fwd2 == 0 && merger.balance == 0)
-
-    let same = merger.ingest(eventDelta: 1, counterDelta: 1, now: 1.0)
-    let sameOk = (same == 1 && merger.balance == 0)
-
-    let dbl1 = merger.ingest(eventDelta: 0, counterDelta: 2, now: 1.5)
-    let dbl2 = merger.ingest(eventDelta: 2, counterDelta: 0, now: 1.51)
-    let dblOk = (dbl1 == 2 && dbl2 == 0 && merger.balance == 0)
-
-    let numOk = merger.acceptEvent(eventNumber: 77) && !merger.acceptEvent(eventNumber: 77) && merger.acceptEvent(eventNumber: 78)
-
-    let exp1 = merger.ingest(eventDelta: 0, counterDelta: 1, now: 2.0)
-    let exp2 = merger.ingest(eventDelta: 1, counterDelta: 0, now: 2.30)
-    let expOk = (exp1 == 1 && exp2 == 1)
-
-    check(revOk && fwdOk && sameOk && dblOk && numOk && expOk, "双向 ClickMerger + eventNumber 去重全场景通过 (rev=\(revOk), fwd=\(fwdOk), same=\(sameOk), dbl=\(dblOk), num=\(numOk), exp=\(expOk))")
+    // 13. EventDeduplicator 与独占点击通道回归（屏蔽延迟 counter、过滤重复 eventNumber、保留降级兜底）
+    var dedup = InputMonitor.EventDeduplicator()
+    let dedupOk = dedup.accept(eventNumber: 77) && !dedup.accept(eventNumber: 77) && dedup.accept(eventNumber: 78) && dedup.accept(eventNumber: 0) && dedup.accept(eventNumber: 0)
+    let monEv = InputMonitor.resolveClickCount(hasGlobalMonitor: true, eventClicks: 1, counterDelta: 0)
+    let monLagCnt = InputMonitor.resolveClickCount(hasGlobalMonitor: true, eventClicks: 0, counterDelta: 1)
+    let monFallback = InputMonitor.resolveClickCount(hasGlobalMonitor: false, eventClicks: 0, counterDelta: 1)
+    let resolveOk = (monEv == 1 && monLagCnt == 0 && monFallback == 1)
+    check(dedupOk && resolveOk, "全局 NSEvent 独占点击通道与 eventNumber 去重通过 (dedup=\(dedupOk), ev=\(monEv), lagCnt=\(monLagCnt), fb=\(monFallback))")
 
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
