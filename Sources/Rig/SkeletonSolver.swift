@@ -183,6 +183,7 @@ final class SkeletonSolver {
     var scratchBandArcLen: [Float] = []
     var scratchFaceDecals: [FaceDecalPt] = []
     private var scratchLegEndIndices: [Int] = []
+    private var scratchLegs: [SolvedLeg] = []
     private var allEllipsoidMinX: Float = 0
     private var allEllipsoidMaxX: Float = 0
     private var allEllipsoidMinY: Float = 0
@@ -210,6 +211,7 @@ final class SkeletonSolver {
         scratchBandArcLen.reserveCapacity(32)
         scratchFaceDecals.reserveCapacity(48)
         scratchLegEndIndices.reserveCapacity(4)
+        scratchLegs.reserveCapacity(4)
     }
 
     /// 完整解算一帧骨骼 + GPU SDF 图元 + 橘猫条纹/眼睛/口腔/加载圈 + 全部前后层特效顶点
@@ -544,9 +546,13 @@ final class SkeletonSolver {
         }
         rawRanges.append(RawPartRange(part: Self.partBody, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 0))
 
-        // 四肢
-        let allLegs = [legFL, legFR, legBL, legBR]
-        for (idx, leg) in allLegs.enumerated() {
+        // 四肢（复用 scratchLegs 消除每帧数组分配）
+        scratchLegs.removeAll(keepingCapacity: true)
+        scratchLegs.append(legFL)
+        scratchLegs.append(legFR)
+        scratchLegs.append(legBL)
+        scratchLegs.append(legBR)
+        for (idx, leg) in scratchLegs.enumerated() {
             let part = Self.partLegBase + idx
             let rootW = CatMath.lerpV(leg.hip, leg.front ? chestW : pelvisW, 0.22)
             startIdx = rawEllipsoids.count
@@ -839,7 +845,7 @@ final class SkeletonSolver {
                 color: stripeCol,
                 pelvisW: pelvisW, midW: midW, chestW: chestW,
                 upAmount: upAmount, spineLen: spineLen, backDir: backDir,
-                legs: allLegs, rf: rf, tailPts: tailPoints, tailRadius: tailRadius,
+                legs: scratchLegs, rf: rf, tailPts: tailPoints, tailRadius: tailRadius,
                 headPos: headPos, headAxisX: headAxisX, headAxisY: headAxisY, headAxisZ: headAxisZ,
                 skull: skull, spinnerAlpha: pose.spinner.alpha, highDetail: highDetail,
                 out: &out.stripeVertices
@@ -901,30 +907,63 @@ final class SkeletonSolver {
         )
     }
 
-    // MARK: - 3D 深度查询（整猫 + 9 部位 AABB 双级剪枝）
+    // MARK: - 3D 深度查询与零 sqrt 早退遮挡判定（整猫 + 9 部位 AABB 双级剪枝）
+
+    /// 零 sqrt 早退遮挡判定（100% 数学等价于 `depthAt(x, y, skipMask: skipMask) > threshold`）
+    func isOccluded(_ x: Float, _ y: Float, threshold: Float, skipMask: Int) -> Bool {
+        if x < allEllipsoidMinX || x > allEllipsoidMaxX || y < allEllipsoidMinY || y > allEllipsoidMaxY {
+            return false
+        }
+        return rawEllipsoids.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return false }
+            for part in 0..<9 {
+                if (skipMask >> part) & 1 != 0 { continue }
+                if x < partMinX[part] || x > partMaxX[part] || y < partMinY[part] || y > partMaxY[part] {
+                    continue
+                }
+                for idx in partIndices[part] {
+                    let e = base[idx]
+                    let dx = x - e.cx
+                    let dy = y - e.cy
+                    if dx * dx + dy * dy > e.maxBoundSq { continue }
+                    let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
+                    if a <= 0 { continue }
+                    let baseD = e.cz + e.mV * dx + e.mY * dy
+                    let need = threshold - baseD
+                    if need < 0 || a * e.dz2 > need * need {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
 
     func depthAt(_ x: Float, _ y: Float, skipMask: Int) -> Float {
         if x < allEllipsoidMinX || x > allEllipsoidMaxX || y < allEllipsoidMinY || y > allEllipsoidMaxY {
             return -1e9
         }
-        var best: Float = -1e9
-        for part in 0..<9 {
-            if (skipMask >> part) & 1 != 0 { continue }
-            if x < partMinX[part] || x > partMaxX[part] || y < partMinY[part] || y > partMaxY[part] {
-                continue
+        return rawEllipsoids.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return -1e9 }
+            var best: Float = -1e9
+            for part in 0..<9 {
+                if (skipMask >> part) & 1 != 0 { continue }
+                if x < partMinX[part] || x > partMaxX[part] || y < partMinY[part] || y > partMaxY[part] {
+                    continue
+                }
+                for idx in partIndices[part] {
+                    let e = base[idx]
+                    let dx = x - e.cx
+                    let dy = y - e.cy
+                    if dx * dx + dy * dy > e.maxBoundSq { continue }
+                    let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
+                    if a <= 0 { continue }
+                    let d = e.cz + e.mV * dx + e.mY * dy + sqrt(a * e.dz2)
+                    if d > best { best = d }
+                }
             }
-            for idx in partIndices[part] {
-                let e = rawEllipsoids[idx]
-                let dx = x - e.cx
-                let dy = y - e.cy
-                if dx * dx + dy * dy > e.maxBoundSq { continue }
-                let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
-                if a <= 0 { continue }
-                let d = e.cz + e.mV * dx + e.mY * dy + sqrt(a * e.dz2)
-                if d > best { best = d }
-            }
+            return best
         }
-        return best
     }
 
     /// 供回归测试校验 9 部位 AABB 剪枝与暴力全扫描 100% 数学等价

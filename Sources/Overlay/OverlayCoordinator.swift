@@ -31,10 +31,12 @@ final class OverlayCoordinator: NSObject {
     private var activeDisplayID: CGDirectDisplayID = 0
     private var displayLinkDisplayID: CGDirectDisplayID = 0
     private var displayLinkRebindWork: DispatchWorkItem?
+    private var inactivePanelReleaseWork: DispatchWorkItem?
     private var lastSyncLoopState: ClipId?
     private var lastSyncLoopCoat: CoatId?
     private var lastSyncSleepWithin14s = false
     private var lastAppliedPanelAlpha: CGFloat = -1
+    private var lastRenderTimestamp: CFTimeInterval = 0
 
     var activePanel: CatPanel {
         if let p = panelsByDisplay[activeDisplayID] {
@@ -161,12 +163,32 @@ final class OverlayCoordinator: NSObject {
         return CGSize(width: side, height: side)
     }
 
+    /// 软件帧率节拍门控（防止普通 60Hz 显示器忽略 CADisplayLink 低帧率请求而在深睡期持续满帧重绘）
+    static func shouldRenderFrame(now: CFTimeInterval, lastRender: CFTimeInterval, targetHz: Float, immediate: Bool) -> Bool {
+        if immediate || lastRender == 0 { return true }
+        let minInterval = (1.0 / Double(max(1.0, targetHz))) * 0.92
+        return (now - lastRender) >= minInterval
+    }
+
     private func applyPanelSize(_ panel: CatPanel, size: CGSize, explicitScale: CGFloat) {
-        if panel.frame.size != size {
-            panel.setContentSize(size)
-            panel.metalView.frame = CGRect(origin: .zero, size: size)
-        }
+        panel.applyContentSize(size)
         panel.metalView.syncBackingScale(explicitScale: explicitScale)
+    }
+
+    /// 延迟 10s 回收非活跃副屏面板 IOSurface 显存（高频切屏往返零重建卡顿，单屏稳态立省显存）
+    private func scheduleInactivePanelMemoryRelease() {
+        inactivePanelReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.running, !self.screenLocked, !self.pausedForFullscreen else { return }
+            for (id, p) in self.panelsByDisplay where id != self.activeDisplayID && p.alphaValue == 0 {
+                p.metalView.releaseDrawableMemory()
+            }
+            if self.panelsByDisplay[self.activeDisplayID] != nil, let fb = self.fallbackPanel, fb.alphaValue == 0 {
+                fb.metalView.releaseDrawableMemory()
+            }
+        }
+        inactivePanelReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: work)
     }
 
     private static func buildCachedScreens() -> [CachedScreen] {
@@ -206,7 +228,7 @@ final class OverlayCoordinator: NSObject {
             } else {
                 let p = CatPanel(size: sz)
                 applyPanelSize(p, size: sz, explicitScale: info.scale)
-                p.setFrameOrigin(CGPoint(x: info.frame.midX - sz.width * 0.5, y: info.frame.midY - sz.height * 0.5))
+                p.applyOriginIfNeeded(CGPoint(x: info.frame.midX - sz.width * 0.5, y: info.frame.midY - sz.height * 0.5))
                 p.alphaValue = 0
                 p.orderFrontRegardless()
                 panelsByDisplay[id] = p
@@ -264,6 +286,7 @@ final class OverlayCoordinator: NSObject {
         guard !running else { return }
         running = true
         lastTime = 0
+        lastRenderTimestamp = 0
         let ptr = NSEvent.mouseLocation
         syncPanelsForScreens()
         activeScreenInfo = screenContaining(ptr)
@@ -278,6 +301,7 @@ final class OverlayCoordinator: NSObject {
         hideInactivePanels()
         updateWindowOrigin(panel: cur, screen: activeScreenInfo)
         renderCurrentFrame(into: cur, prefs: preferences)
+        lastRenderTimestamp = CACurrentMediaTime()
         let alpha = CGFloat(follower.typingAlpha)
         cur.alphaValue = alpha
         lastAppliedPanelAlpha = alpha
@@ -285,6 +309,7 @@ final class OverlayCoordinator: NSObject {
         registerObservers()
         if !screenLocked && !pausedForFullscreen {
             rebuildDisplayLink(for: activeScreenInfo)
+            scheduleInactivePanelMemoryRelease()
         }
     }
 
@@ -293,6 +318,8 @@ final class OverlayCoordinator: NSObject {
         running = false
         displayLinkRebindWork?.cancel()
         displayLinkRebindWork = nil
+        inactivePanelReleaseWork?.cancel()
+        inactivePanelReleaseWork = nil
         displayLink?.invalidate()
         displayLink = nil
         displayLinkDisplayID = 0
@@ -323,6 +350,8 @@ final class OverlayCoordinator: NSObject {
         if shouldPause {
             displayLinkRebindWork?.cancel()
             displayLinkRebindWork = nil
+            inactivePanelReleaseWork?.cancel()
+            inactivePanelReleaseWork = nil
             displayLink?.invalidate()
             displayLink = nil
             displayLinkDisplayID = 0
@@ -336,6 +365,7 @@ final class OverlayCoordinator: NSObject {
             soundEngine.stopAll()
         } else if running && !screenLocked {
             lastTime = 0
+            lastRenderTimestamp = 0
             syncPanelsForScreens()
             activeScreenInfo = screenContaining(NSEvent.mouseLocation)
             activeDisplayID = activeScreenInfo?.id ?? 0
@@ -343,10 +373,12 @@ final class OverlayCoordinator: NSObject {
             hideInactivePanels()
             updateWindowOrigin(panel: cur, screen: activeScreenInfo)
             renderCurrentFrame(into: cur, prefs: preferences)
+            lastRenderTimestamp = CACurrentMediaTime()
             let alpha = CGFloat(follower.typingAlpha)
             cur.alphaValue = alpha
             lastAppliedPanelAlpha = alpha
             rebuildDisplayLink(for: activeScreenInfo)
+            scheduleInactivePanelMemoryRelease()
         }
     }
 
@@ -364,6 +396,7 @@ final class OverlayCoordinator: NSObject {
         updateWindowOrigin(panel: cur, screen: activeScreenInfo)
         if running && !screenLocked && !pausedForFullscreen && follower.typingAlpha > 0.01 {
             renderCurrentFrame(into: cur, prefs: preferences)
+            lastRenderTimestamp = CACurrentMediaTime()
         }
     }
 
@@ -371,6 +404,7 @@ final class OverlayCoordinator: NSObject {
         lastSyncLoopCoat = nil
         guard running && !screenLocked && !pausedForFullscreen && follower.typingAlpha > 0.01 else { return }
         renderCurrentFrame(into: activePanel, prefs: preferences)
+        lastRenderTimestamp = CACurrentMediaTime()
     }
 
     func triggerDemo(_ clip: ClipId) {
@@ -397,10 +431,12 @@ final class OverlayCoordinator: NSObject {
             self.hideInactivePanels()
             self.updateWindowOrigin(panel: cur, screen: self.activeScreenInfo)
             self.renderCurrentFrame(into: cur, prefs: self.preferences)
+            self.lastRenderTimestamp = CACurrentMediaTime()
             let alpha = CGFloat(self.follower.typingAlpha)
             cur.alphaValue = alpha
             self.lastAppliedPanelAlpha = alpha
             self.rebuildDisplayLink(for: self.activeScreenInfo)
+            self.scheduleInactivePanelMemoryRelease()
         })
 
         let ws = NSWorkspace.shared.notificationCenter
@@ -425,6 +461,8 @@ final class OverlayCoordinator: NSObject {
         if locked {
             displayLinkRebindWork?.cancel()
             displayLinkRebindWork = nil
+            inactivePanelReleaseWork?.cancel()
+            inactivePanelReleaseWork = nil
             displayLink?.invalidate()
             displayLink = nil
             displayLinkDisplayID = 0
@@ -434,6 +472,7 @@ final class OverlayCoordinator: NSObject {
             releasePausedResources()
         } else if running {
             lastTime = 0
+            lastRenderTimestamp = 0
             inputMonitor.setFullscreenCheckEnabled(preferences.pauseInFullscreen)
             inputMonitor.start()
             if !pausedForFullscreen {
@@ -442,6 +481,7 @@ final class OverlayCoordinator: NSObject {
                 activeDisplayID = activeScreenInfo?.id ?? 0
                 hideInactivePanels()
                 rebuildDisplayLink(for: activeScreenInfo)
+                scheduleInactivePanelMemoryRelease()
             }
         }
     }
@@ -495,7 +535,7 @@ final class OverlayCoordinator: NSObject {
     }
 
     private func updateWindowOrigin(panel: CatPanel, screen: CachedScreen?) {
-        let sz = panel.frame.size
+        let sz = panel.cachedSize
         guard let info = screen else {
             clampedShiftPt = .zero
             return
@@ -511,15 +551,13 @@ final class OverlayCoordinator: NSObject {
             otherScreens: others
         )
         clampedShiftPt = res.shiftPt
-        if res.origin != panel.frame.origin {
-            panel.setFrameOrigin(res.origin)
-        }
+        panel.applyOriginIfNeeded(res.origin)
     }
 
     private func renderCurrentFrame(into panel: CatPanel, prefs: Preferences) {
         let effScale = prefs.scale * follower.shrinkFactor
         let viewScale = Self.compensatedViewScale(
-            windowWidth: panel.frame.size.width,
+            windowWidth: panel.cachedSize.width,
             effectiveScale: effScale,
             clampedShiftPt: clampedShiftPt
         )
@@ -569,6 +607,9 @@ final class OverlayCoordinator: NSObject {
             }
             let curPanel = activePanel
             let screenScale = activeScreenInfo?.scale ?? 2.0
+            let prevFollowerState = follower.state
+            let prevCatPos = follower.catPos
+            let prevTypingAlpha = follower.typingAlpha
 
             follower.step(dt: dt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping)
 
@@ -602,8 +643,31 @@ final class OverlayCoordinator: NSObject {
             updateWindowOrigin(panel: curPanel, screen: activeScreenInfo)
             curPanel.metalView.syncBackingScale(explicitScale: screenScale)
 
-            if follower.typingAlpha > 0.01 {
+            let maxHz = activeScreenInfo?.maxHz ?? 60
+            let active = follower.activePaw != nil || yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
+            let targetHz: Float
+            if active {
+                targetHz = min(120, max(60, maxHz))
+            } else if follower.state == .sleep {
+                let sleepAge = CACurrentMediaTime() - sleepEnteredAt
+                targetHz = sleepAge > 30.0 ? 8.0 : 10.0
+            } else {
+                targetHz = 20.0
+            }
+
+            let needImmediateRender = (switchedScreen != nil)
+                || sample.leftClicks > 0 || sample.rightClicks > 0 || sample.otherClicks > 0
+                || abs(sample.scrollDelta) > 0.01
+                || sample.volumeChanged != nil
+                || follower.activePaw != nil
+                || yarnPanel.isMoving
+                || follower.state != prevFollowerState
+                || follower.catPos != prevCatPos
+                || abs(follower.typingAlpha - prevTypingAlpha) > 0.002
+
+            if follower.typingAlpha > 0.01 && Self.shouldRenderFrame(now: now, lastRender: lastRenderTimestamp, targetHz: targetHz, immediate: needImmediateRender) {
                 renderCurrentFrame(into: curPanel, prefs: prefs)
+                lastRenderTimestamp = now
             }
             let targetAlpha = CGFloat(follower.typingAlpha)
             if abs(targetAlpha - lastAppliedPanelAlpha) > 0.002 {
@@ -616,24 +680,12 @@ final class OverlayCoordinator: NSObject {
 
             if let target = switchedScreen {
                 scheduleDisplayLinkRebind(for: target)
+                scheduleInactivePanelMemoryRelease()
             }
 
-            if let dl = displayLink {
-                let maxHz = activeScreenInfo?.maxHz ?? 60
-                let active = follower.activePaw != nil || yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
-                let targetHz: Float
-                if active {
-                    targetHz = min(120, max(60, maxHz))
-                } else if follower.state == .sleep {
-                    let sleepAge = CACurrentMediaTime() - sleepEnteredAt
-                    targetHz = sleepAge > 30.0 ? 8.0 : 10.0
-                } else {
-                    targetHz = 20.0
-                }
-                if abs(targetHz - currentHz) > 0.5 {
-                    currentHz = targetHz
-                    dl.preferredFrameRateRange = CAFrameRateRange(minimum: min(8, targetHz), maximum: targetHz, preferred: targetHz)
-                }
+            if let dl = displayLink, abs(targetHz - currentHz) > 0.5 {
+                currentHz = targetHz
+                dl.preferredFrameRateRange = CAFrameRateRange(minimum: min(8, targetHz), maximum: targetHz, preferred: targetHz)
             }
         }
     }

@@ -11,28 +11,33 @@ extension SkeletonSolver {
     ) {
         let se = CatMath.sinElev, ce = CatMath.cosElev
         let minStrokeW = 0.95 / max(renderScale, 0.4)
+        let invSX = 1.0 / skull.x, invSY = 1.0 / skull.y, invSZ = 1.0 / skull.z
+        let invSX2 = invSX * invSX, invSY2 = invSY * invSY, invSZ2 = invSZ * invSZ
 
         func makeDecal(_ az: Float, _ el: Float, _ bias: Float = 0.3) -> (Float, Float) -> FaceDecalPt {
-            let sa = sin(az) * cos(el), sb = sin(el), sc = cos(az) * cos(el)
-            let invLen = 1.0 / sqrt(pow(sa / skull.x, 2) + pow(sb / skull.y, 2) + pow(sc / skull.z, 2))
+            let cEl = cos(el)
+            let sa = sin(az) * cEl, sb = sin(el), sc = cos(az) * cEl
+            let nx0 = sa * invSX, ny0 = sb * invSY, nz0 = sc * invSZ
+            let invLen = 1.0 / sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0)
             let hx = sa * invLen, hy = sb * invLen, hz = sc * invLen
-            let rN = CatMath.nrm(V3(hx / (skull.x * skull.x), hy / (skull.y * skull.y), hz / (skull.z * skull.z)))
+            let rN = CatMath.nrm(V3(hx * invSX2, hy * invSY2, hz * invSZ2))
             let iA = CatMath.nrm(V3(rN.z, 0, -rN.x), fallback: V3(1, 0, 0))
             let wV = simd_cross(rN, iA)
             return { b, qA in
                 var px = hx + iA.x * b + wV.x * qA
                 var py = hy + iA.y * b + wV.y * qA
                 var pz = hz + iA.z * b + wV.z * qA
-                let s = 1.0 / sqrt(pow(px / skull.x, 2) + pow(py / skull.y, 2) + pow(pz / skull.z, 2))
+                let tx = px * invSX, ty = py * invSY, tz = pz * invSZ
+                let s = 1.0 / sqrt(tx * tx + ty * ty + tz * tz)
                 px *= s; py *= s; pz *= s
-                let u = px / (skull.x * skull.x), m = py / (skull.y * skull.y), d = pz / (skull.z * skull.z)
+                let u = px * invSX2, m = py * invSY2, d = pz * invSZ2
                 let ul = simd_length(V3(u, m, d))
                 let ky = headAxisX.y * u + headAxisY.y * m + headAxisZ.y * d
                 let kz = headAxisX.z * u + headAxisY.z * m + headAxisZ.z * d
                 let wp = headPos + headAxisX * px + headAxisY * py + headAxisZ * pz
                 let front = (ky * se + kz * ce) / max(ul, 1e-6) / headScale
                 let pr = CatMath.project22(wp)
-                let ok = front > 0.06 && self.depthAt(pr.x, pr.y, skipMask: 1 << Self.partSkull) < pr.depth + bias
+                let ok = front > 0.06 && !self.isOccluded(pr.x, pr.y, threshold: pr.depth + bias, skipMask: 1 << Self.partSkull)
                 return FaceDecalPt(u: pr.x, v: pr.y, f: front, ok: ok)
             }
         }
@@ -75,7 +80,8 @@ extension SkeletonSolver {
         let open = CatMath.clamp(eyes.open, 0, 1.25)
         let happy = CatMath.clamp(eyes.happy, 0, 1)
         let dizzy = CatMath.clamp(eyes.dizzy, 0, 1)
-        for sgn in [Float(1.0), -1.0] {
+        for sideIdx in 0..<2 {
+            let sgn: Float = sideIdx == 0 ? 1.0 : -1.0
             let dec = makeDecal(sgn * dim.eyeAz + CatMath.clamp(eyes.lookX, -1, 1) * 0.09, dim.eyeEl + CatMath.clamp(eyes.lookY, -1, 1) * 0.09)
             let visAlpha = CatMath.smoothstep(0.08, 0.26, dec(0, 0).f)
             guard visAlpha > 0.01 else { continue }
@@ -166,7 +172,8 @@ extension SkeletonSolver {
                 }
                 if mOpen > 0.35 {
                     let wc = V4(1, 1, 1, visAlpha)
-                    for sgn in [Float(1.0), -1.0] {
+                    for sideIdx in 0..<2 {
+                        let sgn: Float = sideIdx == 0 ? 1.0 : -1.0
                         let p0 = dec(sgn * b * 0.74, yBase - 0.5 * mOpen)
                         let p1 = dec(sgn * b * 0.34, yBase + 0.3 * mOpen)
                         let p2 = dec(sgn * b * 0.52, yBase - 4.2 * mOpen)

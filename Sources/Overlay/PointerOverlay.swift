@@ -87,6 +87,13 @@ enum SystemPointer {
     #endif
 }
 
+/// 阻止 AppKit 在菜单栏区域推回透明光标回显层
+private final class UnconstrainedOverlayPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
 /// 独立 96×96 pt 光标点 / 语义光标（I-beam / 手型 / 缩放）回显窗
 /// 抓取语义光标时使用窗口真实 `backingScaleFactor`，配合 CursorSeed 变化节流刷新
 final class PointerOverlay {
@@ -109,7 +116,7 @@ final class PointerOverlay {
 
     init() {
         let size = CGSize(width: 96, height: 96)
-        panel = NSPanel(
+        panel = UnconstrainedOverlayPanel(
             contentRect: CGRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,

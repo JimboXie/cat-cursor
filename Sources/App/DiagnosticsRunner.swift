@@ -885,6 +885,52 @@ enum DiagnosticsRunner {
         }
         check(previewCleared && shadowPrecompOk, "SoundEngine 禁用清理试听态且全 16 动作 GPU 阴影逆协方差预计算有效")
 
+        // 35. SkeletonSolver.isOccluded 零 sqrt 早退版与暴力全扫描 100% 布尔等价校验
+        var occEquivOk = true
+        let occThresholds: [Float] = [-20.0, 0.0, 12.0, 28.0]
+        for id in ClipId.allCases {
+            let p = CatClips.sample(id, t: 0.45, heading: -30 * CatMath.deg)
+            vSolver.solve(pose: p, coat: CoatId.orange.config, renderScale: 1.16, highDetail: false, gridRes: CatRenderer.liveGridRes, viewScale: V4(112, 112, 0, -42), out: vFrame)
+            for gx in stride(from: -60, through: 60, by: 20) {
+                for gy in stride(from: -90, through: 30, by: 20) {
+                    for mask in sampleMasks {
+                        let dRef = vSolver.bruteForceDepthAtForTest(Float(gx), Float(gy), skipMask: mask)
+                        for th in occThresholds {
+                            let fast = vSolver.isOccluded(Float(gx), Float(gy), threshold: th, skipMask: mask)
+                            let ref = dRef > th
+                            if fast != ref && abs(dRef - th) > 1e-4 {
+                                occEquivOk = false
+                                break
+                            }
+                        }
+                        if !occEquivOk { break }
+                    }
+                    if !occEquivOk { break }
+                }
+                if !occEquivOk { break }
+            }
+            if !occEquivOk { break }
+        }
+        check(occEquivOk, "isOccluded 零 sqrt 早退与暴力 depthAt > threshold 100% 等价")
+
+        // 36. 软件帧率节拍门控 + CatPanel.constrainFrameRect 越顶栏不回弹校验
+        let paceSkip = !OverlayCoordinator.shouldRenderFrame(now: 10.05, lastRender: 10.0, targetHz: 8.0, immediate: false)
+        let pacePass = OverlayCoordinator.shouldRenderFrame(now: 10.125, lastRender: 10.0, targetHz: 8.0, immediate: false)
+        let paceImm = OverlayCoordinator.shouldRenderFrame(now: 10.005, lastRender: 10.0, targetHz: 8.0, immediate: true)
+        let testPanel = CatPanel(size: CGSize(width: 220, height: 220))
+        let topRect = NSRect(x: 100, y: 2000, width: 220, height: 220)
+        let constrainOk = testPanel.constrainFrameRect(topRect, to: NSScreen.main) == topRect
+        check(paceSkip && pacePass && paceImm && constrainOk, "软件帧率门控(8Hz)与 CatPanel 无约束顶栏放行通过")
+
+        // 37. InputMonitor 闲置零 WindowServer 轮询门控校验
+        let qIdleNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 0)
+        let qActiveNoFS = InputMonitor.shouldQueryWindowList(idleSeconds: 0.4, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 5)
+        let qMenuOpen = InputMonitor.shouldQueryWindowList(idleSeconds: 10.0, checkFullscreen: false, menuCurrentlyOpen: true, idleTick: 5)
+        let qIdleFS0 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 0)
+        let qIdleFS1 = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 1)
+        let qIdleFS3 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 3)
+        check(qIdleNoFS && qActiveNoFS && qMenuOpen && qIdleFS0 && qIdleFS1 && qIdleFS3, "InputMonitor 闲置零 WindowServer 轮询门控校验通过")
+
         SoundEngine.shared.stopAll()
         return failed ? 1 : 0
     }

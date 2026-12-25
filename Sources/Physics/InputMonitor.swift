@@ -282,9 +282,20 @@ final class InputMonitor {
     private var sharedFullscreenActive = false
     private var sharedFullscreenCheckEnabled = false
     private var sharedScreenSizes: [CGSize] = []
+    private var sharedLastActivityUptime: CFTimeInterval = 0
+    private var lastActivityWriteUptime: CFTimeInterval = 0
+    private var idlePollTick = 0
     private static let ignoredFullscreenOwners: Set<String> = ["Window Server", "Dock", "Finder", "Wallpaper", "Control Center"]
     private let myPID = ProcessInfo.processInfo.processIdentifier
     private var lastTrackTyping = true
+
+    /// 智能窗口列表轮询门控：闲置且无菜单时未开全屏避让直接 0 次 WindowServer IPC，开全屏则降频至每 2.25s（切换应用立即触发）
+    static func shouldQueryWindowList(idleSeconds: Double, checkFullscreen: Bool, menuCurrentlyOpen: Bool, idleTick: Int) -> Bool {
+        if idleSeconds > 2.5 && !menuCurrentlyOpen {
+            return checkFullscreen ? (idleTick % 3 == 0) : false
+        }
+        return true
+    }
 
     func updateScreenFrames(_ frames: [CGRect]) {
         os_unfair_lock_lock(&stateLock)
@@ -325,6 +336,9 @@ final class InputMonitor {
         sharedPendingVolume = nil
         sharedMenuOpen = false
         sharedFullscreenActive = false
+        sharedLastActivityUptime = ProcessInfo.processInfo.systemUptime
+        lastActivityWriteUptime = sharedLastActivityUptime
+        idlePollTick = 0
         os_unfair_lock_unlock(&stateLock)
 
         // 优先启用 CoreAudio 事件监听（0 次轮询 RPC，调节音量 <10ms 即时触发喵叫）
@@ -417,10 +431,28 @@ final class InputMonitor {
         observers.append(nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.busyUntil = min(self.busyUntil, CACurrentMediaTime() + 0.8)
+            self.markActivity(force: true)
+            self.pollQueue.async { [weak self] in self?.backgroundSlowPoll() }
+        })
+        observers.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.markActivity(force: true)
+            self.pollQueue.async { [weak self] in self?.backgroundSlowPoll() }
         })
     }
 
+    private func markActivity(force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if force || (now - lastActivityWriteUptime) > 0.25 {
+            lastActivityWriteUptime = now
+            os_unfair_lock_lock(&stateLock)
+            sharedLastActivityUptime = now
+            os_unfair_lock_unlock(&stateLock)
+        }
+    }
+
     private func notifyUrgent(isClick: Bool) {
+        markActivity(force: isClick)
         if isClick {
             onUrgentInput?(true)
             return
@@ -457,31 +489,70 @@ final class InputMonitor {
         autoreleasepool {
             // 仅当 CoreAudio 事件监听未就绪时才回退轮询音量
             let vol: Float? = volumeWatcher.isWatching ? nil : SystemVolumeReader.read()
-            var isMenu = false
-            var isFullscreen = false
             os_unfair_lock_lock(&stateLock)
             let screenSizes = sharedScreenSizes
             let checkFullscreen = sharedFullscreenCheckEnabled
+            let wasMenuOpen = sharedMenuOpen
+            let lastAct = sharedLastActivityUptime
             os_unfair_lock_unlock(&stateLock)
 
-            if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-                for win in list {
-                    let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
-                    if layer == 101 {
-                        isMenu = true
-                        if !checkFullscreen { break }
-                        continue
-                    }
-                    if checkFullscreen && !isFullscreen && layer == 0 && !screenSizes.isEmpty {
-                        if let pid = win[kCGWindowOwnerPID as String] as? pid_t, pid == myPID { continue }
-                        let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
-                        if alpha <= 0.9 { continue }
-                        if let owner = win[kCGWindowOwnerName as String] as? String,
-                           Self.ignoredFullscreenOwners.contains(owner) { continue }
-                        if let boundsDict = win[kCGWindowBounds as String] as? NSDictionary,
-                           let rect = CGRect(dictionaryRepresentation: boundsDict) {
-                            if screenSizes.contains(where: { abs(rect.width - $0.width) <= 2.0 && abs(rect.height - $0.height) <= 2.0 }) {
-                                isFullscreen = true
+            let idleSec = ProcessInfo.processInfo.systemUptime - lastAct
+            let curTick = idlePollTick
+            idlePollTick &+= 1
+            let shouldQuery = Self.shouldQueryWindowList(
+                idleSeconds: idleSec,
+                checkFullscreen: checkFullscreen,
+                menuCurrentlyOpen: wasMenuOpen,
+                idleTick: curTick
+            )
+
+            var isMenu = wasMenuOpen
+            var isFullscreen = false
+            var queriedWindows = false
+            if shouldQuery {
+                queriedWindows = true
+                isMenu = false
+                if let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) {
+                    let count = CFArrayGetCount(rawList)
+                    let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
+                    let keyOwnerPID = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+                    let keyAlpha = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
+                    let keyOwnerName = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
+                    let keyBounds = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+
+                    for idx in 0..<count {
+                        guard let ptr = CFArrayGetValueAtIndex(rawList, idx) else { continue }
+                        let dict = unsafeBitCast(ptr, to: CFDictionary.self)
+                        var layerNum: Int = -1
+                        if let lPtr = CFDictionaryGetValue(dict, keyLayer) {
+                            CFNumberGetValue(unsafeBitCast(lPtr, to: CFNumber.self), .intType, &layerNum)
+                        }
+                        if layerNum == 101 {
+                            isMenu = true
+                            if !checkFullscreen { break }
+                            continue
+                        }
+                        if checkFullscreen && !isFullscreen && layerNum == 0 && !screenSizes.isEmpty {
+                            if let pPtr = CFDictionaryGetValue(dict, keyOwnerPID) {
+                                var pid: pid_t = 0
+                                CFNumberGetValue(unsafeBitCast(pPtr, to: CFNumber.self), .sInt32Type, &pid)
+                                if pid == myPID { continue }
+                            }
+                            if let aPtr = CFDictionaryGetValue(dict, keyAlpha) {
+                                var alpha: Double = 1.0
+                                CFNumberGetValue(unsafeBitCast(aPtr, to: CFNumber.self), .doubleType, &alpha)
+                                if alpha <= 0.9 { continue }
+                            }
+                            if let nPtr = CFDictionaryGetValue(dict, keyOwnerName) {
+                                let owner = unsafeBitCast(nPtr, to: CFString.self) as String
+                                if Self.ignoredFullscreenOwners.contains(owner) { continue }
+                            }
+                            if let bPtr = CFDictionaryGetValue(dict, keyBounds) {
+                                let bDict = unsafeBitCast(bPtr, to: CFDictionary.self)
+                                if let rect = CGRect(dictionaryRepresentation: bDict),
+                                   screenSizes.contains(where: { abs(rect.width - $0.width) <= 2.0 && abs(rect.height - $0.height) <= 2.0 }) {
+                                    isFullscreen = true
+                                }
                             }
                         }
                     }
@@ -496,10 +567,12 @@ final class InputMonitor {
                 }
                 sharedLastVolume = v
             }
-            sharedMenuOpen = isMenu
-            if checkFullscreen && isFullscreen != sharedFullscreenActive {
-                sharedFullscreenActive = isFullscreen
-                fullscreenChanged = isFullscreen
+            if queriedWindows {
+                sharedMenuOpen = isMenu
+                if checkFullscreen && isFullscreen != sharedFullscreenActive {
+                    sharedFullscreenActive = isFullscreen
+                    fullscreenChanged = isFullscreen
+                }
             }
             os_unfair_lock_unlock(&stateLock)
 

@@ -1,7 +1,16 @@
 import Foundation
 import simd
 
-/// 橘猫虎斑条纹丝带生成器（复用 `scratchBandRun` / `scratchBandArcLen` 实现热路径零堆分配）
+private enum StripeTables {
+    static let torso: [(Float, Float, Float)] = [
+        (-0.02, 1.5, 1.9), (0.24, 1.95, 2.1), (0.49, 1.5, 2.1), (0.74, 1.95, 2.1), (0.98, 1.45, 1.9)
+    ]
+    static let legUs: [Float] = [0.56, 0.86]
+    static let tailMs: [Float] = [2.5, 4.7, 6.9, 9.1]
+    static let tailTipUs: [Float] = [10.9, 11.4, 12.0]
+}
+
+/// 橘猫虎斑条纹丝带生成器（复用 `scratchBandRun` / `scratchBandArcLen` 与静态参数表实现热路径零堆分配）
 extension SkeletonSolver {
     func buildStripes(
         color: V4,
@@ -24,7 +33,7 @@ extension SkeletonSolver {
                 let back = s.n.y * se + s.n.z * ce < -0.12
                 let no: Int
                 if back { no = 1 }
-                else if depthAt(pr.x, pr.y, skipMask: 0) > pr.depth + depthBias { no = 2 }
+                else if isOccluded(pr.x, pr.y, threshold: pr.depth + depthBias, skipMask: 0) { no = 2 }
                 else { no = 0 }
                 return StripeSample(k: k, p: s.p, t: s.t, qx: pr.x, qy: pr.y, depth: pr.depth, no: no)
             }
@@ -114,10 +123,7 @@ extension SkeletonSolver {
         let chR = CatMath.lerp(bodyR.chest.0, bodyR.chest.1, upAmount) * cS
 
         // 躯干 5 道
-        let torsoStripes: [(Float, Float, Float)] = [
-            (-0.02, 1.5, 1.9), (0.24, 1.95, 2.1), (0.49, 1.5, 2.1), (0.74, 1.95, 2.1), (0.98, 1.45, 1.9)
-        ]
-        for (m, arc, w) in torsoStripes {
+        for (m, arc, w) in StripeTables.torso {
             let center = CatMath.bez2(pelvisW, midW, chestW, m)
             let rad = (1 - m) * (1 - m) * hR + 2 * m * (1 - m) * mR + m * m * chR
             let tang = bezTang(pelvisW, midW, chestW, CatMath.clamp(m, 0, 1))
@@ -131,7 +137,7 @@ extension SkeletonSolver {
             let ctlW = leg.knee * 1.7 - (leg.hip + leg.paw) * 0.35
             let v0 = leg.front ? bodyR.front.0 : CatMath.lerp(bodyR.backTop.0, bodyR.backTop.1, upAmount)
             let v1 = leg.front ? bodyR.front.1 : CatMath.lerp(bodyR.backMid.0, bodyR.backMid.1, upAmount)
-            for u in [Float(0.56), 0.86] {
+            for u in StripeTables.legUs {
                 let rad = (1 - u) * (1 - u) * v0 + 2 * u * (1 - u) * v1 + u * u * bodyR.paw
                 emitBand(ring(CatMath.bez2(rootW, ctlW, leg.paw, u), bezTang(rootW, ctlW, leg.paw, u), outDir, rad, 1.35), halfW: 1.35, steps: limbSteps, depthBias: 2.5, taper: true)
             }
@@ -140,45 +146,51 @@ extension SkeletonSolver {
         // 尾巴 4 道 + 尾尖斑
         let tailN = tailPts.count - 1
         let tailUp = V3(0, se, ce)
-        for m in [Float(2.5), 4.7, 6.9, 9.1] where Int(m) < tailN {
+        for m in StripeTables.tailMs where Int(m) < tailN {
             let idx = Int(floor(m))
             let p = CatMath.lerpV(tailPts[idx], tailPts[idx + 1], m - Float(idx))
             let tang = CatMath.nrm(tailPts[idx + 1] - tailPts[idx], fallback: V3(0, 1, 0))
             emitBand(ring(p, tang, tailUp, tailRadius(m), 1.75), halfW: 1.25, steps: limbSteps, depthBias: 2.0, taper: false)
         }
         let tipP = CatMath.project22(tailPts[tailN])
-        if depthAt(tipP.x, tipP.y, skipMask: 1 << Self.partTail) < tipP.depth + 1.0 {
-            for u in [Float(10.9), 11.4, 12.0] {
+        if !isOccluded(tipP.x, tipP.y, threshold: tipP.depth + 1.0, skipMask: 1 << Self.partTail) {
+            for u in StripeTables.tailTipUs {
                 let idx = min(tailN - 1, Int(floor(u)))
                 let fp = CatMath.project22(CatMath.lerpV(tailPts[idx], tailPts[idx + 1], u - Float(idx)))
                 emitDisc(center: V2(fp.x, fp.y), radius: tailRadius(u) + 0.9, segments: 12, color: color, clipToBody: 1.0, out: &out)
             }
         }
 
-        // 头面条纹
+        // 头面条纹（解析偏导切向量：每个采样点 sin/cos 减半且消除有限差分偏差）
         let hx = CatMath.nrm(headAxisX), hy = CatMath.nrm(headAxisY), hz = CatMath.nrm(headAxisZ)
-        func headSurf(_ az: Float, _ el: Float) -> (p: V3, n: V3) {
-            let u = skull.x * sin(az) * cos(el)
-            let k = skull.y * cos(az) * sin(el)
-            let f = skull.z * cos(az) * cos(el)
-            let v = u / (skull.x * skull.x)
-            let b = k / (skull.y * skull.y)
-            let a = f / (skull.z * skull.z)
-            let p = headPos + headAxisX * u + headAxisY * k + headAxisZ * f
-            let n = CatMath.nrm(hx * v + hy * b + hz * a)
-            return (p, n)
-        }
+        let invSX2 = 1.0 / (skull.x * skull.x)
+        let invSY2 = 1.0 / (skull.y * skull.y)
+        let invSZ2 = 1.0 / (skull.z * skull.z)
         func headStripe(_ az0: Float, _ el0: Float, _ az1: Float, _ el1: Float, _ w: Float, _ st: Int) {
+            let dAz = az1 - az0
+            let dEl = el1 - el0
             emitBand({ k in
                 let t = (k + 1.0) * 0.5
-                let a0 = headSurf(CatMath.lerp(az0, az1, t), CatMath.lerp(el0, el1, t))
-                let a1 = headSurf(CatMath.lerp(az0, az1, t + 0.03), CatMath.lerp(el0, el1, t + 0.03))
-                return (a0.p, a0.n, CatMath.nrm(simd_cross(a1.p - a0.p, a0.n)))
+                let az = az0 + dAz * t
+                let el = el0 + dEl * t
+                let sAz = sin(az), cAz = cos(az)
+                let sEl = sin(el), cEl = cos(el)
+                let u = skull.x * sAz * cEl
+                let ky = skull.y * cAz * sEl
+                let f = skull.z * cAz * cEl
+                let p = headPos + headAxisX * u + headAxisY * ky + headAxisZ * f
+                let n = CatMath.nrm(hx * (u * invSX2) + hy * (ky * invSY2) + hz * (f * invSZ2))
+                let du = skull.x * (cAz * cEl * dAz - sAz * sEl * dEl)
+                let dk = skull.y * (-sAz * sEl * dAz + cAz * cEl * dEl)
+                let df = skull.z * (-sAz * cEl * dAz - cAz * sEl * dEl)
+                let dp = headAxisX * du + headAxisY * dk + headAxisZ * df
+                return (p, n, CatMath.nrm(simd_cross(dp, n)))
             }, halfW: w, steps: st, depthBias: 1.2, taper: true)
         }
         let subHeadSteps = highDetail ? 8 : 6
         let mainHeadSteps = highDetail ? 10 : 7
-        for sgn in [Float(1.0), -1.0] {
+        for sideIdx in 0..<2 {
+            let sgn: Float = sideIdx == 0 ? 1.0 : -1.0
             headStripe(sgn * 0.98, 0.02, sgn * 1.5, -0.25, 1.25, subHeadSteps)
             headStripe(sgn * 0.94, -0.42, sgn * 1.42, -0.95, 1.2, subHeadSteps)
             headStripe(sgn * 0.36, 1.85, sgn * 0.42, 2.75, 1.5, mainHeadSteps)
@@ -186,7 +198,8 @@ extension SkeletonSolver {
         headStripe(0, 1.75, 0, 2.95, 1.7, headSteps)
         if (1.0 - CatMath.clamp(spinnerAlpha, 0, 1)) > 0.01 {
             headStripe(0, 0.62, 0, 1.6, 1.7, headSteps)
-            for sgn in [Float(1.0), -1.0] {
+            for sideIdx in 0..<2 {
+                let sgn: Float = sideIdx == 0 ? 1.0 : -1.0
                 headStripe(sgn * 0.27, 0.68, sgn * 0.3, 1.5, 1.5, headSteps)
             }
         }

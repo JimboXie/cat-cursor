@@ -61,11 +61,14 @@ final class CatMetalView: NSView {
     }
 }
 
-/// 紧致无边框透明穿透浮窗（固定尺寸仅平移 origin，跨异构 DPI 屏时通过 orderOut/orderFront 干净迁移）
+/// 紧致无边框透明穿透浮窗（重写 constrainFrameRect 阻止 AppKit 推离顶栏/边缘，缓存尺寸与原点消除冗余 IPC）
 final class CatPanel: NSPanel {
     let metalView = CatMetalView(frame: .zero)
+    private(set) var cachedSize: CGSize
+    private var lastAppliedOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
 
     init(size: CGSize) {
+        self.cachedSize = size
         super.init(
             contentRect: CGRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -85,5 +88,23 @@ final class CatPanel: NSPanel {
         contentView = metalView
         metalView.frame = CGRect(origin: .zero, size: size)
         metalView.syncBackingScale()
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
+    func applyContentSize(_ size: CGSize) {
+        guard size != cachedSize else { return }
+        cachedSize = size
+        setContentSize(size)
+        metalView.frame = CGRect(origin: .zero, size: size)
+        lastAppliedOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    }
+
+    func applyOriginIfNeeded(_ origin: CGPoint) {
+        guard origin != lastAppliedOrigin else { return }
+        lastAppliedOrigin = origin
+        setFrameOrigin(origin)
     }
 }
