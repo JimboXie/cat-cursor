@@ -1,0 +1,35 @@
+# macOS 系统文件
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# 编辑器与临时文件
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Swift / Xcode / Metal 构建产物
+build/
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.moved-aside
+*.xcuserstate
+*.hmap
+*.ipa
+*.dSYM/
+*.dSYM.zip
+*.air
+*.metallib
+*.metalbin
+*.zip
+*.dmg
+
+# 音频提取中间原始缓存（仅保留处理规范或最终精简 .m4a）
+Resources/Sounds/.raw/
