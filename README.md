@@ -1,75 +1,259 @@
-# Cat Cursor (macOS Native)
+# Cat Cursor
 
-基于 **Swift + 纯 AppKit + Metal 2-Pass GPU SDF** 实现的极致高性能、极低内存 macOS 原生桌面伴随应用，100% 复刻 [cat-cursor-xi.vercel.app/#sheet](https://cat-cursor-xi.vercel.app/#sheet) 的 3D 骨骼动作、贴纸轮廓视觉、交互物理与音效资源，并结合开源项目 [brocketdesign/cat-cursor](https://github.com/brocketdesign/cat-cursor) 的 macOS 平台突破经验补齐其多屏与性能短板。
+**Cat Cursor** 是一款基于 **Swift 5 + 纯 AppKit + Metal GPU SDF + AVAudioEngine** 构建的 macOS 原生桌面伴随应用。它在你的鼠标指针旁饲养一只实时 3D 骨骼解算、带纯白贴纸描边与柔和地面投影的桌面猫咪，能够随你的点击、移动、摇晃、滚轮、拖拽、打字与系统音量变化做出自然生动的反馈，同时保持极低的 CPU、GPU 与内存占用。
 
-> **当前状态**：`Phase 0 ~ Phase 6` 全部完成。已产出 `arm64 + x86_64` Universal Binary（`1.3 MB`，完整 `.app` 包 `1.6 MB`），`--logictest` **20 / 20 PASS**。
+- **平台支持**：macOS 14.0+（Apple Silicon `arm64` / Intel `x86_64` Universal Binary）
+- **版本**：`0.2.0`
+- **零重型框架**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit 或 Electron
+- **零权限与纯离线**：无需辅助功能或输入监控权限，完全本地运行，零网络请求
 
 ---
 
-## 核心性能与内存（目标预算 vs 实测基线）
+## 目录
 
-| 指标 | 初始预算目标 | macOS 27.2.1 实测结果（`Cat Cursor.app`） | 说明 |
+- [核心功能](#核心功能)
+- [16 种动作与触发条件](#16-种动作与触发条件)
+- [14 段动态音效与触发说明](#14-段动态音效与触发说明)
+- [菜单栏与设置面板](#菜单栏与设置面板)
+- [多显示器、原生光标与隐私设计](#多显示器原生光标与隐私设计)
+- [性能与资源占用](#性能与资源占用)
+- [构建、安装与诊断](#构建安装与诊断)
+- [项目目录结构](#项目目录结构)
+- [技术架构要点](#技术架构要点)
+- [常见问题](#常见问题)
+
+---
+
+## 核心功能
+
+- **实时 3D 骨骼与贴纸描边渲染**：逐帧解算躯干、脖颈、四肢双骨逆向运动学（IK）、12 节柔性尾巴与颅骨投影五官；通过 Metal Compute 生成平滑有符号距离场（SDF），绘制无限抗锯齿的纯白贴纸外描边、毛色填充、内轮廓分界线及柔和地面投影。
+- **双猫外观自由切换**：
+  - **黑猫**：金黄圆瞳、深灰内轮廓，音效音调 `1.06x`；
+  - **橘猫**：橘色虎斑（含躯干、四肢、尾巴、尾尖斑与头面条纹实时曲面投影裁剪），音效音调 `0.88x`。
+- **50% ~ 150% 无损等比缩放**：默认 `116%`，支持滑块拖动及悬停鼠标滚轮 / 触控板微调，全程矢量与 GPU SDF 渲染，任意比例边缘锐利无锯齿。
+- **桌面毛线球互动**：随时从菜单栏扔出金黄毛线球，支持左键抓取抛掷、多屏边界碰撞反弹、15 节拖尾毛线物理模拟与右键收起；猫咪挥爪时会真实击飞毛线球，并按地面深度自动切换前后遮挡层级。
+- **高响应动作手感**：
+  - 点击拍爪作为独立叠加层立即起跳（边走边拍不打断步态，支持连点接力）；
+  - 剧烈往复摇晃原地演出晕倒摔翻，起身远距追回采用「前 95% 二次爆发加速越来越快 + 最后 50pt 柔和收脚轻停」曲线，且步频随速度动态提速防滑步；
+  - 轻柔往复晃动触发开心打呼噜转圈与飘爱心，鼠标远离后自动打断追回。
+
+---
+
+## 16 种动作与触发条件
+
+| 动作 | 英文标识 | 触发条件与表现 |
+| :--- | :--- | :--- |
+| 站立呼吸 | `idle` | 鼠标停下片刻未进入端坐时，站立呼吸、轻摆尾巴并偶尔眨眼 |
+| 散步 | `walk` | 缓慢或常规速度移动鼠标时，四足交替跟步行走 |
+| 奔跑 | `run` | 快速甩动鼠标或眩晕起身后远距追回时，四腿疾驰奔跑 |
+| 端坐 | `sit` | 鼠标静止超过 `1.0s` 时，自动端坐下来休息 |
+| 加载中 | `loading` | 启动其他应用且系统处于加载忙碌状态时，额头浮现旋转加载圈 |
+| 趴下 | `lieDown` | 端坐静止超过 `2.2s` 时，自动蜷缩趴下准备入睡 |
+| 打盹睡觉 | `sleep` | 趴下后进入闭眼沉睡，飘起 `Z z` 并在前 14 秒轻柔打呼噜 |
+| 唤醒起身 | `wake` | 趴下或沉睡时，移动鼠标超过 `5pt` 或点击即可唤醒起身 |
+| 拍左爪 | `pawLeft` | 点击鼠标左键（或触控板轻点）时，挥动左爪快速拍击并泛起扩散环 |
+| 拍右爪 | `pawRight` | 点击鼠标右键时，挥动右爪快速拍击 |
+| 双爪齐拍 | `pawBoth` | 点击鼠标中键时，双前爪同时高抬齐拍 |
+| 晕倒摔翻 | `spinFall` | 剧烈往复摇晃鼠标时，原地转圈仰摔、蚊香眼并头顶冒金星 |
+| 打呼噜转圈 | `purr360` | 轻柔往复晃动鼠标时，开心转圈、呼噜波纹与爱心特效 |
+| 伸懒腰 | `stretch` | 长按鼠标左键并拖拽时触发伸懒腰拉伸姿态 |
+| 喵叫 | `meow` | 调节系统音量变化时，抬头张嘴露出舌头与尖牙并冒出 `MEOW!` 气泡 |
+| 翻滚 | `roll` | 滑动鼠标滚轮或触控板双指滚动时，团成一球随滚动方向翻滚 |
+
+---
+
+## 14 段动态音效与触发说明
+
+全部音频采用 `22.05kHz` 单声道 PCM 懒加载解码，自动随黑猫（`1.06x`）与橘猫（`0.88x`）调整音调，互斥循环音共享单路变调通道：
+
+| 音效分组 | 对应音频文件 | 播放模式 | 触发场景 |
 | :--- | :--- | :--- | :--- |
-| 常驻内存（Physical Footprint） | `≤ 16 MB` | **32–33 MB**（优化前 `49 MB` / 峰值 `55 MB`） | 音频 `caulk` 降至 `648 KB`（-90%），`IOAccelerator` 降至 `4.4 MB`（-53%），`IOSurface` 降至 `1.6 MB`（-46%）；剩余主要为 macOS 27 AppKit/Metal/CoreAudio 进程底噪与 MallocSmall（~13 MB） |
-| 活跃 CPU（120Hz / 闲置） | `CPU < 0.5%` | 启动 3s `3.4%` → 静置 16s **`2.2%`** | `maximumDrawableCount = 2` 实测 `sample` 零 `nextDrawable()` 阻塞 |
-| 睡眠 / 锁屏 / 全屏停帧 | `8 Hz / 0 Hz` | **8 Hz / 0 Hz** | 锁屏与显示器休眠彻底停帧；菜单栏提供「全屏应用时自动暂停」开关 |
-| 系统权限申请 | 零权限弹窗 | **零权限弹窗** | 不使用 `CGEventTap`；全局 `NSEvent` 点击监听独占零延迟通道 |
-| 包体与音频资源 | 极简轻量 | **`.app` 总计 `1.6 MB`** | Universal 二进制 `1.3 MB`、`default.metallib` `51 KB`、14 段 `.m4a` `236 KB`；22.05kHz 单声道懒加载，空闲 1.5s `pause()` / 10s `stop()` 回收大缓冲 |
+| 大声喵叫 | `meow1.m4a` ~ `meow4.m4a` | 随机单次 | 调节系统音量时随机播放 |
+| 轻声咪叫 | `mew1.m4a` ~ `mew2.m4a` | 随机单次 | 开启音效等轻提醒时随机播放 |
+| 拍爪声 | `pat.m4a` / `pats.m4a` | 单次（常驻微缓冲） | 左/右键单爪拍击播放 `pat`，中键双爪齐拍播放 `pats` |
+| 开心打呼噜 | `purr.m4a` | 无缝循环 | 轻柔晃动触发转圈撒娇时循环播放 |
+| 翻滚滚动声 | `roll.m4a` | 无缝循环 | 滚动滚轮或触控板翻滚时循环播放 |
+| 打盹呼噜 | `sleep.m4a` | 无缝循环 | 静止入睡后的前 14 秒轻柔播放 |
+| 拖拽 / 落地 / 晕倒 | `rub.m4a` / `drop.m4a` / `fall.m4a` | 单次 | 长按左键拖拽 (`rub`)、松开 (`drop`)、剧烈摇晃晕倒 (`fall`) |
 
-## 构建、测试与运行
+---
+
+## 菜单栏与设置面板
+
+应用在系统右上角菜单栏驻留一只实时渲染的小猫图标：
+
+- **左击图标**：快速暂停 / 启用猫咪（暂停时图标半透明并立即恢复原生鼠标箭头）。
+- **右击图标**：弹出精简 4 项菜单：**暂停猫咪 / 启用猫咪**、**扔出毛线球 / 收起毛线球**、**设置…**（`⌘,`）、**退出 Cat Cursor**（`⌘Q`）。
+- **全局快捷键**：`⌃⌥⌘C`（`Ctrl + Option + Command + C`）随时快速暂停或启用猫咪。
+
+纯 AppKit 卡片式设置面板自动适配浅色与深色模式，包含 4 个标签页：
+
+1. **通用**：启用猫咪、开机自启动（基于 `SMAppService`，需移入 `/Applications` 目录）、全局快捷键提示、隐藏原生鼠标箭头、打字时自动隐藏、全屏应用时自动暂停（`0 Hz`）。
+2. **外观**：
+   - 独立 Metal 实时展示舞台（每 **30 秒**随机不重复轮播全部 16 个动作，点击画布可立即切换下一个，下方实时显示当前动作的触发条件说明）；
+   - **4×4 全动作切换矩阵**，点击任意按钮立即演示该动作 30 秒；
+   - 黑猫 / 橘猫外观选择卡片；
+   - `50% ~ 150%` 缩放滑块（支持拖动、悬停滚轮微调与一键重置 `116%`）；
+   - 切换离开「外观」页、最小化或窗口被其他应用完全遮挡时，预览画布自动 **0 Hz 停帧**并释放显存。
+3. **音效**：音效开关、音量滑块（支持滚轮微调 `0% ~ 100%`），以及全部 7 组 14 段音效的场景说明与实时试听按钮（随当前猫外观音调播放）。
+4. **关于**：动态渲染应用徽标、版本号、架构与隐私声明。
+
+---
+
+## 多显示器、原生光标与隐私设计
+
+- **多显示器与异构 DPI 无缝切换**：
+  - 按在线显示器预热独立紧致 `CatPanel` 槽位（`fallbackPanel` 按需懒加载），非活跃屏窗口透明且零渲染，切屏同帧完成交接，消除重影与残影；
+  - 针对异构 DPI 共享接缝自动钳制窗口边界，并由着色器 `viewScale` 精确反向补偿偏移，猫脚底世界坐标零脱离；
+  - 切换显示器后 `60ms` 异步防抖重绑 `CADisplayLink`，适配不同屏幕的刷新率（最高 `120Hz` ProMotion）与缩放比例。
+- **原生光标智能隐藏与语义回显**：
+  - 启用隐藏原生箭头时，通过独立 `96×96 pt` 光标点浮窗展示圆点定位；遇到文本输入（I-beam）、手型链接、窗口缩放等语义光标时，按所在屏幕真实 `backingScaleFactor` 自动抓取回显；
+  - 自动过滤 macOS「摇动鼠标指针以定位」放大箭头并节流，避免大位图拷贝；遇第三方应用抢占光标时自动退避避免闪烁；
+  - 退出或捕获 `SIGTERM` / `SIGINT` 信号时必恢复系统原生鼠标箭头。
+- **零权限与隐私保护**：
+  - 不使用 `CGEventTap`，不请求辅助功能（Accessibility）或输入监控（Input Monitoring）权限；
+  - 「打字时自动隐藏」仅读取系统键盘按下事件计数，绝不读取、记录或上传任何按键内容；
+  - 菜单栏弹出期间自动轻柔缩身（`0.58x`）避免遮挡菜单文字。
+
+---
+
+## 性能与资源占用
+
+以下数据采集自 macOS `27.2.1`（`arm64`，双屏：内建 Retina 120Hz + 外接 2560×1440 75Hz）：
+
+| 指标 | 实测值 | 机制说明 |
+| :--- | :--- | :--- |
+| 应用二进制体积 | `1.7 MB`（Universal `arm64 + x86_64`） | 离线预编译 `default.metallib` 仅 `48 KB`；单架构 `arm64` 约 `838 KB` |
+| 常驻物理内存（Footprint） | **`31.3 MB`**（峰值 `32.3 MB`） | 桌面双缓冲 `260×260 pt` 紧致浮窗，停帧/暂停缩回 `1×1` 释放 IOSurface 并收缩顶点峰值缓冲 |
+| 桌面活跃 CPU | **`1.5%`** | 120Hz 全热路径脏检查，消除静止期无谓 `setFrameOrigin`、`alphaValue`、`syncLoops` 与 `NSScreen.screens` 调用 |
+| GPU Compute 管线 | **`5 Pass`** | `160×160` 距离场 + `threadgroup` `18×18` 共享内存合并 `3×3` 平滑卷积 + 整猫与阴影 AABB 双重早退 |
+| 睡眠 / 锁屏 / 全屏能耗 | **`8 Hz / 0 Hz`** | 深度睡眠降至 `8Hz`；锁屏与全屏应用自动停帧并暂停输入轮询；`allowsNextDrawableTimeout = false` 防主线程卡顿 |
+| 音频内存与后台唤醒 | 空闲 **`0 Hz` 挂起** | `22.05kHz` 单声道懒加载 + 3 节点拓扑；空闲 `1.5s` `pause()`、`10s` `stop()` 回收大缓冲并挂起定时器 |
+| 自动化回归测试 | **`28 / 28 PASS`** | 覆盖 16 动作、14 音频、多线程并发、0Hz 挂起、离屏双线程零竞态、异构 DPI 接缝与追回加速曲线 |
+
+> 注：打开设置面板后，macOS 27 系统 AppKit 控件框架会动态加载界面渲染组件缓存；关闭设置面板会立即停帧并释放预览显存与顶点缓冲。
+
+---
+
+## 构建、安装与诊断
+
+### 环境要求
+
+- macOS `14.0+`
+- Xcode Command Line Tools（`swiftc`、`codesign`、`lipo`）
+- `MetalToolchain`（可选；安装后离线预编译 `default.metallib`，未安装时自动打包 `.metal` 源码回退）
+
+### 常用构建命令
 
 ```zsh
-# 构建 Universal 二进制（arm64 + x86_64）并打包 .app（不安装到 ~/Applications）
+# 构建当前架构并打包至 build/Cat Cursor.app（不安装）
+./build.sh --no-install
+
+# 构建 Universal Binary（arm64 + x86_64）
 ./build.sh --universal --no-install
 
-# 运行 20 项全链路逻辑与资源回归测试
-"build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
+# 构建并安装到 ~/Applications/Cat Cursor.app
+./build.sh --universal --install
 
 # 可选：Developer ID 签名、公证并生成 DMG
 SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE="my-profile" ./build.sh --universal --dmg --no-install
 ```
 
----
+### 自动化测试与离线导出
 
-## 技术栈与核心亮点
+```zsh
+# 运行全部 28 项核心逻辑、并发安全、能耗与物理回归测试
+"build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
 
-- **零重型框架依赖**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit。
-- **Metal 2-Pass GPU SDF 渲染**：CPU 输出 ≤ 150 个 3D 椭球至共享环形 `MTLBuffer`，GPU Pass 1 写入 `256×256 R16Float` 单通道距离场（仅 128 KB）并做平滑融合，Pass 2 双线性采样直接画出无限抗锯齿的纯白贴纸描边（`outline = 3.1`）、本体填色、内轮廓边与柔和地面半影，同帧叠加矢量 Pass 绘制条纹、眼睛、星星、`Z z`、爱心、呼噜波纹与抖动 `MEOW!` 气泡。
-- **紧致多浮窗架构**：严禁全屏透明大窗。猫主窗固定紧致尺寸（`260×260 pt` 双缓冲，菜单弹出缩小时改为 Shader 内缩放，避免逐帧重建 Metal Drawable）、独立 `96×96 pt` 光标点/语义回显窗、按需创建的独立毛线球浮窗与动态前后遮挡排序。
-- **macOS 三大限制系统级解法**：
-  1. **全局隐藏原生箭头 + 语义光标回显**：动态 `dlsym` 调用私有 CGS API 隐藏默认箭头，遇 I-beam / 手型 / 缩放光标自动按真实 `backingScaleFactor` 抓取回显；提供菜单栏开关一键切回纯公开 API 伴随模式，配紧急快捷键 `Ctrl+Opt+Cmd+C`。
-  2. **零权限全局输入**：放弃 `CGEventTap`，组合 `NSEvent.mouseLocation`、`NSEvent.pressedMouseButtons`、免权限全局/本地 `NSEvent` 点击监听（按 `ev.eventNumber` 去重）、`.scrollWheel` 全局监听、键盘计数淡出与 Carbon `RegisterEventHotKey`。
-  3. **多显示器 / 混搭刷新率 / 动态 DPI**：单屏归属干净迁移（`orderOut` → 切 `backingScaleFactor` → `jumpToScreenBoundary` → 重建 `CADisplayLink`），仅钳制异构 DPI 共享接缝边并用 Shader `viewScale.zw` 精确补偿偏移（偏差 `2.38e-6 pt`）。
-- **资源唯一基准**：全部视觉配色、3D 骨骼比例、16 个动作 Clip、物理阈值与内嵌音频 100% 取自 `https://cat-cursor-xi.vercel.app/#sheet`（及其 `/app.js`）。首期启用 **黑猫 (`black`) + 橘猫 (`orange`)**、全部 **16 个动作**、**毛线球**与 **14 段核心音频**，架构预留其余 **5 种动物**（`dog`、`pug`、`dachshund`、`hamster`、`rabbit`）与 **29 段音频**扩展位。
+# 导出 8 方向双猫轮廓与条纹视觉验收图（1920×480）
+"build/Cat Cursor.app/Contents/MacOS/CatCursor" --sheet-dump /tmp/cat_sheet.png
 
----
-
-## 开发环境要求
-
-- **目标系统**：macOS 14.0+（Apple Silicon `arm64` / Intel `x86_64` Universal Binary）
-- **开发工具**：Xcode Command Line Tools、`MetalToolchain`（可选；安装后离线预编译 `default.metallib`，未安装时自动回退至 `MTLBinaryArchive` 缓存方案）、`afconvert`、`git`
-
-本机已验证环境：
-
-- macOS `27.2.1`（`arm64`，Build `26B131`）
-- Swift `6.4.4`（`swiftlang-6.4.4.3.6`）
-- Xcode `27.3`（Build `27C47`）
-- `MetalToolchain`：`installed`（`Apple metal version 32023.928`，`metallib` 可用）
-- `afconvert` / `git`：就绪
+# 导出 4×4 全 16 动作与特效视觉验收图（960×960）
+"build/Cat Cursor.app/Contents/MacOS/CatCursor" --actions-dump /tmp/cat_actions.png
+```
 
 ---
 
-## 规划文档导航
+## 项目目录结构
 
-| 文档 | 内容摘要 |
-| :--- | :--- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 内存量化预算、代码目录蓝图、Metal 2-Pass GPU SDF 管线、紧致多浮窗设计、macOS 三大限制落地方案、音频子系统与隐私合规 |
-| [docs/ASSET_SPEC.md](docs/ASSET_SPEC.md) | 唯一来源提取管线、黑猫/橘猫及 5 种预留动物色值与骨骼比例、全局视觉常量、16 个动作 Clip、物理与毛线球阈值、43 段音频清单与循环参数 |
-| [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | Phase 0 ~ Phase 6 分阶段实施任务、产物清单、量化验收标准与风险应对 |
+```text
+cat-cursor/
+├── build.sh                                # 构建脚本（离线 metallib、Universal、签名公证、DMG）
+├── Resources/
+│   ├── Info.plist                          # Bundle 元信息（LSUIElement=true, min macOS 14.0）
+│   └── Sounds/                             # 14 段 .m4a 音效与循环区间 manifest.json
+├── Shaders/
+│   ├── CatSDF.metal                        # 5-Pass Compute SDF、AABB 早退、3×3 共享内存卷积与合成
+│   └── CatVectorFX.metal                   # 条纹裁剪、五官与前景/后景矢量特效着色器
+├── Sources/
+│   ├── App/
+│   │   ├── main.swift                      # 极简启动与 CLI 诊断入口
+│   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与依赖注入
+│   │   ├── Preferences.swift               # os_unfair_lock 线程安全偏好存储与音频快照
+│   │   ├── DiagnosticsRunner.swift         # 离线导图与 28 项自动化回归测试
+│   │   └── Settings/
+│   │       ├── SettingsWindowController.swift  # 4 Tab 卡片式设置面板与遮挡 0Hz 停帧调度
+│   │       ├── CatPreviewView.swift            # 独立 1 槽 Metal 预览画布与 30s 动作轮播器
+│   │       └── SettingsUIKit.swift             # 动态深浅色主题色表、滚轮滑块与卡片控件工厂
+│   ├── Audio/
+│   │   └── SoundEngine.swift               # 22.05kHz 单声道懒加载引擎与 0Hz 空闲挂起定时器
+│   ├── Common/
+│   │   └── MathTypes.swift                 # 向量/投影数学工具与 Swift/Metal 对齐结构体
+│   ├── Overlay/
+│   │   ├── CatPanel.swift                  # 紧致透明金属画布浮窗与显存释放
+│   │   ├── OverlayCoordinator.swift        # 多屏槽位预热、60ms 防抖 DisplayLink 与帧调度
+│   │   ├── PointerOverlay.swift            # 原生光标智能隐藏退避与语义光标回显窗
+│   │   └── YarnPanel.swift                 # 按需创建的毛线球浮窗与深度排序
+│   ├── Physics/
+│   │   ├── Follower.swift                  # 16 动作状态机、摇晃识别、拍爪叠加层与渐进加速追回
+│   │   ├── InputMonitor.swift              # 零权限输入监听、eventNumber 去重与后台低频轮询
+│   │   └── YarnPhysics.swift               # 毛线球重力、弹性碰撞与 15 节拖尾物理
+│   ├── Renderer/
+│   │   ├── MetalContext.swift              # Metal 设备与 Compute/Render 管线加载
+│   │   ├── CatRenderer.swift               # 实例化双缓冲渲染器与线程安全离屏导出
+│   │   └── VectorFXBuilder.swift           # 星星、Z z、爱心、呼噜波纹、拍击线与 MEOW! 气泡构建
+│   └── Rig/
+│       ├── SpeciesConfig.swift             # 黑猫 / 橘猫配色与骨骼维度配置
+│       ├── Pose.swift                      # 骨骼姿态数据结构与插值
+│       ├── Clips.swift                     # 全部 16 个动作关键帧曲线采样
+│       ├── SkeletonSolver.swift            # 3D 骨骼 IK、尾巴递推、椭球投影与包围盒计算
+│       ├── SkeletonSolver+Stripes.swift    # 橘猫虎斑条纹丝带（热路径复用缓冲零堆分配）
+│       └── SkeletonSolver+Face.swift       # 颅骨投影五官、加载圈与矢量三角化
+└── docs/
+    ├── ARCHITECTURE.md                     # 架构设计文档
+    ├── ASSET_SPEC.md                       # 视觉与音频规格文档
+    └── IMPLEMENTATION_PLAN.md              # 分阶段实施文档
+```
 
 ---
 
-## 致谢与参考
+## 技术架构要点
 
-- 视觉设计、动作状态、物理参数与音频资源来源：[cat-cursor-xi.vercel.app/#sheet](https://cat-cursor-xi.vercel.app/#sheet)（概念源自 `@bitan_builds`）。
-- macOS 零权限输入、私有 CGS 光标隐藏与紧致浮窗架构参考：[brocketdesign/cat-cursor](https://github.com/brocketdesign/cat-cursor)。
+1. **5-Pass Metal Compute + 矢量混合管线**：
+   - CPU 解算每帧 ≤ 150 个 3D 椭球及 2D 投影包围盒，写入共享环形 `MTLBuffer`；
+   - GPU Compute 依次执行 `sdf_build_parts` → `sdf_blur_3x3` ×2 → `sdf_merge_tail` → `sdf_blur_3x3`，最终平滑距离场写入 `texA`；
+   - Render Pass 在同一命令缓冲区内按顺序合成：地面投影与外晕 → 后景特效 → 白边贴纸与毛色本体 → 裁剪后的橘猫条纹 → 眼睛/口腔/加载圈 → 内轮廓分界描边 → 前景特效。
+2. **线程安全与渲染实例隔离**：
+   - `Preferences` 全属性由 `os_unfair_lock` 保护，后台音频队列仅消费不可变快照与私有副本；
+   - 桌面 `CatRenderer.shared`（双缓冲）与设置预览画布（独立 1 槽实例）彻底隔离 `semaphore`，避免彼此抢锁掉帧；
+   - 离屏 `renderToCGImage`（菜单栏图标 / 关于页 / 导出验收图）使用一次性局部临时纹理与缓冲，杜绝与在飞桌面帧竞态。
+3. **全方位防卡顿保护**：
+   - 所有 `CAMetalLayer` 关闭 `allowsNextDrawableTimeout`，本机 GPU 满载时优雅跳帧而不阻塞主线程；
+   - 后台 `CGWindowListCopyWindowInfo` 降频至 `0.75s` 且未开启全屏暂停时提前中止遍历，降低 WindowServer 锁竞争；
+   - 锁屏时同步停止输入轮询并释放画布显存，本地事件监听自动过滤设置面板等普通窗口点击避免误触发拍爪。
+
+---
+
+## 常见问题
+
+**Q：设置面板里的「开机自启动」打开后提示失败怎么办？**
+请将 `Cat Cursor.app` 移动到 `/Applications` 目录后再开启该开关；macOS 的 `SMAppService` 仅支持从标准应用目录注册登录项。
+
+**Q：不想隐藏系统默认鼠标箭头，可以只留一只小猫伴随吗？**
+可以。在菜单栏右击小猫 → **设置…** → **通用**，关闭 **隐藏原生鼠标箭头** 即可切回原生光标伴随模式；也可以随时按 `⌃⌥⌘C` 暂停/启用。
+
+**Q：玩全屏游戏或看全屏视频时想让猫咪完全不占性能怎么办？**
+在 **设置…** → **通用** 中开启 **全屏应用时自动暂停**，检测到全屏普通窗口后应用会自动停帧至 `0 Hz` 并恢复原生光标，退出全屏后自动恢复。
+
+**Q：在没有安装 `MetalToolchain` 的 Mac 上能否正常构建？**
+可以。`build.sh` 会自动检测环境；未检测到 `xcrun metal` 时会打包 `Shaders/*.metal` 源码并在首次启动时通过运行时编译回退加载。
