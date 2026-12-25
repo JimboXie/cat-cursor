@@ -381,6 +381,22 @@ private func runSelfTest() -> Int32 {
         "眩晕原地演出与起身奔跑追回 + purr 打断通过 (spin=\(String(format: "%.2f", maxJumpDuringSpin))pt, run=\(sawRunAfterSpin), recF=\(recoveryFrames), recJump=\(String(format: "%.1f", maxJumpRecovery))pt, final=\(String(format: "%.1f", finalDizzyDist))pt, purrCancel=\(purrCancelled))"
     )
 
+    // 18. 异构 DPI 双屏接缝无缝交接断言（绝不跨缝骑出双猫 + 两屏猫脚底世界 X 误差 < 0.5pt）
+    let s0 = CGRect(x: 0, y: 0, width: 2056, height: 1329)
+    let s1 = CGRect(x: 2056, y: 212, width: 2560, height: 1440)
+    let winSz = CGSize(width: 260, height: 260)
+    let seamCat = CGPoint(x: 2040, y: 600)
+    let p0 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, screenFrame: s0, screenScale: 2.0, otherScreens: [(s1, 1.0)])
+    let p1 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, screenFrame: s1, screenScale: 1.0, otherScreens: [(s0, 2.0)])
+    let vs0 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, shrinkFactor: 1.0, clampedShiftPt: p0.shiftPt)
+    let vs1 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, shrinkFactor: 1.0, clampedShiftPt: p1.shiftPt)
+    let footWorldX0 = p0.origin.x + winSz.width * 0.5 + CGFloat(-vs0.z / vs0.x) * (winSz.width * 0.5)
+    let footWorldX1 = p1.origin.x + winSz.width * 0.5 + CGFloat(-vs1.z / vs1.x) * (winSz.width * 0.5)
+    let seamBounded = (p0.origin.x + winSz.width <= s0.maxX + 0.01) && (p1.origin.x >= s1.minX - 0.01)
+    let seamErr0 = abs(footWorldX0 - seamCat.x)
+    let seamErr1 = abs(footWorldX1 - seamCat.x)
+    check(seamBounded && seamErr0 < 0.5 && seamErr1 < 0.5, "异构 DPI 双屏接缝零重影与无缝交接通过 (bound=\(seamBounded), err0=\(String(format: "%.5f", seamErr0))pt, err1=\(String(format: "%.5f", seamErr1))pt)")
+
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
 }

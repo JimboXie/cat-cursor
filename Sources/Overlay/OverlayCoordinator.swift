@@ -3,13 +3,24 @@ import QuartzCore
 
 /// 浮窗总调度器：
 /// - 免权限事件即时唤醒（点击响应 < 2ms）
-/// - 单屏归属迁移 + 仅钳制异构 DPI 共享接缝边 + Shader 逻辑偏移补偿（边缘/接缝零脱离 + 多屏零分身）
+/// - 按显示器预热独立 CatPanel 槽位：切屏同帧隐藏旧屏、显露新屏并直接提交首帧（零 orderOut/IOSurface 重建阻塞、零双猫重影）
+/// - CADisplayLink 绑定目标屏并在切屏后 60ms 异步防抖重绑，避免接缝微抖反复销毁重建
 final class OverlayCoordinator: NSObject {
     static let baseWindowSize: CGFloat = 260.0
     static let baseViewHalfLogic: Float = 112.0
     static let baseCenterOffsetY: Float = -42.0
 
-    let panel: CatPanel
+    private let fallbackPanel: CatPanel
+    private var panelsByDisplay: [CGDirectDisplayID: CatPanel] = [:]
+    private var cachedScreens: [NSScreen] = []
+    private var activeDisplayID: CGDirectDisplayID = 0
+    private var displayLinkDisplayID: CGDirectDisplayID = 0
+    private var displayLinkRebindWork: DispatchWorkItem?
+
+    var activePanel: CatPanel {
+        panelsByDisplay[activeDisplayID] ?? fallbackPanel
+    }
+
     let pointerOverlay = PointerOverlay()
     let yarnPanel = YarnPanel()
     let follower = Follower()
@@ -33,7 +44,7 @@ final class OverlayCoordinator: NSObject {
 
     override init() {
         let sz = CGSize(width: Self.baseWindowSize, height: Self.baseWindowSize)
-        self.panel = CatPanel(size: sz)
+        self.fallbackPanel = CatPanel(size: sz)
         super.init()
 
         follower.onHit = { [weak self] side, _ in
@@ -58,6 +69,10 @@ final class OverlayCoordinator: NSObject {
         }
     }
 
+    private static func displayID(of screen: NSScreen) -> CGDirectDisplayID {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+
     /// 供自检验证 Shader 接缝偏移补偿数学公式
     static func compensatedViewScale(windowWidth: CGFloat, shrinkFactor: Float, clampedShiftPt: CGPoint) -> V4 {
         let halfLogic = baseViewHalfLogic / max(0.35, shrinkFactor)
@@ -67,10 +82,101 @@ final class OverlayCoordinator: NSObject {
         return V4(halfLogic, halfLogic, compX, compY)
     }
 
+    /// 计算窗口在本屏内的对齐原点（仅钳制异构 DPI 共享接缝边，外边缘自由滑动）
+    static func clampedWindowOrigin(
+        catPos: CGPoint,
+        windowSize: CGSize,
+        screenFrame: CGRect,
+        screenScale: CGFloat,
+        otherScreens: [(frame: CGRect, scale: CGFloat)]
+    ) -> (origin: CGPoint, shiftPt: CGPoint) {
+        let k = windowSize.width / CGFloat(baseViewHalfLogic * 2.0)
+        let bs = max(1.0, screenScale)
+        let rawX = catPos.x - windowSize.width * 0.5
+        let rawY = catPos.y - (windowSize.height * 0.5 + CGFloat(baseCenterOffsetY) * k)
+        var clampedX = rawX
+        var clampedY = rawY
+
+        for other in otherScreens where abs(other.scale - screenScale) > 0.1 {
+            let o = other.frame
+            let overlapY = min(screenFrame.maxY, o.maxY) > max(screenFrame.minY, o.minY)
+            let overlapX = min(screenFrame.maxX, o.maxX) > max(screenFrame.minX, o.minX)
+            if overlapY {
+                if abs(o.minX - screenFrame.maxX) < 4.0 { clampedX = min(clampedX, screenFrame.maxX - windowSize.width) }
+                if abs(o.maxX - screenFrame.minX) < 4.0 { clampedX = max(clampedX, screenFrame.minX) }
+            }
+            if overlapX {
+                if abs(o.minY - screenFrame.maxY) < 4.0 { clampedY = min(clampedY, screenFrame.maxY - windowSize.height) }
+                if abs(o.maxY - screenFrame.minY) < 4.0 { clampedY = max(clampedY, screenFrame.minY) }
+            }
+        }
+
+        let alignedX = (clampedX * bs).rounded() / bs
+        let alignedY = (clampedY * bs).rounded() / bs
+        return (CGPoint(x: alignedX, y: alignedY), CGPoint(x: alignedX - rawX, y: alignedY - rawY))
+    }
+
+    private func targetWindowSize() -> CGSize {
+        let s = CGFloat(Preferences.shared.scale / 1.16)
+        let side = (Self.baseWindowSize * max(0.85, s)).rounded(.up)
+        return CGSize(width: side, height: side)
+    }
+
+    private func applyPanelSize(_ panel: CatPanel, size: CGSize, explicitScale: CGFloat) {
+        if panel.frame.size != size {
+            panel.setContentSize(size)
+            panel.metalView.frame = CGRect(origin: .zero, size: size)
+        }
+        panel.metalView.syncBackingScale(explicitScale: explicitScale)
+    }
+
+    /// 刷新屏幕缓存并为每个在线显示器预热独立 CatPanel（非活跃面板 alpha=0 零 GPU 渲染）
+    private func syncPanelsForScreens() {
+        cachedScreens = NSScreen.screens
+        let sz = targetWindowSize()
+        var aliveIDs = Set<CGDirectDisplayID>()
+
+        for scr in cachedScreens {
+            let id = Self.displayID(of: scr)
+            aliveIDs.insert(id)
+            if let existing = panelsByDisplay[id] {
+                applyPanelSize(existing, size: sz, explicitScale: scr.backingScaleFactor)
+                if !existing.isVisible {
+                    existing.alphaValue = 0
+                    existing.orderFrontRegardless()
+                }
+            } else {
+                let p = CatPanel(size: sz)
+                applyPanelSize(p, size: sz, explicitScale: scr.backingScaleFactor)
+                p.setFrameOrigin(CGPoint(x: scr.frame.midX - sz.width * 0.5, y: scr.frame.midY - sz.height * 0.5))
+                p.alphaValue = 0
+                p.orderFrontRegardless()
+                panelsByDisplay[id] = p
+            }
+        }
+
+        for id in Array(panelsByDisplay.keys) where !aliveIDs.contains(id) {
+            panelsByDisplay[id]?.orderOut(nil)
+            panelsByDisplay.removeValue(forKey: id)
+        }
+    }
+
+    private func hideInactivePanels() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (id, p) in panelsByDisplay where id != activeDisplayID && p.alphaValue != 0 {
+            p.alphaValue = 0
+        }
+        if panelsByDisplay[activeDisplayID] != nil && fallbackPanel.alphaValue != 0 {
+            fallbackPanel.alphaValue = 0
+        }
+        CATransaction.commit()
+    }
+
     private func screenContaining(_ point: CGPoint) -> NSScreen? {
-        let screens = NSScreen.screens
-        if let hit = screens.first(where: { $0.frame.contains(point) }) { return hit }
-        return activeScreen ?? NSScreen.main ?? screens.first
+        if cachedScreens.isEmpty { cachedScreens = NSScreen.screens }
+        if let hit = cachedScreens.first(where: { $0.frame.contains(point) }) { return hit }
+        return activeScreen ?? NSScreen.main ?? cachedScreens.first
     }
 
     func start() {
@@ -79,16 +185,19 @@ final class OverlayCoordinator: NSObject {
         lastTime = 0
         let prefs = Preferences.shared
         let ptr = NSEvent.mouseLocation
+        syncPanelsForScreens()
         activeScreen = screenContaining(ptr)
-        let scale = activeScreen?.backingScaleFactor ?? 2.0
+        activeDisplayID = activeScreen.map(Self.displayID(of:)) ?? 0
 
         follower.reset(at: ptr, scale: prefs.scale)
-        inputMonitor.updateScreenFrames(NSScreen.screens.map(\.frame))
+        inputMonitor.updateScreenFrames(cachedScreens.map(\.frame))
         inputMonitor.start()
-        updateWindowSizeIfNeeded(explicitScale: scale)
-        updateWindowOrigin(screen: activeScreen)
-        renderCurrentFrame(prefs: prefs)
-        panel.orderFrontRegardless()
+
+        let cur = activePanel
+        hideInactivePanels()
+        updateWindowOrigin(panel: cur, screen: activeScreen)
+        renderCurrentFrame(into: cur, prefs: prefs)
+        cur.alphaValue = CGFloat(follower.typingAlpha)
         registerObservers()
         if !screenLocked && !pausedForFullscreen {
             rebuildDisplayLink(for: activeScreen)
@@ -98,8 +207,11 @@ final class OverlayCoordinator: NSObject {
     func stop() {
         guard running else { return }
         running = false
+        displayLinkRebindWork?.cancel()
+        displayLinkRebindWork = nil
         displayLink?.invalidate()
         displayLink = nil
+        displayLinkDisplayID = 0
         inputMonitor.stop()
         pointerOverlay.restore()
         yarnPanel.dismiss()
@@ -109,9 +221,14 @@ final class OverlayCoordinator: NSObject {
         for o in distObservers { DistributedNotificationCenter.default.removeObserver(o) }
         distObservers.removeAll()
         activeScreen = nil
+        activeDisplayID = 0
         clampedShiftPt = .zero
         pausedForFullscreen = false
-        panel.orderOut(nil)
+        for p in panelsByDisplay.values {
+            p.alphaValue = 0
+            p.orderOut(nil)
+        }
+        fallbackPanel.orderOut(nil)
     }
 
     func refreshFullscreenPause() {
@@ -119,24 +236,43 @@ final class OverlayCoordinator: NSObject {
         guard shouldPause != pausedForFullscreen else { return }
         pausedForFullscreen = shouldPause
         if shouldPause {
+            displayLinkRebindWork?.cancel()
+            displayLinkRebindWork = nil
             displayLink?.invalidate()
             displayLink = nil
-            panel.orderOut(nil)
+            displayLinkDisplayID = 0
+            for p in panelsByDisplay.values {
+                p.alphaValue = 0
+                p.orderOut(nil)
+            }
+            fallbackPanel.orderOut(nil)
             pointerOverlay.restore()
             yarnPanel.dismiss()
             SoundEngine.shared.stopAll()
         } else if running && !screenLocked {
             lastTime = 0
+            syncPanelsForScreens()
             activeScreen = screenContaining(NSEvent.mouseLocation)
-            panel.orderFrontRegardless()
+            activeDisplayID = activeScreen.map(Self.displayID(of:)) ?? 0
+            let cur = activePanel
+            hideInactivePanels()
+            updateWindowOrigin(panel: cur, screen: activeScreen)
+            renderCurrentFrame(into: cur, prefs: Preferences.shared)
+            cur.alphaValue = CGFloat(follower.typingAlpha)
             rebuildDisplayLink(for: activeScreen)
         }
     }
 
     func refreshScale() {
-        let scale = activeScreen?.backingScaleFactor ?? 2.0
-        updateWindowSizeIfNeeded(explicitScale: scale)
-        updateWindowOrigin(screen: activeScreen)
+        let sz = targetWindowSize()
+        for scr in cachedScreens {
+            let id = Self.displayID(of: scr)
+            if let p = panelsByDisplay[id] {
+                applyPanelSize(p, size: sz, explicitScale: scr.backingScaleFactor)
+            }
+        }
+        applyPanelSize(fallbackPanel, size: sz, explicitScale: activeScreen?.backingScaleFactor ?? 2.0)
+        updateWindowOrigin(panel: activePanel, screen: activeScreen)
     }
 
     func triggerDemo(_ clip: ClipId) {
@@ -149,27 +285,22 @@ final class OverlayCoordinator: NSObject {
         yarnPanel.toggle(at: NSEvent.mouseLocation, scale: Preferences.shared.scale)
     }
 
-    private func updateWindowSizeIfNeeded(explicitScale: CGFloat) {
-        let s = CGFloat(Preferences.shared.scale / 1.16)
-        let side = (Self.baseWindowSize * max(0.85, s)).rounded(.up)
-        let sz = CGSize(width: side, height: side)
-        if panel.frame.size != sz {
-            panel.setContentSize(sz)
-            panel.metalView.frame = CGRect(origin: .zero, size: sz)
-        }
-        panel.metalView.syncBackingScale(explicitScale: explicitScale)
-    }
-
     private func registerObservers() {
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.running else { return }
-            self.inputMonitor.updateScreenFrames(NSScreen.screens.map(\.frame))
+            self.syncPanelsForScreens()
+            self.inputMonitor.updateScreenFrames(self.cachedScreens.map(\.frame))
             guard !self.screenLocked, !self.pausedForFullscreen else { return }
-            self.activeScreen = self.screenContaining(NSEvent.mouseLocation)
-            if let scr = self.activeScreen {
-                self.migrate(to: scr, pointer: NSEvent.mouseLocation, prefs: Preferences.shared)
-            }
+            let ptr = NSEvent.mouseLocation
+            self.activeScreen = self.screenContaining(ptr)
+            self.activeDisplayID = self.activeScreen.map(Self.displayID(of:)) ?? 0
+            let cur = self.activePanel
+            self.hideInactivePanels()
+            self.updateWindowOrigin(panel: cur, screen: self.activeScreen)
+            self.renderCurrentFrame(into: cur, prefs: Preferences.shared)
+            cur.alphaValue = CGFloat(self.follower.typingAlpha)
+            self.rebuildDisplayLink(for: self.activeScreen)
         })
 
         let ws = NSWorkspace.shared.notificationCenter
@@ -192,27 +323,51 @@ final class OverlayCoordinator: NSObject {
     private func handleScreenSleep(_ locked: Bool) {
         screenLocked = locked
         if locked {
+            displayLinkRebindWork?.cancel()
+            displayLinkRebindWork = nil
             displayLink?.invalidate()
             displayLink = nil
+            displayLinkDisplayID = 0
             pointerOverlay.restore()
             SoundEngine.shared.stopAll()
         } else if running {
             lastTime = 0
             if !pausedForFullscreen {
+                syncPanelsForScreens()
                 activeScreen = screenContaining(NSEvent.mouseLocation)
+                activeDisplayID = activeScreen.map(Self.displayID(of:)) ?? 0
+                hideInactivePanels()
                 rebuildDisplayLink(for: activeScreen)
             }
         }
     }
 
     private func rebuildDisplayLink(for screen: NSScreen?) {
+        displayLinkRebindWork?.cancel()
+        displayLinkRebindWork = nil
         displayLink?.invalidate()
-        let dl = panel.displayLink(target: self, selector: #selector(onFrame(_:)))
+        let dl = screen?.displayLink(target: self, selector: #selector(onFrame(_:)))
+            ?? activePanel.displayLink(target: self, selector: #selector(onFrame(_:)))
         let maxHz = Float(screen?.maximumFramesPerSecond ?? 60)
         currentHz = min(120, max(60, maxHz))
         dl.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: currentHz, preferred: currentHz)
         dl.add(to: .main, forMode: .common)
         displayLink = dl
+        displayLinkDisplayID = screen.map(Self.displayID(of:)) ?? 0
+    }
+
+    /// 切屏首帧提交后延迟 60ms 异步重绑 CADisplayLink，防止在接缝处微抖反复销毁重建
+    private func scheduleDisplayLinkRebind(for screen: NSScreen) {
+        let targetID = Self.displayID(of: screen)
+        if targetID == displayLinkDisplayID { return }
+        displayLinkRebindWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.running, !self.screenLocked, !self.pausedForFullscreen else { return }
+            guard let curScreen = self.activeScreen, Self.displayID(of: curScreen) != self.displayLinkDisplayID else { return }
+            self.rebuildDisplayLink(for: curScreen)
+        }
+        displayLinkRebindWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
     }
 
     private func boostFrameRate() {
@@ -234,59 +389,27 @@ final class OverlayCoordinator: NSObject {
         }
     }
 
-    private func migrate(to target: NSScreen, pointer: CGPoint, prefs: Preferences) {
-        panel.orderOut(nil)
-        pointerOverlay.orderOutTemporarily()
-        activeScreen = target
-
-        let newScale = target.backingScaleFactor
-        panel.metalView.syncBackingScale(explicitScale: newScale)
-        follower.jumpToScreenBoundary(pointer: pointer, scale: prefs.scale)
-        updateWindowOrigin(screen: target)
-        renderCurrentFrame(prefs: prefs)
-        panel.orderFrontRegardless()
-        rebuildDisplayLink(for: target)
-    }
-
-    /// 仅对「与不同 backingScaleFactor 屏幕相邻的共享接缝边」做钳制；外边缘完全放开自由滑动
-    /// 被钳制的偏移量写入 clampedShiftPt，并在 renderCurrentFrame 内补偿进 Shader viewScale，彻底消灭脱离
-    private func updateWindowOrigin(screen: NSScreen?) {
+    private func updateWindowOrigin(panel: CatPanel, screen: NSScreen?) {
         let sz = panel.frame.size
-        let k = sz.width / CGFloat(Self.baseViewHalfLogic * 2.0)
-        let bs = max(1.0, screen?.backingScaleFactor ?? 2.0)
-        let rawX = follower.catPos.x - sz.width * 0.5
-        let rawY = follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
-        var clampedX = rawX
-        var clampedY = rawY
-
-        if let scr = screen {
-            let f = scr.frame
-            for other in NSScreen.screens where other !== scr && abs(other.backingScaleFactor - scr.backingScaleFactor) > 0.1 {
-                let o = other.frame
-                let overlapY = min(f.maxY, o.maxY) > max(f.minY, o.minY)
-                let overlapX = min(f.maxX, o.maxX) > max(f.minX, o.minX)
-                if overlapY {
-                    if abs(o.minX - f.maxX) < 4.0 { clampedX = min(clampedX, f.maxX - sz.width) }
-                    if abs(o.maxX - f.minX) < 4.0 { clampedX = max(clampedX, f.minX) }
-                }
-                if overlapX {
-                    if abs(o.minY - f.maxY) < 4.0 { clampedY = min(clampedY, f.maxY - sz.height) }
-                    if abs(o.maxY - f.minY) < 4.0 { clampedY = max(clampedY, f.minY) }
-                }
-            }
+        guard let scr = screen else {
+            clampedShiftPt = .zero
+            return
         }
-
-        let alignedX = (clampedX * bs).rounded() / bs
-        let alignedY = (clampedY * bs).rounded() / bs
-        clampedShiftPt = CGPoint(x: alignedX - rawX, y: alignedY - rawY)
-
-        let origin = CGPoint(x: alignedX, y: alignedY)
-        if origin != panel.frame.origin {
-            panel.setFrameOrigin(origin)
+        let others = cachedScreens.filter { $0 !== scr }.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
+        let res = Self.clampedWindowOrigin(
+            catPos: follower.catPos,
+            windowSize: sz,
+            screenFrame: scr.frame,
+            screenScale: scr.backingScaleFactor,
+            otherScreens: others
+        )
+        clampedShiftPt = res.shiftPt
+        if res.origin != panel.frame.origin {
+            panel.setFrameOrigin(res.origin)
         }
     }
 
-    private func renderCurrentFrame(prefs: Preferences) {
+    private func renderCurrentFrame(into panel: CatPanel, prefs: Preferences) {
         let effScale = prefs.scale * follower.shrinkFactor
         let viewScale = Self.compensatedViewScale(
             windowWidth: panel.frame.size.width,
@@ -319,10 +442,25 @@ final class OverlayCoordinator: NSObject {
             let prefs = Preferences.shared
             let sample = inputMonitor.sample(dt: dt)
 
-            if let targetScreen = screenContaining(sample.position), targetScreen !== activeScreen {
-                migrate(to: targetScreen, pointer: sample.position, prefs: prefs)
-                return
+            var switchedScreen: NSScreen?
+            if let targetScreen = screenContaining(sample.position) {
+                let targetID = Self.displayID(of: targetScreen)
+                if targetID != activeDisplayID {
+                    let oldPanel = activePanel
+                    activeScreen = targetScreen
+                    activeDisplayID = targetID
+                    switchedScreen = targetScreen
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    oldPanel.alphaValue = 0
+                    CATransaction.commit()
+                    // 仅在光标距离过远（如瞬移/热插拔）时强制牵引；正常划过接缝保持猫坐标与速度 100% 连续
+                    if hypot(sample.position.x - follower.catPos.x, sample.position.y - follower.catPos.y) > 260.0 {
+                        follower.jumpToScreenBoundary(pointer: sample.position, scale: prefs.scale)
+                    }
+                }
             }
+            let curPanel = activePanel
             let screenScale = activeScreen?.backingScaleFactor ?? 2.0
 
             follower.step(dt: dt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping)
@@ -341,17 +479,24 @@ final class OverlayCoordinator: NSObject {
                 leftHeld: sample.leftHeld,
                 scale: prefs.scale,
                 catPos: follower.catPos,
-                catWindowNumber: panel.windowNumber
+                catWindowNumber: curPanel.windowNumber
             )
 
             SoundEngine.shared.syncLoops(state: follower.state, coat: prefs.coat)
 
-            updateWindowOrigin(screen: activeScreen)
-            panel.alphaValue = CGFloat(follower.typingAlpha)
-            panel.metalView.syncBackingScale(explicitScale: screenScale)
+            updateWindowOrigin(panel: curPanel, screen: activeScreen)
+            curPanel.metalView.syncBackingScale(explicitScale: screenScale)
 
             if follower.typingAlpha > 0.01 {
-                renderCurrentFrame(prefs: prefs)
+                renderCurrentFrame(into: curPanel, prefs: prefs)
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            curPanel.alphaValue = CGFloat(follower.typingAlpha)
+            CATransaction.commit()
+
+            if let target = switchedScreen {
+                scheduleDisplayLinkRebind(for: target)
             }
 
             if let dl = displayLink {
