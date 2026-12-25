@@ -338,22 +338,37 @@ private func runSelfTest() -> Int32 {
     Thread.sleep(forTimeInterval: 0.12)
     check(true, "22.05kHz 单声道循环切换与停机清缓存冷重载恢复正常")
 
-    // 17. 眩晕/转圈期间外圈平滑拖行与起身平滑追赶回归（单帧跳变 < 25pt，不再卡住->瞬移 172pt）
+    // 17. 眩晕原地演出与起身平滑冲刺追回 + purr360 远离自动打断（1:1 对齐 app.js）
     let fDizzy = Follower()
     fDizzy.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
     fDizzy.triggerDemo(.spinFall, duration: 3.6)
     var prevCat = fDizzy.catPos
-    var maxJumpPt: CGFloat = 0
+    var maxJumpDuringSpin: CGFloat = 0
+    var maxJumpRecovery: CGFloat = 0
     var dpx: CGFloat = 400
-    for i in 0..<480 { // 4.0s @ 120Hz：前 1.5s 以 400pt/s 拉出 600pt，后 2.5s 覆盖眩晕结束与恢复追回
+    for i in 0..<560 { // ~4.67s @ 120Hz：前 1.5s 拉出 600pt，完整覆盖 3.6s 眩晕与起身追回
         if i < 180 { dpx += CGFloat(400.0 * dt120) }
+        let wasSpin = (fDizzy.state == .spinFall)
         fDizzy.step(dt: dt120, sample: MouseSample(position: CGPoint(x: dpx, y: 400)), scale: 1.16, hideTyping: false)
         let jp = hypot(fDizzy.catPos.x - prevCat.x, fDizzy.catPos.y - prevCat.y)
-        if jp > maxJumpPt { maxJumpPt = jp }
+        if wasSpin && fDizzy.state == .spinFall {
+            if jp > maxJumpDuringSpin { maxJumpDuringSpin = jp }
+        } else {
+            if jp > maxJumpRecovery { maxJumpRecovery = jp }
+        }
         prevCat = fDizzy.catPos
     }
     let finalDizzyDist = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
-    check(maxJumpPt < 25.0 && finalDizzyDist < 80.0, "眩晕外圈拖行与恢复无瞬移卡顿 (maxJump=\(String(format: "%.1f", maxJumpPt))pt, finalDist=\(String(format: "%.1f", finalDizzyDist))pt)")
+
+    let fPurr = Follower()
+    fPurr.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    fPurr.triggerDemo(.purr360, duration: 2.6)
+    var purrCancelled = false
+    for i in 0..<40 { // 0.33s 拉远至 650pt（>120 地面单位且持续 >0.14s）
+        fPurr.step(dt: dt120, sample: MouseSample(position: CGPoint(x: 650, y: 400)), scale: 1.16, hideTyping: false)
+        if i > 20 && fPurr.state != .purr360 { purrCancelled = true; break }
+    }
+    check(maxJumpDuringSpin < 0.5 && maxJumpRecovery < 20.0 && finalDizzyDist < 65.0 && purrCancelled, "眩晕原地演出与起身追回 + purr 远离打断通过 (spinJump=\(String(format: "%.2f", maxJumpDuringSpin))pt, recJump=\(String(format: "%.1f", maxJumpRecovery))pt, final=\(String(format: "%.1f", finalDizzyDist))pt, purrCancel=\(purrCancelled))")
 
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0

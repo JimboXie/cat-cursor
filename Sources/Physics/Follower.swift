@@ -210,6 +210,7 @@ final class Follower {
     private var smoothSpeed: Float = 0
     private var dashTimer: Double = 0
     private var unlockCatchupSec: Double = 0
+    private var purrFarSec: Double = 0
     private var scrollUntil: Double = 0
     private var scrollRate: Float = 0
     private var scrollDir: Float = 1
@@ -252,6 +253,7 @@ final class Follower {
         smoothSpeed = 0
         dashTimer = 0
         unlockCatchupSec = 0
+        purrFarSec = 0
         state = .idle
         prevState = .idle
         activePaw = nil
@@ -306,8 +308,22 @@ final class Follower {
         blendTimer = 0
         prevState = state
         state = next
+        if next == .purr360 {
+            purrFarSec = 0
+        }
         if (prevState == .spinFall || prevState == .purr360) && next != .spinFall && next != .purr360 {
-            unlockCatchupSec = 0.45
+            if prevState == .spinFall {
+                shake.reset()
+                shakeCooldownUntil = max(shakeCooldownUntil, clockSec + Self.cooldownSec)
+            }
+            let ptr = lastMousePos ?? catPos
+            let exitDist = hypot(Float(ptr.x - catPos.x), Float(ptr.y - catPos.y))
+            if exitDist > Self.reach * 1.5 {
+                unlockCatchupSec = 0.55
+                dashTimer = 0.35
+            } else {
+                unlockCatchupSec = 0.45
+            }
         }
         if next == .sit || next == .loading || next == .lieDown || next == .sleep || (next == .wake && prevState != .lieDown && prevState != .sleep) {
             restAnchorPos = lastMousePos ?? catPos
@@ -380,8 +396,8 @@ final class Follower {
         let pointerActive = (pointerStillSec < 0.14)
         let wakeDist = hypot(Float(s.position.x - restAnchorPos.x), Float(s.position.y - restAnchorPos.y))
 
-        // 摇晃识别
-        if movePx > 0.5 && shake.add(x: Float(s.position.x), y: Float(s.position.y), timeMs: clockSec * 1000.0) {
+        // 摇晃识别（spinFall 期间跳过采样，防止起身瞬间二次连晕）
+        if state != .spinFall && movePx > 0.5 && shake.add(x: Float(s.position.x), y: Float(s.position.y), timeMs: clockSec * 1000.0) {
             if clockSec >= shakeCooldownUntil && !s.leftHeld {
                 let kind = shake.read(nowMs: clockSec * 1000.0)
                 if kind == .hard && state != .spinFall {
@@ -557,18 +573,7 @@ final class Follower {
             let dist = hypot(dx, dz)
 
             if locked {
-                // 眩晕/转圈期间鼠标在近处时原地演完动作；拉出外圈后沿 leashR 连续平滑拖行，绝不瞬移回 reach
-                let leashR = 220.0 / effScale
-                if dist > leashR {
-                    let excess = dist - leashR
-                    let rem = min(excess * exp(-sdt / 0.06), 45.0)
-                    let advance = max(0.0, excess - rem)
-                    let mx = (dx / dist) * advance
-                    let mz = (dz / dist) * advance
-                    catGx += mx
-                    catGz += mz
-                    totalMoveGround += hypot(mx, mz)
-                }
+                // 1:1 对齐原网页 app.js：spinFall 与 purr360 期间完全锁定原地演完动作，彻底消除停住->硬拖->停住卡顿
             } else if dist > Self.reach {
                 let excess = dist - Self.reach
                 let advance: Float
@@ -631,9 +636,16 @@ final class Follower {
             }
         } else if clockSec < scrollUntil && state != .spinFall {
             transition(to: .roll, blend: 0.14)
-        } else if state == .spinFall || state == .purr360 {
+        } else if state == .spinFall {
             clipTime += dtF / info.duration
             if clipTime >= 1.0 {
+                transition(to: .idle, blend: 0.14)
+            }
+        } else if state == .purr360 {
+            clipTime += dtF / info.duration
+            let farDist = hypot(ptrGx - catGx, ptrGz - catGz)
+            purrFarSec = farDist > 120.0 ? (purrFarSec + dt) : 0
+            if clipTime >= 1.0 || purrFarSec > 0.14 {
                 transition(to: .idle, blend: 0.14)
             }
         } else if state == .wake {

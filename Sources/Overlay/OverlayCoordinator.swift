@@ -229,7 +229,7 @@ final class OverlayCoordinator: NSObject {
         guard running && !screenLocked && !pausedForFullscreen else { return }
         boostFrameRate()
         let now = CACurrentMediaTime()
-        if isClick || (now - lastTime) > 0.010 {
+        if isClick || (now - lastTime) > 0.020 {
             stepAndRender(now: now)
         }
     }

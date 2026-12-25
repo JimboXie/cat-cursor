@@ -150,6 +150,7 @@ final class SkeletonSolver {
     private var scratchLeft: [V2] = []
     private var scratchRight: [V2] = []
     private var scratchPoly: [V2] = []
+    private var lastLiveSpan: Float = 152.0
 
     init() {
         rawEllipsoids.reserveCapacity(Self.maxEllipsoids)
@@ -686,7 +687,13 @@ final class SkeletonSolver {
                 abs(minX), abs(maxX),
                 abs(minY + 34.0), abs(maxY + 34.0)
             )
-            let span: Float = (maxExtent + 10.0) > 74.0 ? 196.0 : 152.0
+            let need = maxExtent + 10.0
+            if need > 74.0 {
+                lastLiveSpan = 196.0
+            } else if need < 64.0 {
+                lastLiveSpan = 152.0
+            }
+            let span = lastLiveSpan
             cellSize = span / Float(gridRes)
             gridMinX = -span * 0.5
             gridMinY = -34.0 - span * 0.5

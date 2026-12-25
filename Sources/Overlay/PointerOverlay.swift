@@ -28,8 +28,17 @@ enum SystemPointer {
         return unsafeBitCast(sym, to: VisibleFn.self)
     }()
 
+    private typealias SeedFn = @convention(c) () -> Int32
+    private static let seedFn: SeedFn? = {
+        guard let h = handle, let sym = dlsym(h, "CGSCurrentCursorSeed") ?? dlsym(h, "SLSCurrentCursorSeed") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: SeedFn.self)
+    }()
+
     static var isAvailable: Bool { isReady }
     static var isVisible: Bool { (visibleFn?() ?? 1) != 0 }
+    static var cursorSeed: Int32? { seedFn?() }
 
     static func hide() {
         guard isReady else { return }
@@ -53,6 +62,7 @@ enum SystemPointer {
     #else
     static var isAvailable: Bool { false }
     static var isVisible: Bool { true }
+    static var cursorSeed: Int32? { nil }
     static func hide() {}
     static func show() {}
     #endif
@@ -68,6 +78,10 @@ final class PointerOverlay {
     private var arrowSignature = ""
     private var lastSignature = ""
     private var lastScale: CGFloat = 0
+    private var lastCursorSeed: Int32 = Int32.min
+    private var lastCursorRefreshTime: CFTimeInterval = -10
+    private var rapidSeedBurstCount = 0
+    private var rapidSeedWindowStart: CFTimeInterval = 0
     private var pollAccum: Double = 0
     private var tick = 0
     private var shown = false
@@ -135,10 +149,31 @@ final class PointerOverlay {
             panel.setFrameOrigin(CGPoint(x: ox, y: oy))
             panel.alphaValue = typingHidden ? 0.0 : 1.0
 
-            pollAccum += dt
-            if pollAccum >= 0.1 {
-                pollAccum = 0
-                refreshSemanticCursor(scale: screenScale)
+            if let seed = SystemPointer.cursorSeed {
+                if seed != lastCursorSeed || abs(screenScale - lastScale) >= 0.01 {
+                    let now = CACurrentMediaTime()
+                    if seed != lastCursorSeed {
+                        if now - rapidSeedWindowStart > 0.25 {
+                            rapidSeedWindowStart = now
+                            rapidSeedBurstCount = 1
+                        } else {
+                            rapidSeedBurstCount += 1
+                        }
+                    }
+                    // 正常光标切换仅需 0.04s 响应；macOS 摇鼠放大动画（0.25s 内 seed 变化 >= 4 次）拉长至 0.25s 节流
+                    let minInterval: CFTimeInterval = rapidSeedBurstCount >= 4 ? 0.25 : 0.04
+                    if (now - lastCursorRefreshTime) >= minInterval || abs(screenScale - lastScale) >= 0.01 {
+                        lastCursorSeed = seed
+                        lastCursorRefreshTime = now
+                        refreshSemanticCursor(scale: screenScale)
+                    }
+                }
+            } else {
+                pollAccum += dt
+                if pollAccum >= 0.12 {
+                    pollAccum = 0
+                    refreshSemanticCursor(scale: screenScale)
+                }
             }
         } else {
             restore()
@@ -153,34 +188,39 @@ final class PointerOverlay {
     }
 
     private func refreshSemanticCursor(scale: CGFloat) {
-        guard let cur = NSCursor.currentSystem else { return }
-        let sig = Self.signature(cur)
-        guard sig != lastSignature || scale != lastScale else { return }
-        lastSignature = sig
-        lastScale = scale
+        autoreleasepool {
+            guard let cur = NSCursor.currentSystem else { return }
+            let sz = cur.image.size
+            // 超过 42pt 的系统光标为 macOS「摇动鼠标指针以定位」放大箭头，按默认箭头显示圆点以防闪现与大位图拷贝
+            let isMagnifiedArrow = (sz.width > 42.0 || sz.height > 42.0)
+            let sig = isMagnifiedArrow ? arrowSignature : Self.signature(cur)
+            guard sig != lastSignature || scale != lastScale else { return }
+            lastSignature = sig
+            lastScale = scale
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if sig == arrowSignature {
-            glyphLayer.isHidden = true
-            dotLayer.isHidden = false
-        } else {
-            var rect = CGRect(origin: .zero, size: cur.image.size)
-            let hints: [NSImageRep.HintKey: Any] = [
-                .ctm: NSAffineTransform(transform: AffineTransform(scale: scale))
-            ]
-            glyphLayer.contents = cur.image.cgImage(forProposedRect: &rect, context: nil, hints: hints)
-            glyphLayer.contentsScale = scale
-            glyphLayer.frame = CGRect(
-                x: 48 - cur.hotSpot.x,
-                y: 48 - (cur.image.size.height - cur.hotSpot.y),
-                width: cur.image.size.width,
-                height: cur.image.size.height
-            )
-            glyphLayer.isHidden = false
-            dotLayer.isHidden = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if sig == arrowSignature {
+                glyphLayer.isHidden = true
+                dotLayer.isHidden = false
+            } else {
+                var rect = CGRect(origin: .zero, size: sz)
+                let hints: [NSImageRep.HintKey: Any] = [
+                    .ctm: NSAffineTransform(transform: AffineTransform(scale: scale))
+                ]
+                glyphLayer.contents = cur.image.cgImage(forProposedRect: &rect, context: nil, hints: hints)
+                glyphLayer.contentsScale = scale
+                glyphLayer.frame = CGRect(
+                    x: 48 - cur.hotSpot.x,
+                    y: 48 - (sz.height - cur.hotSpot.y),
+                    width: sz.width,
+                    height: sz.height
+                )
+                glyphLayer.isHidden = false
+                dotLayer.isHidden = true
+            }
+            CATransaction.commit()
         }
-        CATransaction.commit()
     }
 
     func restore() {
