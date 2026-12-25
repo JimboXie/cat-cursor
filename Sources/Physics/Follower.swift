@@ -209,7 +209,9 @@ final class Follower {
     private var ptrVelGz: Float = 0
     private struct CatchupDash {
         var v: Float
+        var elapsed: Float
         var maxSpeed: Float
+        var brakeEntryV: Float?
     }
 
     private var smoothSpeed: Float = 0
@@ -334,15 +336,11 @@ final class Follower {
         let exitDist = hypot(ptrGx - catGx, ptrGz - catGz)
         if exitDist > Self.reach + 10.0 {
             let excess = exitDist - Self.reach
-            catchupDash = CatchupDash(v: 0, maxSpeed: CatMath.clamp(excess / 0.39, 560.0, 980.0))
+            let topSpeed = CatMath.clamp(excess * 3.8, 1800.0, 4200.0)
+            catchupDash = CatchupDash(v: 150.0, elapsed: 0, maxSpeed: topSpeed, brakeEntryV: nil)
             desiredHeading = atan2(ptrGx - catGx, ptrGz - catGz)
-            if excess > 60.0 {
-                transition(to: .run, blend: 0.12)
-                smoothSpeed = max(smoothSpeed, Self.runOn + 40.0)
-            } else {
-                transition(to: .walk, blend: 0.12)
-                smoothSpeed = max(smoothSpeed, Self.walkOn + 20.0)
-            }
+            transition(to: .walk, blend: 0.12)
+            smoothSpeed = max(Self.walkOn + 25.0, min(smoothSpeed, Self.runOn - 20.0))
         } else {
             transition(to: .idle, blend: 0.14)
         }
@@ -598,11 +596,20 @@ final class Follower {
                 let excess = dist - Self.reach
                 let advance: Float
                 if var dash = catchupDash {
-                    // 距离终止型匀加速冲刺追回（直到到达 reach + 5 以内才结束，绝不中途超时瞬移）
-                    dash.maxSpeed = CatMath.clamp(max(dash.maxSpeed, excess / 0.39), 560.0, 980.0)
-                    let accel = dash.maxSpeed / 0.085
-                    let brakeLimit = excess / 0.065 + 65.0
-                    dash.v = min(dash.v + accel * sdt, dash.maxSpeed, brakeLimit)
+                    // 仅在最后 50pt 才启动柔和收脚刹车；此前全程零限速持续二次加速越来越快
+                    let brakeZone: Float = 50.0 / effScale
+                    if excess > brakeZone && dash.brakeEntryV == nil {
+                        dash.elapsed += sdt
+                        dash.maxSpeed = CatMath.clamp(max(dash.maxSpeed, excess * 3.8), 1800.0, 4200.0)
+                        let accel = 1200.0 + 4800.0 * dash.elapsed
+                        dash.v = min(dash.v + accel * sdt, dash.maxSpeed)
+                    } else {
+                        let entryV = dash.brakeEntryV ?? dash.v
+                        dash.brakeEntryV = entryV
+                        let u = CatMath.clamp(excess / max(1.0, brakeZone), 0.0, 1.0)
+                        let endV: Float = 65.0
+                        dash.v = endV + max(0.0, entryV - endV) * pow(u, 1.5)
+                    }
                     advance = min(excess, dash.v * sdt)
                     if (excess - advance) < 5.0 {
                         catchupDash = nil
@@ -723,7 +730,7 @@ final class Follower {
                 let speed = smoothSpeed + (dashTimer > 0 ? 220 : 0)
                 if state == .run {
                     if speed < Self.runOff { transition(to: .walk, blend: 0.14) }
-                    clipTime += dtF / info.duration * CatMath.clamp(speed / 260.0, 0.9, 1.5)
+                    clipTime += dtF / info.duration * CatMath.clamp(speed / 260.0, 0.9, 2.8)
                 } else if state == .walk {
                     if speed > Self.runOn { transition(to: .run, blend: 0.12) }
                     else if speed < Self.walkOff { transition(to: .idle, blend: 0.18) }

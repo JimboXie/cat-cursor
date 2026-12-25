@@ -333,7 +333,7 @@ enum DiagnosticsRunner {
         Thread.sleep(forTimeInterval: 0.12)
         check(true, "22.05kHz 单声道循环切换与停机清缓存冷重载恢复正常")
 
-        // 17. 眩晕原地演出与起身距离终止型 run 奔跑追回 + purr360 远离自动打断
+        // 17. 眩晕原地演出与起身渐进加速奔跑追回（越来越快）+ purr360 远离自动打断
         let fDizzy = Follower()
         fDizzy.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
         fDizzy.triggerDemo(.spinFall, duration: 3.6)
@@ -343,6 +343,7 @@ enum DiagnosticsRunner {
         var sawRunAfterSpin = false
         var spinEndFrame = -1
         var arrivedFrame = -1
+        var recoverySteps: [CGFloat] = []
         var dpx: CGFloat = 400
         for i in 0..<840 {
             if i < 240 { dpx += CGFloat(500.0 * dt120) }
@@ -356,12 +357,27 @@ enum DiagnosticsRunner {
                 if spinEndFrame < 0 { spinEndFrame = i }
                 if fDizzy.state == .run { sawRunAfterSpin = true }
                 if jp > maxJumpRecovery { maxJumpRecovery = jp }
-                if arrivedFrame < 0 && distNow < 65.0 { arrivedFrame = i }
+                if arrivedFrame < 0 {
+                    recoverySteps.append(jp)
+                    if distNow < 55.0 { arrivedFrame = i }
+                }
             }
             prevCat = fDizzy.catPos
         }
         let recoveryFrames = (spinEndFrame >= 0 && arrivedFrame >= spinEndFrame) ? (arrivedFrame - spinEndFrame) : 0
         let finalDizzyDist = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
+        let earlyCount = min(15, recoverySteps.count)
+        let earlyAvgSpd: Double = earlyCount > 0 ? (recoverySteps.prefix(earlyCount).reduce(0, +) / CGFloat(earlyCount)) / dt120 : 0
+        let peakIdx = recoverySteps.indices.max(by: { recoverySteps[$0] < recoverySteps[$1] }) ?? 0
+        let peakPct = recoverySteps.isEmpty ? 0 : Int((Double(peakIdx) / Double(max(1, recoverySteps.count - 1)) * 100.0).rounded())
+        let pLo = max(0, peakIdx - 5)
+        let pHi = min(recoverySteps.count - 1, peakIdx + 5)
+        let peakSlice = (recoverySteps.isEmpty || pLo > pHi) ? ArraySlice<CGFloat>() : recoverySteps[pLo...pHi]
+        let peakSegAvgSpd: Double = peakSlice.isEmpty ? 0 : (peakSlice.reduce(0, +) / CGFloat(peakSlice.count)) / dt120
+        let tailCount = min(5, recoverySteps.count)
+        let tailAvgSpd: Double = tailCount > 0 ? (recoverySteps.suffix(tailCount).reduce(0, +) / CGFloat(tailCount)) / dt120 : 0
+        let progressiveAccelOk = earlyAvgSpd > 0 && peakSegAvgSpd > earlyAvgSpd * 2.5 && peakPct >= 80
+        let softBrakeOk = tailAvgSpd > 0 && tailAvgSpd < peakSegAvgSpd * 0.50
 
         let fPurr = Follower()
         fPurr.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
@@ -372,8 +388,8 @@ enum DiagnosticsRunner {
             if i > 20 && fPurr.state != .purr360 { purrCancelled = true; break }
         }
         check(
-            maxJumpDuringSpin < 0.5 && sawRunAfterSpin && recoveryFrames >= 60 && maxJumpRecovery < 12.0 && finalDizzyDist < 65.0 && purrCancelled,
-            "眩晕原地演出与起身奔跑追回 + purr 打断通过 (spin=\(String(format: "%.2f", maxJumpDuringSpin))pt, run=\(sawRunAfterSpin), recF=\(recoveryFrames), recJump=\(String(format: "%.1f", maxJumpRecovery))pt, final=\(String(format: "%.1f", finalDizzyDist))pt, purrCancel=\(purrCancelled))"
+            maxJumpDuringSpin < 0.5 && sawRunAfterSpin && progressiveAccelOk && softBrakeOk && recoveryFrames >= 45 && maxJumpRecovery < 36.0 && finalDizzyDist < 65.0 && purrCancelled,
+            "眩晕原地演出与前95%加速/最后50pt收脚追回 + purr 打断通过 (spin=\(String(format: "%.2f", maxJumpDuringSpin))pt, early=\(Int(earlyAvgSpd))pt/s, peak=\(Int(peakSegAvgSpd))pt/s@\(peakPct)%, tail=\(Int(tailAvgSpd))pt/s, recF=\(recoveryFrames), recJump=\(String(format: "%.1f", maxJumpRecovery))pt, final=\(String(format: "%.1f", finalDizzyDist))pt, purrCancel=\(purrCancelled))"
         )
 
         // 18. 异构 DPI 双屏接缝无缝交接断言
