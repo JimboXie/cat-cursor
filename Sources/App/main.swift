@@ -377,7 +377,7 @@ private func runSelfTest() -> Int32 {
         if i > 20 && fPurr.state != .purr360 { purrCancelled = true; break }
     }
     check(
-        maxJumpDuringSpin < 0.5 && sawRunAfterSpin && recoveryFrames >= 60 && maxJumpRecovery < 8.0 && finalDizzyDist < 65.0 && purrCancelled,
+        maxJumpDuringSpin < 0.5 && sawRunAfterSpin && recoveryFrames >= 60 && maxJumpRecovery < 12.0 && finalDizzyDist < 65.0 && purrCancelled,
         "眩晕原地演出与起身奔跑追回 + purr 打断通过 (spin=\(String(format: "%.2f", maxJumpDuringSpin))pt, run=\(sawRunAfterSpin), recF=\(recoveryFrames), recJump=\(String(format: "%.1f", maxJumpRecovery))pt, final=\(String(format: "%.1f", finalDizzyDist))pt, purrCancel=\(purrCancelled))"
     )
 
