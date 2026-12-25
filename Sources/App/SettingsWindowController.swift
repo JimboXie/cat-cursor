@@ -3,20 +3,34 @@ import Metal
 import QuartzCore
 import ServiceManagement
 
-/// 外观预览舞台的随机动作洗牌调度器（覆盖全部 16 个动作，保证相邻不重复）
+/// 外观预览舞台的随机动作洗牌调度器（覆盖全部 16 个动作，每个固定演示 30s 且相邻不重复）
 final class PreviewActionSequencer {
+    static let fixedDemoDuration: Float = 30.0
+
     private(set) var currentClip: ClipId = .idle
     private(set) var clipTime: Float = 0
     private(set) var elapsedInClip: Float = 0
-    private(set) var targetDuration: Float = 2.0
+    private(set) var targetDuration: Float = PreviewActionSequencer.fixedDemoDuration
     private var bag: [ClipId] = []
     private var lastPose: CatPose = CatClips.idle(0)
     private var blendFromPose: CatPose?
     private var blendTimer: Float = 0
     private let blendDuration: Float = 0.18
 
+    var remainingSeconds: Int {
+        max(0, Int(ceil(targetDuration - elapsedInClip)))
+    }
+
     var chineseName: String {
-        switch currentClip {
+        Self.chineseName(for: currentClip)
+    }
+
+    var triggerDescription: String {
+        Self.triggerDescription(for: currentClip)
+    }
+
+    static func chineseName(for clip: ClipId) -> String {
+        switch clip {
         case .idle: return "站立呼吸"
         case .walk: return "散步"
         case .run: return "奔跑"
@@ -24,7 +38,7 @@ final class PreviewActionSequencer {
         case .loading: return "加载中"
         case .lieDown: return "趴下"
         case .sleep: return "打盹睡觉"
-        case .wake: return "伸懒腰起身"
+        case .wake: return "唤醒起身"
         case .pawLeft: return "拍左爪"
         case .pawRight: return "拍右爪"
         case .pawBoth: return "双爪齐拍"
@@ -36,23 +50,31 @@ final class PreviewActionSequencer {
         }
     }
 
-    init(initialClip: ClipId = .purr360) {
-        self.currentClip = initialClip
-        self.targetDuration = Self.duration(for: initialClip)
-        refillBag(excluding: initialClip)
+    static func triggerDescription(for clip: ClipId) -> String {
+        switch clip {
+        case .idle: return "鼠标停下片刻未进入端坐时，站立呼吸、轻摆尾巴并偶尔眨眼"
+        case .walk: return "缓慢或常规速度移动鼠标时，四足交替跟步行走"
+        case .run: return "快速甩动鼠标或眩晕起身后远距追回时，四腿疾驰奔跑"
+        case .sit: return "鼠标静止超过 1.0 秒时，自动端坐下来休息"
+        case .loading: return "启动其他应用且系统处于加载忙碌状态时触发"
+        case .lieDown: return "端坐静止超过 2.2 秒时，自动蜷缩趴下准备入睡"
+        case .sleep: return "趴下后进入闭眼沉睡，飘起 Z z 并在前 14 秒轻打呼噜"
+        case .wake: return "趴下或沉睡时，移动鼠标超过 5pt 或点击即可唤醒起身"
+        case .pawLeft: return "点击鼠标左键（或触控板轻点）时，挥动左爪快速拍击"
+        case .pawRight: return "点击鼠标右键时，挥动右爪快速拍击"
+        case .pawBoth: return "点击鼠标中键时，双前爪同时高抬齐拍"
+        case .spinFall: return "剧烈往复摇晃鼠标触发原地转圈仰摔并头顶冒金星"
+        case .purr360: return "轻柔往复晃动鼠标触发开心转圈、呼噜波纹与爱心"
+        case .stretch: return "长按鼠标左键并拖拽时触发伸懒腰拉伸姿态"
+        case .meow: return "调节系统音量变化时，抬头张嘴冒出 MEOW! 气泡并喵叫"
+        case .roll: return "滑动鼠标滚轮或触控板双指滚动时，团成一球随方向翻滚"
+        }
     }
 
-    private static func duration(for clip: ClipId) -> Float {
-        let info = CatClips.info[clip]!
-        if !info.loop {
-            return info.duration
-        }
-        switch clip {
-        case .roll: return info.duration * 3.0
-        case .run: return info.duration * 4.0
-        case .walk: return info.duration * 3.0
-        default: return 2.1
-        }
+    init(initialClip: ClipId = .purr360) {
+        self.currentClip = initialClip
+        self.targetDuration = Self.fixedDemoDuration
+        refillBag(excluding: initialClip)
     }
 
     private func refillBag(excluding prev: ClipId) {
@@ -61,6 +83,18 @@ final class PreviewActionSequencer {
             list.swapAt(0, list.count - 1)
         }
         bag = list
+    }
+
+    @discardableResult
+    func selectClip(_ clip: ClipId) -> ClipId {
+        blendFromPose = lastPose
+        blendTimer = 0
+        currentClip = clip
+        clipTime = 0
+        elapsedInClip = 0
+        targetDuration = Self.fixedDemoDuration
+        refillBag(excluding: clip)
+        return clip
     }
 
     @discardableResult
@@ -79,7 +113,7 @@ final class PreviewActionSequencer {
         currentClip = next
         clipTime = 0
         elapsedInClip = 0
-        targetDuration = Self.duration(for: next)
+        targetDuration = Self.fixedDemoDuration
         return next
     }
 
@@ -87,7 +121,6 @@ final class PreviewActionSequencer {
         let dt = Float(min(0.05, max(0.001, rawDt)))
         let info = CatClips.info[currentClip]!
         elapsedInClip += dt
-        clipTime += dt / info.duration
 
         var changed = false
         if elapsedInClip >= targetDuration {
@@ -95,7 +128,20 @@ final class PreviewActionSequencer {
             changed = true
         }
 
-        var pose = CatClips.sample(currentClip, t: clipTime, heading: heading)
+        let activeInfo = CatClips.info[currentClip]!
+        // 单次动作在 30s 展示期内每隔 0.35s 呼吸间隔自动循环重播，避免定格在末帧
+        let sampleT: Float
+        if activeInfo.loop {
+            sampleT = elapsedInClip / activeInfo.duration
+        } else {
+            let cycleDur = activeInfo.duration + 0.35
+            let inCycle = elapsedInClip.truncatingRemainder(dividingBy: cycleDur)
+            sampleT = min(1.0, inCycle / activeInfo.duration)
+        }
+        clipTime = sampleT
+        _ = info
+
+        var pose = CatClips.sample(currentClip, t: sampleT, heading: heading)
         if let from = blendFromPose {
             blendTimer += dt
             let u = CatMath.smoothstep(0, blendDuration, blendTimer)
@@ -110,8 +156,8 @@ final class PreviewActionSequencer {
         lastPose = pose
 
         var rings: [HitRingEffect] = []
-        if (currentClip == .pawLeft || currentClip == .pawRight || currentClip == .pawBoth), clipTime >= CatClips.pawHit, clipTime <= 0.85 {
-            let p = CatMath.clamp((clipTime - CatClips.pawHit) / 0.45, 0, 1)
+        if (currentClip == .pawLeft || currentClip == .pawRight || currentClip == .pawBoth), sampleT >= CatClips.pawHit, sampleT <= 0.85 {
+            let p = CatMath.clamp((sampleT - CatClips.pawHit) / 0.45, 0, 1)
             let xOff: Float = currentClip == .pawLeft ? -16 : (currentClip == .pawRight ? 16 : 0)
             rings.append(HitRingEffect(localPos: V2(xOff, 18), progress: p, radiusScale: 0.9))
         }
@@ -154,12 +200,14 @@ private final class CatPreviewMetalView: NSView {
     var coat: CoatId = Preferences.shared.coat {
         didSet { renderNow() }
     }
-    var onClipChanged: ((ClipId, String) -> Void)?
+    var onClipChanged: ((ClipId, String, String) -> Void)?
+    var onCountdownChanged: ((Int) -> Void)?
 
     private let solver = SkeletonSolver()
     private let frameData = SolvedCatFrame()
     private var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
+    private var lastCountdownSec: Int = -1
     private var lastPose: CatPose = CatClips.idle(0)
     private var lastRings: [HitRingEffect] = []
 
@@ -193,7 +241,17 @@ private final class CatPreviewMetalView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let clip = sequencer.advanceToNext()
-        onClipChanged?(clip, sequencer.chineseName)
+        lastCountdownSec = sequencer.remainingSeconds
+        onClipChanged?(clip, sequencer.chineseName, sequencer.triggerDescription)
+        onCountdownChanged?(lastCountdownSec)
+        renderStep(dt: 0.016)
+    }
+
+    func selectClip(_ clip: ClipId) {
+        let next = sequencer.selectClip(clip)
+        lastCountdownSec = sequencer.remainingSeconds
+        onClipChanged?(next, sequencer.chineseName, sequencer.triggerDescription)
+        onCountdownChanged?(lastCountdownSec)
         renderStep(dt: 0.016)
     }
 
@@ -201,7 +259,9 @@ private final class CatPreviewMetalView: NSView {
         guard displayLink == nil else { return }
         syncDrawable()
         lastTimestamp = 0
-        onClipChanged?(sequencer.currentClip, sequencer.chineseName)
+        lastCountdownSec = sequencer.remainingSeconds
+        onClipChanged?(sequencer.currentClip, sequencer.chineseName, sequencer.triggerDescription)
+        onCountdownChanged?(lastCountdownSec)
         renderStep(dt: 0.016)
         let dl = self.displayLink(target: self, selector: #selector(onTick(_:)))
         dl.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -239,7 +299,12 @@ private final class CatPreviewMetalView: NSView {
             lastPose = res.pose
             lastRings = res.hitRings
             if res.changed {
-                onClipChanged?(sequencer.currentClip, sequencer.chineseName)
+                onClipChanged?(sequencer.currentClip, sequencer.chineseName, sequencer.triggerDescription)
+            }
+            let sec = sequencer.remainingSeconds
+            if sec != lastCountdownSec {
+                lastCountdownSec = sec
+                onCountdownChanged?(sec)
             }
             renderNow()
         }
@@ -456,6 +521,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // 外观 tab 控件
     private var previewView: CatPreviewMetalView?
     private var previewBadgeLabel: NSTextField?
+    private var previewCountdownLabel: NSTextField?
+    private var previewTriggerLabel: NSTextField?
+    private var actionPillButtons: [ClipId: NSButton] = [:]
     private var blackCard: CoatChoiceCard?
     private var orangeCard: CoatChoiceCard?
     private var scaleSlider: ScrollableSlider?
@@ -621,26 +689,38 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return wrapPage(stack)
     }
 
-    // MARK: - 外观 Tab（含实时随机动作 Metal 预览舞台 + 50%~150% 滑轮/滑块缩放）
+    // MARK: - 外观 Tab（实时 30s 展示 + 触发说明 + 16 动作点击切换 + 外观选择 + 50%~150% 滑轮/滑块缩放）
 
     private func buildAppearanceTab() -> NSView {
         let prefs = Preferences.shared
         let stack = makePageStack()
 
         stack.addArrangedSubview(makeSectionHeader("实时动作展示"))
+
+        // 展示卡片：上方 Metal 舞台 + 下方「触发条件说明」条
+        let showcaseCard = NSView()
+        showcaseCard.translatesAutoresizingMaskIntoConstraints = false
+        showcaseCard.wantsLayer = true
+        showcaseCard.layer?.cornerRadius = 14
+        showcaseCard.layer?.masksToBounds = true
+        showcaseCard.layer?.backgroundColor = cardColor.cgColor
+        showcaseCard.layer?.borderWidth = 1
+        showcaseCard.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
+
         let stage = NSView()
         stage.translatesAutoresizingMaskIntoConstraints = false
         stage.wantsLayer = true
-        stage.layer?.cornerRadius = 14
-        stage.layer?.masksToBounds = true
         stage.layer?.backgroundColor = stageBgColor.cgColor
-        stage.layer?.borderWidth = 1
-        stage.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
 
-        let pv = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 452, height: 214))
+        let pv = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 452, height: 192))
         pv.translatesAutoresizingMaskIntoConstraints = false
-        pv.onClipChanged = { [weak self] clip, cn in
+        pv.onClipChanged = { [weak self] clip, cn, trigger in
             self?.previewBadgeLabel?.stringValue = "\(cn) · \(clip.displayName)"
+            self?.previewTriggerLabel?.stringValue = trigger
+            self?.refreshActionPillSelection(active: clip)
+        }
+        pv.onCountdownChanged = { [weak self] sec in
+            self?.previewCountdownLabel?.stringValue = "\(sec)s 后随机切换 · 点击画布切换"
         }
         previewView = pv
 
@@ -656,16 +736,44 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         previewBadgeLabel = badgeTxt
         badge.addSubview(badgeTxt)
 
-        let hintTxt = NSTextField(labelWithString: "演完自动随机切换 · 点击画布立即切换")
-        hintTxt.font = .systemFont(ofSize: 11)
-        hintTxt.textColor = .secondaryLabelColor
-        hintTxt.translatesAutoresizingMaskIntoConstraints = false
+        let countdownTxt = NSTextField(labelWithString: "30s 后随机切换 · 点击画布切换")
+        countdownTxt.font = .monospacedDigitSystemFont(ofSize: 10.8, weight: .regular)
+        countdownTxt.textColor = .secondaryLabelColor
+        countdownTxt.translatesAutoresizingMaskIntoConstraints = false
+        previewCountdownLabel = countdownTxt
 
         stage.addSubview(pv)
         stage.addSubview(badge)
-        stage.addSubview(hintTxt)
+        stage.addSubview(countdownTxt)
+
+        let stageLine = makeHairline()
+        let triggerTag = NSTextField(labelWithString: "触发条件：")
+        triggerTag.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        triggerTag.textColor = .labelColor
+        triggerTag.setContentHuggingPriority(.required, for: .horizontal)
+        triggerTag.setContentCompressionResistancePriority(.required, for: .horizontal)
+        triggerTag.translatesAutoresizingMaskIntoConstraints = false
+
+        let triggerLbl = NSTextField(wrappingLabelWithString: PreviewActionSequencer.triggerDescription(for: .purr360))
+        triggerLbl.font = .systemFont(ofSize: 11.5)
+        triggerLbl.textColor = .secondaryLabelColor
+        triggerLbl.translatesAutoresizingMaskIntoConstraints = false
+        previewTriggerLabel = triggerLbl
+
+        let triggerBar = NSView()
+        triggerBar.translatesAutoresizingMaskIntoConstraints = false
+        triggerBar.addSubview(triggerTag)
+        triggerBar.addSubview(triggerLbl)
+
+        showcaseCard.addSubview(stage)
+        showcaseCard.addSubview(stageLine)
+        showcaseCard.addSubview(triggerBar)
+
         NSLayoutConstraint.activate([
-            stage.heightAnchor.constraint(equalToConstant: 216),
+            stage.topAnchor.constraint(equalTo: showcaseCard.topAnchor),
+            stage.leadingAnchor.constraint(equalTo: showcaseCard.leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: showcaseCard.trailingAnchor),
+            stage.heightAnchor.constraint(equalToConstant: 192),
             pv.topAnchor.constraint(equalTo: stage.topAnchor),
             pv.leadingAnchor.constraint(equalTo: stage.leadingAnchor),
             pv.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
@@ -676,10 +784,74 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             badgeTxt.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -9),
             badgeTxt.topAnchor.constraint(equalTo: badge.topAnchor, constant: 3),
             badgeTxt.bottomAnchor.constraint(equalTo: badge.bottomAnchor, constant: -3),
-            hintTxt.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -12),
-            hintTxt.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -13),
+            countdownTxt.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -12),
+            countdownTxt.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -13),
+
+            stageLine.topAnchor.constraint(equalTo: stage.bottomAnchor),
+            stageLine.leadingAnchor.constraint(equalTo: showcaseCard.leadingAnchor),
+            stageLine.trailingAnchor.constraint(equalTo: showcaseCard.trailingAnchor),
+            stageLine.heightAnchor.constraint(equalToConstant: 1),
+
+            triggerBar.topAnchor.constraint(equalTo: stageLine.bottomAnchor),
+            triggerBar.leadingAnchor.constraint(equalTo: showcaseCard.leadingAnchor),
+            triggerBar.trailingAnchor.constraint(equalTo: showcaseCard.trailingAnchor),
+            triggerBar.bottomAnchor.constraint(equalTo: showcaseCard.bottomAnchor),
+            triggerTag.leadingAnchor.constraint(equalTo: triggerBar.leadingAnchor, constant: 14),
+            triggerTag.topAnchor.constraint(equalTo: triggerBar.topAnchor, constant: 9),
+            triggerLbl.leadingAnchor.constraint(equalTo: triggerTag.trailingAnchor, constant: 2),
+            triggerLbl.trailingAnchor.constraint(equalTo: triggerBar.trailingAnchor, constant: -14),
+            triggerLbl.topAnchor.constraint(equalTo: triggerBar.topAnchor, constant: 9),
+            triggerLbl.bottomAnchor.constraint(equalTo: triggerBar.bottomAnchor, constant: -9),
         ])
-        stack.addArrangedSubview(stage)
+        stack.addArrangedSubview(showcaseCard)
+
+        // 全部 16 个动作 4x4 点击切换按钮矩阵
+        stack.addArrangedSubview(makeSectionHeader("全部动作（点击立即切换，每个固定演示 30s）"))
+        let gridCard = NSView()
+        gridCard.translatesAutoresizingMaskIntoConstraints = false
+        gridCard.wantsLayer = true
+        gridCard.layer?.cornerRadius = 12
+        gridCard.layer?.backgroundColor = cardColor.cgColor
+
+        let gridRowsStack = NSStackView()
+        gridRowsStack.orientation = .vertical
+        gridRowsStack.spacing = 6
+        gridRowsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let allClips = ClipId.allCases
+        actionPillButtons.removeAll()
+        for rowIdx in 0..<4 {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.distribution = .fillEqually
+            rowStack.spacing = 6
+            rowStack.translatesAutoresizingMaskIntoConstraints = false
+            for colIdx in 0..<4 {
+                let idx = rowIdx * 4 + colIdx
+                guard idx < allClips.count else { continue }
+                let clip = allClips[idx]
+                let btn = NSButton(title: PreviewActionSequencer.chineseName(for: clip), target: self, action: #selector(onActionPillClicked(_:)))
+                btn.isBordered = false
+                btn.wantsLayer = true
+                btn.layer?.cornerRadius = 7
+                btn.font = .systemFont(ofSize: 11.8, weight: .medium)
+                btn.tag = idx
+                btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                actionPillButtons[clip] = btn
+                rowStack.addArrangedSubview(btn)
+            }
+            gridRowsStack.addArrangedSubview(rowStack)
+            rowStack.widthAnchor.constraint(equalTo: gridRowsStack.widthAnchor).isActive = true
+        }
+        gridCard.addSubview(gridRowsStack)
+        NSLayoutConstraint.activate([
+            gridRowsStack.topAnchor.constraint(equalTo: gridCard.topAnchor, constant: 10),
+            gridRowsStack.leadingAnchor.constraint(equalTo: gridCard.leadingAnchor, constant: 10),
+            gridRowsStack.trailingAnchor.constraint(equalTo: gridCard.trailingAnchor, constant: -10),
+            gridRowsStack.bottomAnchor.constraint(equalTo: gridCard.bottomAnchor, constant: -10),
+        ])
+        refreshActionPillSelection(active: pv.sequencer.currentClip)
+        stack.addArrangedSubview(gridCard)
 
         stack.addArrangedSubview(makeSectionHeader("外观选择"))
         let bCard = CoatChoiceCard(coat: .black, subtitle: "金黄眼瞳 · 音调 1.06x")
@@ -741,7 +913,45 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             wrapPadding(sliderBox, inset: NSEdgeInsets(top: 10, left: 14, bottom: 12, right: 14)),
         ]))
 
-        return wrapPage(stack)
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let doc = wrapPage(stack)
+        scroll.documentView = doc
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+        ])
+        return scroll
+    }
+
+    private func refreshActionPillSelection(active: ClipId) {
+        let isDark = (window?.effectiveAppearance ?? NSApp.effectiveAppearance).bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        for (clip, btn) in actionPillButtons {
+            let selected = (clip == active)
+            if selected {
+                btn.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+                btn.attributedTitle = NSAttributedString(
+                    string: PreviewActionSequencer.chineseName(for: clip),
+                    attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11.8, weight: .semibold)]
+                )
+            } else {
+                btn.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.05)).cgColor
+                btn.attributedTitle = NSAttributedString(
+                    string: PreviewActionSequencer.chineseName(for: clip),
+                    attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11.8, weight: .medium)]
+                )
+            }
+        }
+    }
+
+    @objc private func onActionPillClicked(_ sender: NSButton) {
+        let all = ClipId.allCases
+        guard sender.tag >= 0 && sender.tag < all.count else { return }
+        let clip = all[sender.tag]
+        previewView?.selectClip(clip)
     }
 
     // MARK: - 音效 Tab（说明全部触发场景 + 实时试听）

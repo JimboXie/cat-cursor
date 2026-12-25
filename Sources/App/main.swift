@@ -411,13 +411,16 @@ private func runSelfTest() -> Int32 {
     }
     let seq = PreviewActionSequencer()
     var prevClip = seq.currentClip
-    var seqOk = true
+    var seqOk = (PreviewActionSequencer.fixedDemoDuration == 30.0)
     for _ in 0..<20 {
         let next = seq.advanceToNext()
-        if next == prevClip { seqOk = false }
+        if next == prevClip || seq.targetDuration != 30.0 { seqOk = false }
         prevClip = next
     }
-    check(scaleErrMax < 0.01 && seqOk, "50%-150% 缩放零误差与预览随机动作不重复通过 (err=\(String(format: "%.5f", scaleErrMax))pt, seqOk=\(seqOk))")
+    let picked = seq.selectClip(.meow)
+    let pickOk = (picked == .meow && seq.currentClip == .meow && seq.elapsedInClip == 0 && seq.targetDuration == 30.0)
+    let triggerOk = ClipId.allCases.allSatisfy { !PreviewActionSequencer.triggerDescription(for: $0).isEmpty }
+    check(scaleErrMax < 0.01 && seqOk && pickOk && triggerOk, "50%-150% 缩放零误差与 30s 预览切换/触发说明通过 (err=\(String(format: "%.5f", scaleErrMax))pt, seqOk=\(seqOk), pickOk=\(pickOk), triggerOk=\(triggerOk))")
 
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
