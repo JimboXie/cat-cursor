@@ -5,33 +5,39 @@ import simd
 final class SolvedCatFrame {
     var ellipsoids: [EllipsoidGPU] = []
     var segments: [SegmentGPU] = []
+    var backFXVertices: [VectorVertex] = []
     var stripeVertices: [VectorVertex] = []
     var faceVertices: [VectorVertex] = []
+    var frontFXVertices: [VectorVertex] = []
     var uniforms = SDFUniforms(
         gridBounds: V4(-64, -100, 0.5, 2.0),
-        counts: SIMD4<Int32>(0, 0, 256, 256),
+        counts: SIMD4<Int32>(0, 0, 160, 160),
         blendParams: V4(5.0, 2.0, 3.1, 0.16),
         earTips: V4(0, 0, 0, 0),
         shadowOrigin: V4(0, 0, 1.0, CatMath.sinElev),
         colorsFur: V4(0, 0, 0, 1),
         colorsRim: V4(0.25, 0.25, 0.25, 1),
         colorsSticker: GlobalPalette.sticker,
-        viewScale: V4(130, 130, 0, 38),
+        viewScale: V4(110, 110, 0, -34),
         drawFlags: V4(1.16, 1.0, 1.0, 0)
     )
 
     init() {
         ellipsoids.reserveCapacity(150)
         segments.reserveCapacity(200)
+        backFXVertices.reserveCapacity(2048)
         stripeVertices.reserveCapacity(4096)
         faceVertices.reserveCapacity(2048)
+        frontFXVertices.reserveCapacity(4096)
     }
 
     func reset() {
         ellipsoids.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
+        backFXVertices.removeAll(keepingCapacity: true)
         stripeVertices.removeAll(keepingCapacity: true)
         faceVertices.removeAll(keepingCapacity: true)
+        frontFXVertices.removeAll(keepingCapacity: true)
     }
 }
 
@@ -154,8 +160,17 @@ final class SkeletonSolver {
         scratchPoly.reserveCapacity(64)
     }
 
-    /// 完整解算一帧骨骼 + GPU SDF 图元 + 橘猫条纹/眼睛/口腔/加载圈顶点
-    func solve(pose: CatPose, coat: CoatStyle, renderScale: Float, highDetail: Bool = false, out: SolvedCatFrame) {
+    /// 完整解算一帧骨骼 + GPU SDF 图元 + 橘猫条纹/眼睛/口腔/加载圈 + 全部前后层特效顶点
+    func solve(
+        pose: CatPose,
+        coat: CoatStyle,
+        renderScale: Float,
+        highDetail: Bool = false,
+        gridRes: Int = 160,
+        viewScale: V4 = V4(110.0, 110.0, 0.0, -34.0),
+        hitRings: [HitRingEffect] = [],
+        out: SolvedCatFrame
+    ) {
         out.reset()
         rawEllipsoids.removeAll(keepingCapacity: true)
         rawRanges.removeAll(keepingCapacity: true)
@@ -662,8 +677,7 @@ final class SkeletonSolver {
         }
         let legBlendA: Float = 0.5 + 4.5 * (1.0 - lieBlend)
 
-        // 8. 统一 SDF 网格映射（256×256 正方形网格完整覆盖猫体 + 白边 + 投影余量）
-        let gridRes = 256
+        // 8. 统一 SDF 网格映射（默认 160×160 提速 61%，离线导出传 256）
         let margin: Float = 10.0
         let span = max(maxX - minX, maxY - minY) + margin * 2.0
         let cellSize = max(0.45, span / Float(gridRes))
@@ -693,7 +707,34 @@ final class SkeletonSolver {
             out: &out.faceVertices
         )
 
-        // 11. 填写 Uniforms
+        // 11. 生成全部前后层特效顶点（3D 星星、呼噜、拍击、点击环、Z z、爱心、MEOW! 气泡）
+        let viewBounds = V4(
+            viewScale.z - viewScale.x,
+            viewScale.w - viewScale.y,
+            viewScale.z + viewScale.x,
+            viewScale.w + viewScale.y
+        )
+        let anchors = FXAnchors(
+            rootY: pose.root.y,
+            headPos: headPos,
+            headAxisZ: headAxisZ,
+            chestPos: chestW,
+            pelvisPos: pelvisW,
+            footFL: legFL.foot,
+            footFR: legFR.foot,
+            forwardDir: rf.dir(V3(0, 0, 1))
+        )
+        VectorFXBuilder.build(
+            pose: pose,
+            anchors: anchors,
+            headScale: hs,
+            viewBounds: viewBounds,
+            hitRings: hitRings,
+            backOut: &out.backFXVertices,
+            frontOut: &out.frontFXVertices
+        )
+
+        // 12. 填写 Uniforms
         out.uniforms = SDFUniforms(
             gridBounds: V4(gridMinX, gridMinY, cellSize, 1.0 / cellSize),
             counts: SIMD4<Int32>(Int32(out.ellipsoids.count), Int32(out.segments.count), Int32(gridRes), Int32(gridRes)),
@@ -703,7 +744,7 @@ final class SkeletonSolver {
             colorsFur: coat.fur,
             colorsRim: coat.rim,
             colorsSticker: GlobalPalette.sticker,
-            viewScale: V4(110.0, 110.0, 0.0, -34.0),
+            viewScale: viewScale,
             drawFlags: V4(renderScale, max(0.85, 1.0 / max(renderScale, 0.5)), 1.0, 0.0)
         )
     }

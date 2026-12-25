@@ -284,7 +284,8 @@ vertex QuadOut cat_composite_vs(uint vid [[vertex_id]], constant SDFUniforms &u 
     return o;
 }
 
-fragment float4 cat_composite_fs(
+// 1) 仅输出柔和地面投影 + 微弱外晕（供 backFX 夹在阴影与贴纸本体之间）
+fragment float4 cat_shadow_fs(
     QuadOut in [[stage_in]],
     constant SDFUniforms &u [[buffer(0)]],
     texture2d<float, access::sample> sdfTex [[texture(0)]]
@@ -296,24 +297,33 @@ fragment float4 cat_composite_fs(
     float4 sampleVal = inBounds ? sdfTex.sample(s, uv) : float4(SDF_MAX_DIST, SDF_MAX_DIST, 0.0f, SDF_MAX_DIST);
 
     float d = sampleVal.r;
+    float outlineW = u.blendParams.z;
+    float shAlpha = clamp(sampleVal.b * u.blendParams.w, 0.0f, 1.0f);
+    float halo = 0.09f * smoothstep_fast(outlineW + 3.5f, outlineW, d);
+    return float4(0.0f, 0.0f, 0.0f, max(shAlpha, halo));
+}
+
+// 2) 输出纯白贴纸外描边 + 猫本体毛色（预乘 Alpha 混合于 backFX 之上）
+fragment float4 cat_body_fs(
+    QuadOut in [[stage_in]],
+    constant SDFUniforms &u [[buffer(0)]],
+    texture2d<float, access::sample> sdfTex [[texture(0)]]
+) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 gridSize = float2(u.counts.zw) * u.gridBounds.z;
+    float2 uv = (in.logicPos - u.gridBounds.xy) / gridSize;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return float4(0.0f);
+
+    float d = sdfTex.sample(s, uv).r;
     float aa = max(0.08f, fwidth(d) * 0.75f);
     float outlineW = u.blendParams.z;
 
-    float shAlpha = clamp(sampleVal.b * u.blendParams.w, 0.0f, 1.0f);
-    // 柔和外晕，使白色贴纸轮廓在白底网页/文档上同样清晰
-    float halo = 0.09f * smoothstep_fast(outlineW + 3.5f, outlineW, d);
-    float baseA = max(shAlpha, halo);
-    float4 col = float4(0.0f, 0.0f, 0.0f, baseA);
-
     float rim = 1.0f - smoothstep_fast(outlineW - aa, outlineW + aa, d);
     float inside = 1.0f - smoothstep_fast(-aa, aa, d);
+    if (rim <= 0.001f) return float4(0.0f);
 
-    float4 stickerP = float4(u.colorsSticker.rgb, 1.0f);
-    float4 furP = float4(u.colorsFur.rgb, 1.0f);
-
-    col = col * (1.0f - rim) + stickerP * rim;
-    col = col * (1.0f - inside) + furP * inside;
-    return col;
+    float3 rgb = mix(u.colorsSticker.rgb, u.colorsFur.rgb, inside);
+    return float4(rgb * rim, rim);
 }
 
 // 内轮廓边叠加（置于条纹与五官绘制之后，对齐原网页层次）

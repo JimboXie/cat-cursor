@@ -1,0 +1,200 @@
+import AppKit
+import CoreGraphics
+
+/// 毛线球物理仿真（严格对齐 docs/ASSET_SPEC.md `oA` 全部参数）
+final class YarnPhysics {
+    static let tailCount = 15
+    static let maxSpeed: Float = 1500.0
+    static let gravity: Float = 1500.0
+    static let wallBounce: Float = 0.72
+    static let floorBounce: Float = 0.42
+    static let frictionExp: Float = 1.05
+    static let groundDrag: Float = 46.0
+
+    var active = false
+    var center = CGPoint.zero       // 屏幕坐标（Cocoa Y 向上）
+    var velocity = CGVector.zero    // pt/s
+    var height: Float = 0           // 离地高度 (>= 0)
+    var vy: Float = 0               // 垂直速度
+    var spin: Float = 0
+    var scale: Float = 1.16
+    var grabbed = false
+    var tail: [CGPoint] = []
+
+    private var lastPointer: CGPoint?
+
+    var radius: Float { 17.0 * scale }
+    var moving: Bool {
+        active && (grabbed || height > 0.5 || abs(vy) > 1.0 || hypot(Float(velocity.dx), Float(velocity.dy)) > 3.0)
+    }
+
+    func spawn(at pos: CGPoint, scale: Float) {
+        self.scale = scale
+        active = true
+        center = pos
+        let dirX: CGFloat = Bool.random() ? 1 : -1
+        velocity = CGVector(dx: dirX * CGFloat.random(in: 380...620), dy: CGFloat.random(in: -220...260))
+        height = 18
+        vy = 220
+        grabbed = false
+        spin = 0
+        lastPointer = nil
+        resetTail()
+    }
+
+    func dismiss() {
+        active = false
+        grabbed = false
+        velocity = .zero
+        height = 0
+        vy = 0
+        tail.removeAll()
+    }
+
+    private func resetTail() {
+        let r = CGFloat(radius)
+        tail = (0..<Self.tailCount).map { i in
+            CGPoint(x: center.x + r * 0.6 + CGFloat(i) * r * 0.24, y: center.y - r * 0.45)
+        }
+    }
+
+    func hitByPaw(side: PawSide, from catPos: CGPoint, catHeading: Float) -> Bool {
+        guard active && !grabbed else { return false }
+        let dist = Float(hypot(center.x - catPos.x, center.y - catPos.y))
+        let hitRad = radius + 26.0 * scale + 28.0 * scale
+        guard dist <= hitRad else { return false }
+        let both = (side == .both)
+        let impulse = (760.0 + 160.0 * scale) * (both ? 1.4 : 1.0)
+        var dx = Float(center.x - catPos.x)
+        var dy = Float(center.y - catPos.y)
+        let l = hypot(dx, dy)
+        if l < 2.0 {
+            dx = sin(catHeading)
+            dy = cos(catHeading)
+        } else {
+            dx /= l; dy /= l
+        }
+        velocity.dx = CGFloat(dx * impulse)
+        velocity.dy = CGFloat(dy * impulse)
+        vy = 210.0
+        clampSpeed()
+        return true
+    }
+
+    private func clampSpeed() {
+        let sp = Float(hypot(velocity.dx, velocity.dy))
+        if sp > Self.maxSpeed {
+            let k = CGFloat(Self.maxSpeed / sp)
+            velocity.dx *= k
+            velocity.dy *= k
+        }
+    }
+
+    func step(dt rawDt: Double, pointer: CGPoint, leftHeld: Bool, screens: [CGRect]) {
+        guard active else { return }
+        let dt = Float(min(0.05, max(0.001, rawDt)))
+        let d = CGFloat(dt)
+
+        let pv: CGVector
+        if let lp = lastPointer {
+            pv = CGVector(dx: (pointer.x - lp.x) / d, dy: (pointer.y - lp.y) / d)
+        } else {
+            pv = .zero
+        }
+        lastPointer = pointer
+
+        if grabbed {
+            if leftHeld {
+                velocity.dx += (pv.dx - velocity.dx) * 0.35
+                velocity.dy += (pv.dy - velocity.dy) * 0.35
+                spin -= Float(pointer.x - center.x) / max(radius, 1.0)
+                center = pointer
+                height += (24.0 - height) * (1.0 - exp(-12.0 * dt))
+                vy = 0
+            } else {
+                grabbed = false
+                vy = max(120, Float(hypot(velocity.dx, velocity.dy)) * 0.15)
+                clampSpeed()
+            }
+        } else {
+            // 光标高速划过推撞毛线球
+            let ox = Float(center.x - pointer.x)
+            let oy = Float(center.y - pointer.y)
+            let dd = hypot(ox, oy)
+            let sp = Float(hypot(pv.dx, pv.dy))
+            if !leftHeld && dd < radius + 8.0 && sp > 360.0 {
+                let n = max(dd, 1.0)
+                let push = min(900.0, sp * 1.12 * 0.55)
+                velocity.dx = CGFloat(ox / n * push * 0.45 + Float(pv.dx) / sp * push * 0.75)
+                velocity.dy = CGFloat(oy / n * push * 0.45 + Float(pv.dy) / sp * push * 0.75)
+                if sp > 500.0 { vy = max(vy, 90.0) }
+                clampSpeed()
+            }
+
+            // 垂直重力与地面弹跳
+            if height > 0 || vy > 0 {
+                vy -= Self.gravity * dt
+                height += vy * dt
+                if height <= 0 {
+                    height = 0
+                    if vy < -90.0 {
+                        vy = -vy * Self.floorBounce
+                    } else {
+                        vy = 0
+                    }
+                }
+            }
+
+            // 水平移动与地面阻尼
+            center.x += velocity.dx * d
+            center.y += velocity.dy * d
+            spin -= Float(velocity.dx) * dt / max(radius, 1.0)
+
+            let curSp = Float(hypot(velocity.dx, velocity.dy))
+            if curSp > 0.1 {
+                let damp = curSp * exp(-Self.frictionExp * dt) - Self.groundDrag * dt
+                if damp <= 2.5 && height == 0 {
+                    velocity = .zero
+                } else {
+                    let k = CGFloat(max(0, damp) / curSp)
+                    velocity.dx *= k
+                    velocity.dy *= k
+                }
+            }
+
+            // 多屏 visibleFrame 四壁弹性反弹
+            let scr = screens.first(where: { $0.contains(center) })
+                ?? screens.min(by: { hypot($0.midX - center.x, $0.midY - center.y) < hypot($1.midX - center.x, $1.midY - center.y) })
+                ?? .zero
+            if scr != .zero {
+                let rCG = CGFloat(radius)
+                let b = scr.insetBy(dx: rCG, dy: rCG)
+                if center.x < b.minX { center.x = b.minX; velocity.dx = abs(velocity.dx) * CGFloat(Self.wallBounce) }
+                if center.x > b.maxX { center.x = b.maxX; velocity.dx = -abs(velocity.dx) * CGFloat(Self.wallBounce) }
+                if center.y < b.minY { center.y = b.minY; velocity.dy = abs(velocity.dy) * CGFloat(Self.wallBounce) }
+                if center.y > b.maxY { center.y = b.maxY; velocity.dy = -abs(velocity.dy) * CGFloat(Self.wallBounce) }
+            }
+        }
+
+        // 15 节毛线拖尾距离约束（首段 0.55r，其余 0.24r）
+        if tail.count != Self.tailCount { resetTail() }
+        let rCG = CGFloat(radius)
+        let anchor = CGPoint(x: center.x + cos(CGFloat(spin)) * rCG * 0.65, y: center.y + CGFloat(height) * 0.3 + sin(CGFloat(spin)) * rCG * 0.25 - rCG * 0.55)
+        tail[0] = anchor
+        for i in 1..<Self.tailCount {
+            let segLen = (i == 1) ? rCG * 0.55 : rCG * 0.24
+            let pPrev = tail[i - 1]
+            var pCur = tail[i]
+            // 拖尾轻微下垂重力
+            pCur.y -= CGFloat(120.0 * dt) * 0.08
+            let dx = pCur.x - pPrev.x
+            let dy = pCur.y - pPrev.y
+            let dist = hypot(dx, dy)
+            if dist > 0.001 {
+                pCur.x = pPrev.x + dx / dist * segLen
+                pCur.y = pPrev.y + dy / dist * segLen
+            }
+            tail[i] = pCur
+        }
+    }
+}

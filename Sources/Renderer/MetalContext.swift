@@ -17,7 +17,8 @@ final class MetalContext {
     let psoBlurV: MTLComputePipelineState
     let psoMergeTail: MTLComputePipelineState
 
-    let psoComposite: MTLRenderPipelineState
+    let psoShadow: MTLRenderPipelineState
+    let psoBody: MTLRenderPipelineState
     let psoVectorFX: MTLRenderPipelineState
     let psoRim: MTLRenderPipelineState
 
@@ -76,7 +77,8 @@ final class MetalContext {
         self.psoBlurV = makeCompute("sdf_blur_v")
         self.psoMergeTail = makeCompute("sdf_merge_tail")
 
-        self.psoComposite = makeRender(vs: "cat_composite_vs", fs: "cat_composite_fs", blend: false)
+        self.psoShadow = makeRender(vs: "cat_composite_vs", fs: "cat_shadow_fs", blend: false)
+        self.psoBody = makeRender(vs: "cat_composite_vs", fs: "cat_body_fs", blend: true)
         self.psoVectorFX = makeRender(vs: "vector_fx_vs", fs: "vector_fx_fs", blend: true)
         self.psoRim = makeRender(vs: "cat_composite_vs", fs: "cat_rim_fs", blend: true)
     }

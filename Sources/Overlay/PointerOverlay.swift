@@ -1,0 +1,183 @@
+import AppKit
+import CoreGraphics
+import QuartzCore
+
+/// 私有 CGS API 全局光标隐藏器（集中隔离于此文件，支持编译开关与运行时开关，退出必恢复）
+enum SystemPointer {
+    #if !APP_STORE_BUILD
+    private typealias ConnFn = @convention(c) () -> Int32
+    private typealias SetPropFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    private typealias VisibleFn = @convention(c) () -> UInt32
+
+    private static var hidden = false
+    private static let handle = dlopen(nil, RTLD_NOW)
+
+    private static let isReady: Bool = {
+        guard let h = handle,
+              let connSym = dlsym(h, "_CGSDefaultConnection") ?? dlsym(h, "CGSMainConnectionID"),
+              let setPropSym = dlsym(h, "CGSSetConnectionProperty") else {
+            return false
+        }
+        let conn = unsafeBitCast(connSym, to: ConnFn.self)()
+        let status = unsafeBitCast(setPropSym, to: SetPropFn.self)(conn, conn, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+        return status == 0
+    }()
+
+    private static let visibleFn: VisibleFn? = {
+        guard let h = handle, let sym = dlsym(h, "CGCursorIsVisible") else { return nil }
+        return unsafeBitCast(sym, to: VisibleFn.self)
+    }()
+
+    static var isAvailable: Bool { isReady }
+    static var isVisible: Bool { (visibleFn?() ?? 1) != 0 }
+
+    static func hide() {
+        guard isReady else { return }
+        if !hidden {
+            if CGDisplayHideCursor(CGMainDisplayID()) == .success {
+                hidden = true
+            }
+        } else if isVisible {
+            // macOS 切换前台应用时会重新显示箭头，先释放再压制
+            CGDisplayShowCursor(CGMainDisplayID())
+            CGDisplayHideCursor(CGMainDisplayID())
+        }
+    }
+
+    static func show() {
+        if hidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            hidden = false
+        }
+    }
+    #else
+    static var isAvailable: Bool { false }
+    static var isVisible: Bool { true }
+    static func hide() {}
+    static func show() {}
+    #endif
+}
+
+/// 独立 96×96 pt 光标点 / 语义光标（I-beam / 手型 / 缩放）回显窗
+/// 改进开源项目短板：抓取语义光标时使用窗口真实 `backingScaleFactor`（不写死 2x），轮询提速至 0.05s
+final class PointerOverlay {
+    private let panel: NSPanel
+    private let dotLayer = CALayer()
+    private let glyphLayer = CALayer()
+
+    private var arrowSignature = ""
+    private var lastSignature = ""
+    private var lastScale: CGFloat = 0
+    private var pollAccum: Double = 0
+    private var tick = 0
+    private var shown = false
+
+    init() {
+        let size = CGSize(width: 96, height: 96)
+        panel = NSPanel(
+            contentRect: CGRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
+        panel.level = NSWindow.Level(rawValue: 2002)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+
+        let view = NSView(frame: CGRect(origin: .zero, size: size))
+        view.wantsLayer = true
+        panel.contentView = view
+
+        dotLayer.bounds = CGRect(x: 0, y: 0, width: 9, height: 9)
+        dotLayer.cornerRadius = 4.5
+        dotLayer.position = CGPoint(x: 48, y: 48)
+        dotLayer.borderWidth = 1.5
+        dotLayer.borderColor = NSColor.white.cgColor
+        dotLayer.backgroundColor = NSColor(white: 0.25, alpha: 0.95).cgColor
+        dotLayer.shadowOpacity = 0.3
+        dotLayer.shadowRadius = 1.5
+        dotLayer.shadowOffset = .zero
+        dotLayer.actions = ["hidden": NSNull(), "bounds": NSNull(), "position": NSNull()]
+
+        glyphLayer.actions = ["hidden": NSNull(), "contents": NSNull(), "frame": NSNull()]
+        glyphLayer.isHidden = true
+
+        view.layer?.addSublayer(dotLayer)
+        view.layer?.addSublayer(glyphLayer)
+        arrowSignature = Self.signature(NSCursor.arrow)
+    }
+
+    private static func signature(_ c: NSCursor) -> String {
+        "\(Int(c.image.size.width))x\(Int(c.image.size.height))@\(Int(c.hotSpot.x)),\(Int(c.hotSpot.y))"
+    }
+
+    func update(dt: Double, pointer: CGPoint, hideRequested: Bool, typingHidden: Bool) {
+        let shouldHide = hideRequested && SystemPointer.isAvailable
+        if shouldHide {
+            tick += 1
+            if tick % 6 == 0 || !shown {
+                SystemPointer.hide()
+            }
+            if !shown {
+                panel.orderFrontRegardless()
+                shown = true
+            }
+            panel.setFrameOrigin(CGPoint(x: pointer.x - 48, y: pointer.y - 48))
+            panel.alphaValue = typingHidden ? 0.0 : 1.0
+
+            pollAccum += dt
+            if pollAccum >= 0.05 {
+                pollAccum = 0
+                refreshSemanticCursor()
+            }
+        } else {
+            restore()
+        }
+    }
+
+    private func refreshSemanticCursor() {
+        guard let cur = NSCursor.currentSystem else { return }
+        let sig = Self.signature(cur)
+        let scale = panel.backingScaleFactor
+        guard sig != lastSignature || scale != lastScale else { return }
+        lastSignature = sig
+        lastScale = scale
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if sig == arrowSignature {
+            glyphLayer.isHidden = true
+            dotLayer.isHidden = false
+        } else {
+            var rect = CGRect(origin: .zero, size: cur.image.size)
+            let hints: [NSImageRep.HintKey: Any] = [
+                .ctm: NSAffineTransform(transform: AffineTransform(scale: scale))
+            ]
+            glyphLayer.contents = cur.image.cgImage(forProposedRect: &rect, context: nil, hints: hints)
+            glyphLayer.contentsScale = scale
+            glyphLayer.frame = CGRect(
+                x: 48 - cur.hotSpot.x,
+                y: 48 - (cur.image.size.height - cur.hotSpot.y),
+                width: cur.image.size.width,
+                height: cur.image.size.height
+            )
+            glyphLayer.isHidden = false
+            dotLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    func restore() {
+        SystemPointer.show()
+        if shown {
+            panel.orderOut(nil)
+            shown = false
+        }
+    }
+}

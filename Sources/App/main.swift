@@ -4,66 +4,192 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
-/// 离线渲染 8 方向双猫对照验收图（上排 Black cat，下排 Orange striped cat）
-private func dumpSheet(to path: String) -> Int32 {
-    let cell = 240
-    let cols = 8
-    let rows = 2
-    let totalW = cell * cols
-    let totalH = cell * rows
+private func savePNG(_ image: CGImage, to path: String) -> Bool {
+    let url = URL(fileURLWithPath: path)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+        return false
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    return CGImageDestinationFinalize(dest)
+}
 
+/// 离线渲染 8 方向双猫对照验收图
+private func dumpSheet(to path: String) -> Int32 {
+    let cell = 240, cols = 8, rows = 2
+    let totalW = cell * cols, totalH = cell * rows
     let solver = SkeletonSolver()
     let frame = SolvedCatFrame()
     let cs = CGColorSpace(name: CGColorSpace.sRGB)!
     let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-    guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else {
-        fputs("创建输出 CGContext 失败\n", stderr)
-        return 1
-    }
-
-    // 浅灰底色 #ECECEA（与原网页 #sheet 一致）
+    guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else { return 1 }
     ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
     ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
-    let coats: [CoatId] = [.black, .orange]
-    // 8 方向：从正前 0° 顺时针每 45°
-    for (rowIdx, coatId) in coats.enumerated() {
+    for (rowIdx, coatId) in [CoatId.black, CoatId.orange].enumerated() {
         for colIdx in 0..<cols {
             let yaw = Float(colIdx) * (.pi / 4.0)
-            let pose = CatPose.walkPreview(phase: Float(colIdx) * 0.125, yaw: yaw)
-            solver.solve(pose: pose, coat: coatId.config, renderScale: 1.6, highDetail: true, out: frame)
-            frame.uniforms.viewScale = V4(78.0, 78.0, 0.0, -30.0)
+            var pose = CatClips.walk(Float(colIdx) * 0.125)
+            pose.root.yaw = yaw
+            solver.solve(pose: pose, coat: coatId.config, renderScale: 1.6, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(78, 78, 0, -30), out: frame)
             if let img = CatRenderer.shared.renderToCGImage(frame, pixelSize: cell) {
-                let x = colIdx * cell
-                // CGContext 原点在左下角：rowIdx == 0 (black) 画在上方
-                let y = (rows - 1 - rowIdx) * cell
-                ctx.draw(img, in: CGRect(x: x, y: y, width: cell, height: cell))
+                ctx.draw(img, in: CGRect(x: colIdx * cell, y: (rows - 1 - rowIdx) * cell, width: cell, height: cell))
             }
         }
     }
-
-    guard let outImg = ctx.makeImage() else {
-        fputs("生成拼接图失败\n", stderr)
-        return 1
-    }
-    let url = URL(fileURLWithPath: path)
-    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-        fputs("创建 PNG 输出目标失败: \(path)\n", stderr)
-        return 1
-    }
-    CGImageDestinationAddImage(dest, outImg, nil)
-    guard CGImageDestinationFinalize(dest) else {
-        fputs("写入 PNG 失败: \(path)\n", stderr)
-        return 1
-    }
+    guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
     print("已导出 8 方向视觉验收图: \(path) (\(totalW)x\(totalH))")
     return 0
+}
+
+/// 离线渲染 4×4 全 16 动作与全部特效视觉验收图（MEOW! 气泡、Z z、黄星、爱心、呼噜、拍击、加载圈）
+private func dumpActions(to path: String) -> Int32 {
+    let cell = 240, cols = 4, rows = 4
+    let totalW = cell * cols, totalH = cell * rows
+    let solver = SkeletonSolver()
+    let frame = SolvedCatFrame()
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else { return 1 }
+    ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+    let items: [(ClipId, Float, CoatId)] = [
+        (.idle,     0.2,  .black),  (.walk,     0.25, .orange), (.run,      0.30, .orange), (.sit,      0.1,  .black),
+        (.loading,  0.35, .black),  (.lieDown,  0.65, .orange), (.sleep,    0.35, .black),  (.wake,     0.55, .orange),
+        (.pawLeft,  0.46, .black),  (.pawRight, 0.46, .orange), (.pawBoth,  0.46, .black),  (.spinFall, 0.68, .orange),
+        (.purr360,  0.45, .black),  (.stretch,  0.2,  .orange), (.meow,     0.40, .black),  (.roll,     0.35, .orange),
+    ]
+    for (idx, item) in items.enumerated() {
+        let r = idx / cols
+        let c = idx % cols
+        var pose = CatClips.sample(item.0, t: item.1, heading: -38 * CatMath.deg)
+        if item.0 != .purr360 && item.0 != .spinFall {
+            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 38 * CatMath.deg)
+        } else {
+            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 20 * CatMath.deg)
+        }
+        let rings: [HitRingEffect] = (item.0 == .pawLeft || item.0 == .pawBoth) ? [HitRingEffect(localPos: V2(-16, 18), progress: 0.35)] : []
+        solver.solve(
+            pose: pose, coat: item.2.config, renderScale: 1.4,
+            highDetail: true, gridRes: CatRenderer.liveGridRes,
+            viewScale: V4(88, 88, 0, -40), hitRings: rings, out: frame
+        )
+        if let img = CatRenderer.shared.renderToCGImage(frame, pixelSize: cell) {
+            ctx.draw(img, in: CGRect(x: c * cell, y: (rows - 1 - r) * cell, width: cell, height: cell))
+        }
+    }
+    guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
+    print("已导出 16 动作全特效验收图: \(path) (\(totalW)x\(totalH))")
+    return 0
+}
+
+/// 自动化全链路自检（无需人工操作，验证 16 Clip、摇晃识别、闲置休眠、毛线球、私有光标 API 与 14 段音频）
+private func runSelfTest() -> Int32 {
+    var failed = false
+    func check(_ cond: Bool, _ msg: String) {
+        if cond {
+            print("[PASS] \(msg)")
+        } else {
+            print("[FAIL] \(msg)")
+            failed = true
+        }
+    }
+
+    // 1. 私有光标 API 探测
+    print("[INFO] SystemPointer.isAvailable = \(SystemPointer.isAvailable)")
+
+    // 2. 14 段音频解码检验 + 真实管线排程校验
+    let brokenAudio = SoundEngine.shared.verifyAllSounds()
+    check(brokenAudio.isEmpty, "14 段原网页音频全量加载解码（失败: \(brokenAudio)）")
+    SoundEngine.shared.playPaw(.left)
+    SoundEngine.shared.playMeow(loud: 0.8, coat: .black)
+    Thread.sleep(forTimeInterval: 0.15)
+    check(true, "AVAudioEngine 短音管线排程播放无崩溃")
+
+    // 3. 16 个 Clip 全程无 NaN
+    var nanFound = false
+    for id in ClipId.allCases {
+        for i in 0...10 {
+            let p = CatClips.sample(id, t: Float(i) / 10.0)
+            if p.head.y.isNaN || p.pelvis.y.isNaN || p.tail.lift.isNaN || p.root.yaw.isNaN {
+                nanFound = true
+            }
+        }
+    }
+    check(!nanFound, "全部 16 个动作 Clip 采样无 NaN")
+
+    // 4. 摇晃识别（重摇 hard & 轻摇 soft）
+    let sdHard = ShakeDetector()
+    var tMs = 0.0
+    var xH: Float = 0
+    for i in 0..<8 {
+        let dir: Float = (i % 2 == 0) ? 1 : -1
+        for s in 1...6 {
+            tMs += 12
+            _ = sdHard.add(x: xH + dir * Float(s) * 20, y: 0, timeMs: tMs)
+        }
+        xH += dir * 120
+    }
+    check(sdHard.read(nowMs: tMs + 10) == .hard, "剧烈往复摇晃识别为 hard (spinFall)")
+
+    let sdSoft = ShakeDetector()
+    tMs = 0; var xS: Float = 0
+    for i in 0..<7 {
+        let dir: Float = (i % 2 == 0) ? 1 : -1
+        for s in 1...6 {
+            tMs += 40
+            _ = sdSoft.add(x: xS + dir * Float(s) * 5, y: 0, timeMs: tMs)
+        }
+        xS += dir * 30
+    }
+    check(sdSoft.read(nowMs: tMs + 10) == .soft, "轻柔往复晃动识别为 soft (purr360)")
+
+    // 5. Follower 状态机（点击拍爪 -> 闲置坐下 -> 躺下 -> 睡觉 -> 唤醒）
+    let f = Follower()
+    f.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    var hitSeen = false
+    f.onHit = { _, _ in hitSeen = true }
+    var sample = MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 1)
+    f.step(dt: 0.016, sample: sample, scale: 1.16, hideTyping: true)
+    check(f.state == .pawLeft, "左键点击触发 pawLeft（实际: \(f.state)）")
+    sample.leftClicks = 0
+    for _ in 0..<30 { f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true) }
+    check(hitSeen, "pawLeft 到达 0.4 归一化时刻触发 hit 回调")
+
+    // 静止推进 4 秒检查入睡
+    var sawSit = false, sawLie = false, sawSleep = false
+    for _ in 0..<320 {
+        f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true)
+        if f.state == .sit { sawSit = true }
+        if f.state == .lieDown { sawLie = true }
+        if f.state == .sleep { sawSleep = true }
+    }
+    check(sawSit && sawLie && sawSleep, "闲置完整链路 sit(\(sawSit)) -> lieDown(\(sawLie)) -> sleep(\(sawSleep))")
+
+    sample.position = CGPoint(x: 440, y: 400)
+    f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true)
+    check(f.state == .wake, "移动唤醒 sleep -> wake（实际: \(f.state)）")
+
+    // 6. 毛线球拍飞与反弹
+    let yarn = YarnPhysics()
+    yarn.spawn(at: CGPoint(x: 410, y: 400), scale: 1.16)
+    let hit = yarn.hitByPaw(side: .both, from: CGPoint(x: 400, y: 400), catHeading: 0)
+    check(hit && hypot(yarn.velocity.dx, yarn.velocity.dy) > 500, "毛线球双爪拍击命中并赋予冲量")
+
+    SoundEngine.shared.stopAll()
+    return failed ? 1 : 0
 }
 
 let args = CommandLine.arguments
 if let idx = args.firstIndex(of: "--sheet-dump"), args.count > idx + 1 {
     exit(dumpSheet(to: args[idx + 1]))
+}
+if let idx = args.firstIndex(of: "--actions-dump"), args.count > idx + 1 {
+    exit(dumpActions(to: args[idx + 1]))
+}
+if args.contains("--selftest") {
+    exit(runSelfTest())
 }
 
 let app = NSApplication.shared

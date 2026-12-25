@@ -10,6 +10,7 @@ final class Preferences {
         static let enabled = "catcursor.enabled"
         static let coat = "catcursor.coat"
         static let hideNativeCursor = "catcursor.hideNativeCursor"
+        static let hideTyping = "catcursor.hideTyping"
         static let soundEnabled = "catcursor.soundEnabled"
         static let volume = "catcursor.volume"
         static let scale = "catcursor.scale"
@@ -23,9 +24,14 @@ final class Preferences {
         didSet { defaults.set(coat.rawValue, forKey: Key.coat) }
     }
 
-    /// 私有 CGS 隐藏系统默认箭头开关（Phase 4 接入实际隐藏）
+    /// 私有 CGS 隐藏系统默认箭头开关（默认开启，可随时切回原生光标）
     var hideNativeCursor: Bool {
         didSet { defaults.set(hideNativeCursor, forKey: Key.hideNativeCursor) }
+    }
+
+    /// 打字时自动淡出避让开关
+    var hideTyping: Bool {
+        didSet { defaults.set(hideTyping, forKey: Key.hideTyping) }
     }
 
     var soundEnabled: Bool {
@@ -49,6 +55,7 @@ final class Preferences {
             coat = .black
         }
         hideNativeCursor = defaults.object(forKey: Key.hideNativeCursor) as? Bool ?? true
+        hideTyping = defaults.object(forKey: Key.hideTyping) as? Bool ?? true
         soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
         volume = defaults.object(forKey: Key.volume) as? Float ?? 0.8
         scale = defaults.object(forKey: Key.scale) as? Float ?? 1.16

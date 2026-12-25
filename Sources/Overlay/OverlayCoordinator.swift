@@ -1,49 +1,63 @@
 import AppKit
 import QuartzCore
 
-/// 浮窗调度与基础鼠标追随器（Phase 2 跑通紧致多屏浮窗、跨屏重建 CADisplayLink 与动态 DPI）
+/// 浮窗总调度器：串联零权限输入 -> 16 动作 Follower -> Metal SDF/FX -> 私有光标隐藏 -> 毛线球 -> 音效 + 锁屏停帧
 final class OverlayCoordinator: NSObject {
-    static let baseWindowSize: CGFloat = 240.0
-    static let baseViewHalfLogic: Float = 104.0
-    static let baseCenterOffsetY: Float = -34.0
+    static let baseWindowSize: CGFloat = 280.0
+    static let baseViewHalfLogic: Float = 112.0
+    static let baseCenterOffsetY: Float = -42.0
 
     let panel: CatPanel
+    let pointerOverlay = PointerOverlay()
+    let yarnPanel = YarnPanel()
+    let follower = Follower()
+
+    private let inputMonitor = InputMonitor()
     private let solver = SkeletonSolver()
     private let solvedFrame = SolvedCatFrame()
 
     private var displayLink: CADisplayLink?
     private var lastTime: CFTimeInterval = 0
-    private var clock: Float = 0
-    private var walkPhase: Float = 0
-    private var idleTime: Float = 0
-
-    // 简易平滑追踪状态（Phase 3 将替换为完整 Follower 状态机）
-    private var catPos = CGPoint.zero
-    private var yaw: Float = -0.75
-    private var yawVel: Float = 0
-    private var isWalking = false
     private var currentHz: Float = 60
+    private var sleepEnteredAt: CFTimeInterval = 0
     private var observers: [NSObjectProtocol] = []
+    private var distObservers: [NSObjectProtocol] = []
+    private var screenLocked = false
     private(set) var running = false
-
-    var onScaleChanged: (() -> Void)?
 
     override init() {
         let sz = CGSize(width: Self.baseWindowSize, height: Self.baseWindowSize)
         self.panel = CatPanel(size: sz)
         super.init()
+
+        follower.onHit = { [weak self] side, _ in
+            guard let self else { return }
+            SoundEngine.shared.playPaw(side)
+            _ = self.yarnPanel.physics.hitByPaw(side: side, from: self.follower.catPos, catHeading: self.follower.heading)
+        }
+        follower.onMeow = { loud in
+            SoundEngine.shared.playMeow(loud: loud, coat: Preferences.shared.coat)
+        }
+        follower.onStateChange = { [weak self] next, prev in
+            if next == .sleep { self?.sleepEnteredAt = CACurrentMediaTime() }
+            SoundEngine.shared.onStateChange(next, prev: prev)
+        }
     }
 
     func start() {
         guard !running else { return }
         running = true
         lastTime = 0
-        let m = NSEvent.mouseLocation
-        catPos = CGPoint(x: m.x + 52, y: m.y - 24)
-        updateWindowFrame()
+        let prefs = Preferences.shared
+        follower.reset(at: NSEvent.mouseLocation, scale: prefs.scale)
+        inputMonitor.start()
+        updateWindowSizeIfNeeded()
+        updateWindowOrigin()
         panel.orderFrontRegardless()
-        registerScreenObservers()
-        rebuildDisplayLink()
+        registerObservers()
+        if !screenLocked {
+            rebuildDisplayLink()
+        }
     }
 
     func stop() {
@@ -51,36 +65,82 @@ final class OverlayCoordinator: NSObject {
         running = false
         displayLink?.invalidate()
         displayLink = nil
-        for obs in observers { NotificationCenter.default.removeObserver(obs) }
+        inputMonitor.stop()
+        pointerOverlay.restore()
+        yarnPanel.dismiss()
+        SoundEngine.shared.stopAll()
+        for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
+        for o in distObservers { DistributedNotificationCenter.default.removeObserver(o) }
+        distObservers.removeAll()
         panel.orderOut(nil)
     }
 
     func refreshScale() {
+        updateWindowSizeIfNeeded()
+        updateWindowOrigin()
+    }
+
+    func triggerDemo(_ clip: ClipId) {
+        if !running { start() }
+        follower.triggerDemo(clip)
+    }
+
+    func toggleYarn() {
+        if !running { start() }
+        yarnPanel.toggle(at: NSEvent.mouseLocation, scale: Preferences.shared.scale)
+    }
+
+    private func updateWindowSizeIfNeeded() {
         let s = CGFloat(Preferences.shared.scale / 1.16)
-        let side = (Self.baseWindowSize * s).rounded(.up)
+        let side = (Self.baseWindowSize * max(0.85, s)).rounded(.up)
         let sz = CGSize(width: side, height: side)
         if panel.frame.size != sz {
             panel.setContentSize(sz)
             panel.metalView.frame = CGRect(origin: .zero, size: sz)
             panel.metalView.syncBackingScale()
         }
-        updateWindowFrame()
-        onScaleChanged?()
     }
 
-    private func registerScreenObservers() {
+    private func registerObservers() {
         let nc = NotificationCenter.default
-        let obs1 = nc.addObserver(forName: NSWindow.didChangeBackingPropertiesNotification, object: panel, queue: .main) { [weak self] _ in
+        observers.append(nc.addObserver(forName: NSWindow.didChangeBackingPropertiesNotification, object: panel, queue: .main) { [weak self] _ in
             self?.panel.metalView.syncBackingScale()
-        }
-        // 修复开源项目混搭刷新率短板：跨屏时重建 CADisplayLink
-        let obs2 = nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: panel, queue: .main) { [weak self] _ in
-            guard let self, self.running else { return }
+        })
+        observers.append(nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: panel, queue: .main) { [weak self] _ in
+            guard let self, self.running, !self.screenLocked else { return }
             self.panel.metalView.syncBackingScale()
             self.rebuildDisplayLink()
+        })
+
+        let ws = NSWorkspace.shared.notificationCenter
+        observers.append(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleScreenSleep(true)
+        })
+        observers.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleScreenSleep(false)
+        })
+
+        let dnc = DistributedNotificationCenter.default()
+        distObservers.append(dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.handleScreenSleep(true)
+        })
+        distObservers.append(dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.handleScreenSleep(false)
+        })
+    }
+
+    private func handleScreenSleep(_ locked: Bool) {
+        screenLocked = locked
+        if locked {
+            displayLink?.invalidate()
+            displayLink = nil
+            pointerOverlay.restore()
+            SoundEngine.shared.stopAll()
+        } else if running {
+            lastTime = 0
+            rebuildDisplayLink()
         }
-        observers = [obs1, obs2]
     }
 
     private func rebuildDisplayLink() {
@@ -88,18 +148,17 @@ final class OverlayCoordinator: NSObject {
         let dl = panel.displayLink(target: self, selector: #selector(onFrame(_:)))
         let maxHz = Float(panel.screen?.maximumFramesPerSecond ?? 60)
         currentHz = min(120, max(60, maxHz))
-        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: currentHz, preferred: currentHz)
+        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: currentHz, preferred: currentHz)
         dl.add(to: .main, forMode: .common)
         displayLink = dl
     }
 
-    private func updateWindowFrame() {
+    private func updateWindowOrigin() {
         let sz = panel.frame.size
         let k = sz.width / CGFloat(Self.baseViewHalfLogic * 2.0)
-        // 让逻辑坐标 (0, 0) 脚底点精确落在 catPos
         let origin = CGPoint(
-            x: catPos.x - sz.width * 0.5,
-            y: catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
+            x: follower.catPos.x - sz.width * 0.5,
+            y: follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
         )
         if origin != panel.frame.origin {
             panel.setFrameOrigin(origin)
@@ -108,58 +167,76 @@ final class OverlayCoordinator: NSObject {
 
     @objc private func onFrame(_ link: CADisplayLink) {
         let now = link.timestamp
-        let dt = Float(lastTime == 0 ? (1.0 / 60.0) : min(0.05, now - lastTime))
+        let dt = lastTime == 0 ? (1.0 / 60.0) : min(0.05, now - lastTime)
         lastTime = now
-        clock += dt
 
-        let mouse = NSEvent.mouseLocation
         let prefs = Preferences.shared
-        let k = CGFloat(prefs.scale)
-        let offsetDist: CGFloat = 46.0 * k
-        let dx = mouse.x - catPos.x
-        let dy = mouse.y - catPos.y
-        let dist = hypot(dx, dy)
+        let sample = inputMonitor.sample(dt: dt)
 
-        if dist > offsetDist + 10 {
-            let pull = (1.0 - exp(-9.5 * dt))
-            let targetX = mouse.x - (dx / dist) * offsetDist
-            let targetY = mouse.y - (dy / dist) * offsetDist
-            catPos.x += (targetX - catPos.x) * CGFloat(pull)
-            catPos.y += (targetY - catPos.y) * CGFloat(pull)
-            let wantedYaw = atan2(Float(dx), Float(-dy) / CatMath.sinElev)
-            let diff = CatMath.wrapAngle(wantedYaw - yaw)
-            let omega: Float = 21.0
-            yawVel += (omega * omega * diff - 2.0 * omega * yawVel) * dt
-            yawVel = CatMath.clamp(yawVel, -17.0, 17.0)
-            yaw = CatMath.wrapAngle(yaw + yawVel * dt)
-            idleTime = 0
-            isWalking = true
-            walkPhase += dt * 1.45
-        } else {
-            idleTime += dt
-            if idleTime > 0.25 { isWalking = false }
-            // 静止稍微转向正前微侧
-            if idleTime > 0.6 {
-                let targetYaw: Float = cos(yaw) < 0 ? -0.65 : 0.65
-                let diff = CatMath.wrapAngle(targetYaw - yaw)
-                yaw = CatMath.wrapAngle(yaw + diff * (1.0 - exp(-5.0 * dt)))
-            }
-        }
+        // 1. 物理状态机步进
+        follower.step(dt: dt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping)
 
-        updateWindowFrame()
+        // 2. 光标隐藏与语义光标回显
+        pointerOverlay.update(
+            dt: dt,
+            pointer: sample.position,
+            hideRequested: prefs.hideNativeCursor && running && !screenLocked,
+            typingHidden: follower.typingHidden
+        )
+
+        // 3. 毛线球物理与动态遮挡排序
+        yarnPanel.step(
+            dt: dt,
+            pointer: sample.position,
+            leftHeld: sample.leftHeld,
+            scale: prefs.scale,
+            catPos: follower.catPos,
+            catWindowNumber: panel.windowNumber
+        )
+
+        // 4. 音频循环同步
+        SoundEngine.shared.syncLoops(state: follower.state, coat: prefs.coat)
+
+        // 5. 更新窗口位置（不改变 size；菜单缩身通过 Shader viewScale 完成！）
+        updateWindowOrigin()
+        panel.alphaValue = CGFloat(follower.typingAlpha)
         panel.metalView.syncBackingScale()
 
-        let pose = isWalking ? CatPose.walkPreview(phase: walkPhase, yaw: yaw) : CatPose.idlePreview(time: clock, yaw: yaw)
-        solver.solve(pose: pose, coat: prefs.coat.config, renderScale: prefs.scale, highDetail: false, out: solvedFrame)
-        solvedFrame.uniforms.viewScale = V4(Self.baseViewHalfLogic, Self.baseViewHalfLogic, 0.0, Self.baseCenterOffsetY)
-        CatRenderer.shared.draw(solvedFrame, in: panel.metalView.metalLayer)
+        if follower.typingAlpha > 0.01 {
+            let effScale = prefs.scale * follower.shrinkFactor
+            // 当 shrinkFactor < 1 时扩大逻辑视口半宽，等价于在固定窗口中心缩小猫咪，零纹理重建
+            let halfLogic = Self.baseViewHalfLogic / max(0.35, follower.shrinkFactor)
+            let centerY = Self.baseCenterOffsetY / max(0.35, follower.shrinkFactor)
+            let viewScale = V4(halfLogic, halfLogic, 0.0, centerY)
 
-        // 自适应降帧节能
+            solver.solve(
+                pose: follower.currentPose,
+                coat: prefs.coat.config,
+                renderScale: effScale,
+                highDetail: false,
+                gridRes: CatRenderer.liveGridRes,
+                viewScale: viewScale,
+                hitRings: follower.hitRings,
+                out: solvedFrame
+            )
+            CatRenderer.shared.draw(solvedFrame, in: panel.metalView.metalLayer)
+        }
+
+        // 6. 自适应可变帧率（活跃 60–120Hz -> 闲置 20Hz -> 浅睡 10Hz -> 深睡 8Hz）
         let maxHz = Float(panel.screen?.maximumFramesPerSecond ?? 60)
-        let targetHz: Float = (idleTime > 1.5) ? 15 : min(120, max(60, maxHz))
+        let active = yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .pawLeft || follower.state == .pawRight || follower.state == .pawBoth || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
+        let targetHz: Float
+        if active {
+            targetHz = min(120, max(60, maxHz))
+        } else if follower.state == .sleep {
+            let sleepAge = CACurrentMediaTime() - sleepEnteredAt
+            targetHz = sleepAge > 30.0 ? 8.0 : 10.0
+        } else {
+            targetHz = 20.0
+        }
         if abs(targetHz - currentHz) > 0.5 {
             currentHz = targetHz
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(15, targetHz), maximum: targetHz, preferred: targetHz)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(8, targetHz), maximum: targetHz, preferred: targetHz)
         }
     }
 }
