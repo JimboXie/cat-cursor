@@ -258,11 +258,30 @@ private func runSelfTest() -> Int32 {
     let footOffsetFromCenterPt = CGFloat(ndcX) * (winW * 0.5)
     check(abs(footOffsetFromCenterPt - (-shiftX)) < 0.5, "异构 DPI 接缝 Shader 补偿精确零脱离 (偏差=\(abs(footOffsetFromCenterPt - (-shiftX)))pt)")
 
-    // 13. 点击去重回归：事件通道已报 1 次后，8ms 内 CGEventSource counter 延迟 +1 必须被屏蔽；>0.15s 后兜底生效
-    let clickFrame1 = InputMonitor.mergeClickCount(eventClicks: 1, counterDelta: 0, sinceLastEventSec: 0)
-    let clickFrame2 = InputMonitor.mergeClickCount(eventClicks: 0, counterDelta: 1, sinceLastEventSec: 0.008)
-    let clickFallback = InputMonitor.mergeClickCount(eventClicks: 0, counterDelta: 1, sinceLastEventSec: 0.2)
-    check(clickFrame1 == 1 && clickFrame2 == 0 && clickFallback == 1, "点击去重阻止 counter 延迟双触发且保留兜底 (f1=\(clickFrame1), f2=\(clickFrame2), fb=\(clickFallback))")
+    // 13. 双向 ClickMerger 与 eventNumber 去重回归（覆盖 C->E / E->C / 同帧 / 连点交错 / 重复编号 / 过期兜底）
+    var merger = InputMonitor.ClickMerger()
+    let rev1 = merger.ingest(eventDelta: 0, counterDelta: 1, now: 0.0)
+    let rev2 = merger.ingest(eventDelta: 1, counterDelta: 0, now: 0.003)
+    let revOk = (rev1 == 1 && rev2 == 0 && merger.balance == 0)
+
+    let fwd1 = merger.ingest(eventDelta: 1, counterDelta: 0, now: 0.5)
+    let fwd2 = merger.ingest(eventDelta: 0, counterDelta: 1, now: 0.508)
+    let fwdOk = (fwd1 == 1 && fwd2 == 0 && merger.balance == 0)
+
+    let same = merger.ingest(eventDelta: 1, counterDelta: 1, now: 1.0)
+    let sameOk = (same == 1 && merger.balance == 0)
+
+    let dbl1 = merger.ingest(eventDelta: 0, counterDelta: 2, now: 1.5)
+    let dbl2 = merger.ingest(eventDelta: 2, counterDelta: 0, now: 1.51)
+    let dblOk = (dbl1 == 2 && dbl2 == 0 && merger.balance == 0)
+
+    let numOk = merger.acceptEvent(eventNumber: 77) && !merger.acceptEvent(eventNumber: 77) && merger.acceptEvent(eventNumber: 78)
+
+    let exp1 = merger.ingest(eventDelta: 0, counterDelta: 1, now: 2.0)
+    let exp2 = merger.ingest(eventDelta: 1, counterDelta: 0, now: 2.30)
+    let expOk = (exp1 == 1 && exp2 == 1)
+
+    check(revOk && fwdOk && sameOk && dblOk && numOk && expOk, "双向 ClickMerger + eventNumber 去重全场景通过 (rev=\(revOk), fwd=\(fwdOk), same=\(sameOk), dbl=\(dblOk), num=\(numOk), exp=\(expOk))")
 
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0

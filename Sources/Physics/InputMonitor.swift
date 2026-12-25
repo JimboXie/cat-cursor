@@ -59,22 +59,71 @@ final class InputMonitor {
 
     private var prevMouseCounts: [UInt32] = [0, 0, 0]
     private var prevKeyCount: UInt32 = 0
-    private var eventLeftClicks = 0
-    private var eventRightClicks = 0
-    private var eventOtherClicks = 0
-    /// 各按键最近一次收到 NSEvent 点击的时间戳，用于屏蔽 CGEventSource 计数器的延迟递增
-    private var lastEventClickTime: [CFTimeInterval] = [-10, -10, -10]
+    /// 双向计数配对合并器：把低延迟 NSEvent 推送与保底 CGEventSource 计数器合并为严格 1:1 点击流。
+    /// 无论 NSEvent 先到、counter 先到还是同帧到达，单次物理点击都严格输出 1 次。
+    struct ClickMerger {
+        /// 正值：NSEvent 已先发出，等待后续 counter 抵消；负值：counter 已先发出，等待后续 NSEvent 抵消
+        var balance: Int = 0
+        var lastBalanceTime: CFTimeInterval = -10
+        var lastEventNumber: Int = Int.min
+
+        mutating func acceptEvent(eventNumber: Int) -> Bool {
+            if eventNumber != 0 && eventNumber == lastEventNumber {
+                return false
+            }
+            lastEventNumber = eventNumber
+            return true
+        }
+
+        mutating func ingest(eventDelta: Int, counterDelta: Int, now: CFTimeInterval, windowSec: CFTimeInterval = 0.20) -> Int {
+            if balance != 0 && (now - lastBalanceTime) > windowSec {
+                balance = 0
+            }
+            var emitted = 0
+
+            if eventDelta > 0 {
+                if balance < 0 {
+                    let paired = min(eventDelta, -balance)
+                    balance += paired
+                    let fresh = eventDelta - paired
+                    if fresh > 0 {
+                        emitted += fresh
+                        balance += fresh
+                        lastBalanceTime = now
+                    }
+                } else {
+                    emitted += eventDelta
+                    balance += eventDelta
+                    lastBalanceTime = now
+                }
+            }
+
+            if counterDelta > 0 {
+                if balance > 0 {
+                    let paired = min(counterDelta, balance)
+                    balance -= paired
+                    let fresh = counterDelta - paired
+                    if fresh > 0 {
+                        emitted += fresh
+                        balance -= fresh
+                        lastBalanceTime = now
+                    }
+                } else {
+                    emitted += counterDelta
+                    balance -= counterDelta
+                    lastBalanceTime = now
+                }
+            }
+
+            return emitted
+        }
+    }
+
+    private var clickMergers: [ClickMerger] = [ClickMerger(), ClickMerger(), ClickMerger()]
+    private var eventClicks: [Int] = [0, 0, 0]
     private var pendingScroll: Float = 0
     private var lastMoveWakeTime: CFTimeInterval = 0
-
-    /// 合并 NSEvent 事件计数与 CGEventSource 计数器增量：
-    /// 事件通道有值时直接采用；刚收到事件 150ms 内忽略延迟补报的 counter 增量，避免单次点击拍两下；
-    /// 超过 150ms 无事件（如安全输入窗口屏蔽事件监听）时恢复 counter 兜底。
-    static func mergeClickCount(eventClicks: Int, counterDelta: Int, sinceLastEventSec: CFTimeInterval) -> Int {
-        if eventClicks > 0 { return eventClicks }
-        if sinceLastEventSec < 0.15 { return 0 }
-        return counterDelta
-    }
+    private let traceClicks = ProcessInfo.processInfo.environment["CATCURSOR_TRACE_CLICKS"] == "1"
 
     private var monitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
@@ -94,10 +143,8 @@ final class InputMonitor {
         started = true
         prevMouseCounts = readMouseCounts()
         prevKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
-        eventLeftClicks = 0
-        eventRightClicks = 0
-        eventOtherClicks = 0
-        lastEventClickTime = [-10, -10, -10]
+        clickMergers = [ClickMerger(), ClickMerger(), ClickMerger()]
+        eventClicks = [0, 0, 0]
         pendingScroll = 0
 
         os_unfair_lock_lock(&stateLock)
@@ -135,26 +182,27 @@ final class InputMonitor {
         let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged]
         let onMouse: (NSEvent) -> Void = { [weak self] ev in
             guard let self else { return }
-            let now = CACurrentMediaTime()
+            let idx: Int
             switch ev.type {
-            case .leftMouseDown:
-                self.eventLeftClicks += 1
-                self.lastEventClickTime[0] = now
-                self.prevMouseCounts[0] = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
-                self.notifyUrgent(isClick: true)
-            case .rightMouseDown:
-                self.eventRightClicks += 1
-                self.lastEventClickTime[1] = now
-                self.prevMouseCounts[1] = CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
-                self.notifyUrgent(isClick: true)
-            case .otherMouseDown:
-                self.eventOtherClicks += 1
-                self.lastEventClickTime[2] = now
-                self.prevMouseCounts[2] = CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown)
-                self.notifyUrgent(isClick: true)
+            case .leftMouseDown:  idx = 0
+            case .rightMouseDown: idx = 1
+            case .otherMouseDown: idx = 2
             default:
                 self.notifyUrgent(isClick: false)
+                return
             }
+            guard self.clickMergers[idx].acceptEvent(eventNumber: ev.eventNumber) else {
+                if self.traceClicks {
+                    print(String(format: "[click-ev] btn=%d num=%ld DUP ignored", idx, ev.eventNumber))
+                }
+                return
+            }
+            self.eventClicks[idx] += 1
+            if self.traceClicks {
+                let c = self.readMouseCounts()[idx]
+                print(String(format: "[click-ev] btn=%d num=%ld cnt=%u prev=%u bal=%d", idx, ev.eventNumber, c, self.prevMouseCounts[idx], self.clickMergers[idx].balance))
+            }
+            self.notifyUrgent(isClick: true)
         }
         if let gm = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: onMouse) {
             monitors.append(gm)
@@ -232,20 +280,25 @@ final class InputMonitor {
         s.rightHeld = (buttons & 2) != 0
         s.otherHeld = (buttons & 4) != 0
 
-        // 事件计数优先 + CGEventSource counter 兜底（屏蔽事件后 150ms 内的延迟补报，防止单次点击拍两下）
+        // 双向计数配对合并（prevMouseCounts 仅在此处推进，与 ClickMerger 增量严格守恒）
         let now = CACurrentMediaTime()
         let mc = readMouseCounts()
-        let fallbackL = Int(mc[0] &- prevMouseCounts[0])
-        let fallbackR = Int(mc[1] &- prevMouseCounts[1])
-        let fallbackO = Int(mc[2] &- prevMouseCounts[2])
+        var emitted = [0, 0, 0]
+        for i in 0..<3 {
+            let raw = mc[i] &- prevMouseCounts[i]
+            let cDelta = raw <= 16 ? Int(raw) : 0
+            let eDelta = eventClicks[i]
+            let out = clickMergers[i].ingest(eventDelta: eDelta, counterDelta: cDelta, now: now)
+            emitted[i] = out
+            if traceClicks && (eDelta > 0 || cDelta > 0 || out > 0) {
+                print(String(format: "[click-sample] btn=%d ev=%d cnt=%d -> out=%d bal=%d", i, eDelta, cDelta, out, clickMergers[i].balance))
+            }
+        }
         prevMouseCounts = mc
-
-        s.leftClicks = Self.mergeClickCount(eventClicks: eventLeftClicks, counterDelta: fallbackL, sinceLastEventSec: now - lastEventClickTime[0])
-        s.rightClicks = Self.mergeClickCount(eventClicks: eventRightClicks, counterDelta: fallbackR, sinceLastEventSec: now - lastEventClickTime[1])
-        s.otherClicks = Self.mergeClickCount(eventClicks: eventOtherClicks, counterDelta: fallbackO, sinceLastEventSec: now - lastEventClickTime[2])
-        eventLeftClicks = 0
-        eventRightClicks = 0
-        eventOtherClicks = 0
+        eventClicks = [0, 0, 0]
+        s.leftClicks = emitted[0]
+        s.rightClicks = emitted[1]
+        s.otherClicks = emitted[2]
 
         let kc = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
         s.keyPresses = Int(kc &- prevKeyCount)

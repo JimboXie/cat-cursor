@@ -281,7 +281,7 @@ final class OverlayCoordinator: NSObject {
 
     private func stepAndRender(now: CFTimeInterval) {
         let dt = lastTime == 0 ? (1.0 / 60.0) : min(0.05, max(0.001, now - lastTime))
-        lastTime = now
+        lastTime = max(lastTime, now)
 
         let prefs = Preferences.shared
         let sample = inputMonitor.sample(dt: dt)
