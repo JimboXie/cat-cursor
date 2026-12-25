@@ -557,7 +557,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")
         nameLbl.font = .systemFont(ofSize: 22, weight: .bold)
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1"
         let verLbl = NSTextField(labelWithString: "版本 \(ver) · Universal (arm64 + x86_64)")
         verLbl.font = .systemFont(ofSize: 12.5)
         verLbl.textColor = .secondaryLabelColor

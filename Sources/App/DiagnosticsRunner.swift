@@ -86,6 +86,159 @@ enum DiagnosticsRunner {
         return 0
     }
 
+    /// 离线生成 1024×1024 macOS 标准圆角应用图标（奶白暖灰卡片 + 金黄眼瞳黑猫 + 角落金黄毛线球）
+    static func dumpIcon(to path: String) -> Int32 {
+        let size = 1024
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: cs, bitmapInfo: info.rawValue) else {
+            return 1
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
+
+        // 1. macOS HIG 标准 824×824 圆角卡片 + 柔和外投影
+        let cardRect = CGRect(x: 100, y: 100, width: 824, height: 824)
+        let cardRadius: CGFloat = 185
+        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: cardRadius, cornerHeight: cardRadius, transform: nil)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 28, color: NSColor(white: 0, alpha: 0.22).cgColor)
+        ctx.addPath(cardPath)
+        ctx.setFillColor(NSColor(srgbRed: 0xF5 / 255, green: 0xF3 / 255, blue: 0xED / 255, alpha: 1).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // 2. 卡片内部奶白→暖米灰垂直渐变 + 居中暖光径向微高光
+        ctx.saveGState()
+        ctx.addPath(cardPath)
+        ctx.clip()
+
+        let gradColors = [
+            NSColor(srgbRed: 0xFC / 255, green: 0xFB / 255, blue: 0xF8 / 255, alpha: 1).cgColor,
+            NSColor(srgbRed: 0xE8 / 255, green: 0xE5 / 255, blue: 0xDC / 255, alpha: 1).cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: gradColors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: 512, y: cardRect.maxY), end: CGPoint(x: 512, y: cardRect.minY), options: [])
+        }
+        let glowColors = [
+            NSColor(white: 1.0, alpha: 0.42).cgColor,
+            NSColor(white: 1.0, alpha: 0.0).cgColor,
+        ] as CFArray
+        if let glow = CGGradient(colorsSpace: cs, colors: glowColors, locations: [0.0, 1.0]) {
+            ctx.drawRadialGradient(glow, startCenter: CGPoint(x: 512, y: 630), startRadius: 10, endCenter: CGPoint(x: 512, y: 630), endRadius: 460, options: [])
+        }
+
+        // 3. 高清端坐黑猫主体（留出四周呼吸留白，完整展示双耳尖、金黄圆瞳、贴纸边与尾巴）
+        let solver = SkeletonSolver()
+        let frame = SolvedCatFrame()
+        var pose = CatClips.sit(0)
+        pose.root.yaw = -16 * CatMath.deg
+        solver.solve(
+            pose: pose,
+            coat: CoatId.black.config,
+            renderScale: 1.85,
+            highDetail: true,
+            gridRes: CatRenderer.liveGridRes,
+            viewScale: V4(65, 65, 10.0, -41.0),
+            out: frame
+        )
+        if let catImg = CatRenderer.shared.renderToCGImage(frame, pixelSize: 920, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+            ctx.draw(catImg, in: CGRect(x: 52, y: 92, width: 920, height: 920))
+        }
+
+        // 4. 右下角金黄小毛线球点缀（置于猫前右下方空位，不压猫耳与躯干）
+        let ballCenter = CGPoint(x: 726, y: 264)
+        let ballR: CGFloat = 66
+        let stickerR: CGFloat = 81
+        let stickerCol = NSColor(srgbRed: 0xF6 / 255, green: 0xF6 / 255, blue: 0xF3 / 255, alpha: 1).cgColor
+        let yarnGold = NSColor(srgbRed: 0xE9 / 255, green: 0xB5 / 255, blue: 0x3A / 255, alpha: 1).cgColor
+        let yarnDark = NSColor(srgbRed: 0xB9 / 255, green: 0x87 / 255, blue: 0x17 / 255, alpha: 0.88).cgColor
+
+        // 柔和地面投影
+        for i in 0..<6 {
+            let sp = CGFloat(i) * 10
+            let w = ballR * 2.1 + sp
+            let h = ballR * 0.58 + sp * 0.34
+            ctx.setFillColor(NSColor(white: 0, alpha: 0.032).cgColor)
+            ctx.fillEllipse(in: CGRect(x: ballCenter.x - w * 0.5 + 4, y: ballCenter.y - ballR - h * 0.34, width: w, height: h))
+        }
+
+        // 优雅卷曲的带白边毛线尾（沿脚前空地向右下方自然舒展，不横切猫肚皮）
+        let tailPath = CGMutablePath()
+        tailPath.move(to: CGPoint(x: ballCenter.x - ballR * 0.55, y: ballCenter.y - ballR * 0.55))
+        tailPath.addCurve(
+            to: CGPoint(x: 560, y: 204),
+            control1: CGPoint(x: 650, y: 174),
+            control2: CGPoint(x: 608, y: 224)
+        )
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.addPath(tailPath)
+        ctx.setStrokeColor(stickerCol)
+        ctx.setLineWidth(25)
+        ctx.strokePath()
+        ctx.addPath(tailPath)
+        ctx.setStrokeColor(yarnGold)
+        ctx.setLineWidth(9)
+        ctx.strokePath()
+
+        // 贴纸白边底圆
+        ctx.setFillColor(stickerCol)
+        ctx.fillEllipse(in: CGRect(x: ballCenter.x - stickerR, y: ballCenter.y - stickerR, width: stickerR * 2, height: stickerR * 2))
+
+        // 金黄毛线球体 + 3D 缠绕纹 + 右上柔和高光
+        ctx.saveGState()
+        ctx.translateBy(x: ballCenter.x, y: ballCenter.y)
+        ctx.rotate(by: -0.22)
+        ctx.addEllipse(in: CGRect(x: -ballR, y: -ballR, width: ballR * 2, height: ballR * 2))
+        ctx.clip()
+        ctx.setFillColor(yarnGold)
+        ctx.fill(CGRect(x: -ballR, y: -ballR, width: ballR * 2, height: ballR * 2))
+
+        ctx.setStrokeColor(yarnDark)
+        ctx.setLineWidth(4.8)
+        ctx.setLineCap(.round)
+        for (ang, count) in [(0.52, 5), (-0.98, 4), (2.18, 4)] as [(CGFloat, Int)] {
+            ctx.saveGState()
+            ctx.rotate(by: ang)
+            for i in 0..<count {
+                let y = -ballR * 0.48 + CGFloat(i) * (ballR * 0.24)
+                ctx.move(to: CGPoint(x: -ballR, y: y - 12))
+                ctx.addQuadCurve(to: CGPoint(x: ballR, y: y - 8), control: CGPoint(x: 0, y: y + 30))
+                ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
+
+        let hiColors = [
+            NSColor(white: 1.0, alpha: 0.36).cgColor,
+            NSColor(white: 1.0, alpha: 0.0).cgColor,
+        ] as CFArray
+        if let hi = CGGradient(colorsSpace: cs, colors: hiColors, locations: [0.0, 1.0]) {
+            ctx.drawRadialGradient(hi, startCenter: CGPoint(x: -20, y: 26), startRadius: 4, endCenter: CGPoint(x: -20, y: 26), endRadius: 52, options: [])
+        }
+        ctx.restoreGState()
+
+        // 顶部柔和内高光与极细边框（在浅色 Finder 背景下轮廓依然清晰）
+        let innerRect = cardRect.insetBy(dx: 2.5, dy: 2.5)
+        let innerPath = CGPath(roundedRect: innerRect, cornerWidth: cardRadius - 2.5, cornerHeight: cardRadius - 2.5, transform: nil)
+        ctx.addPath(innerPath)
+        ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.65).cgColor)
+        ctx.setLineWidth(3.0)
+        ctx.strokePath()
+
+        ctx.restoreGState()
+
+        ctx.addPath(cardPath)
+        ctx.setStrokeColor(NSColor(white: 0, alpha: 0.09).cgColor)
+        ctx.setLineWidth(2.5)
+        ctx.strokePath()
+
+        guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
+        print("已导出 1024×1024 应用图标原图: \(path)")
+        return 0
+    }
+
     /// 自动化全链路自检（含 19 组核心回归 + 5 组对抗性并发/节能/包围盒/显存收缩回归）
     static func runSelfTest() -> Int32 {
         var failed = false

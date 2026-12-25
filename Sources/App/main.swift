@@ -7,6 +7,9 @@ if let idx = args.firstIndex(of: "--sheet-dump"), args.count > idx + 1 {
 if let idx = args.firstIndex(of: "--actions-dump"), args.count > idx + 1 {
     exit(DiagnosticsRunner.dumpActions(to: args[idx + 1]))
 }
+if let idx = args.firstIndex(of: "--icon-dump"), args.count > idx + 1 {
+    exit(DiagnosticsRunner.dumpIcon(to: args[idx + 1]))
+}
 if args.contains("--selftest") || args.contains("--logictest") {
     exit(DiagnosticsRunner.runSelfTest())
 }

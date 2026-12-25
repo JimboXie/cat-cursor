@@ -77,6 +77,9 @@ fi
 
 # 3. 拷贝资源与 Info.plist
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+if [[ -f Resources/AppIcon.icns ]]; then
+  cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+fi
 if [[ -d Resources/Sounds ]]; then
   mkdir -p "$APP/Contents/Resources/Sounds"
   for f in Resources/Sounds/*.m4a(N) Resources/Sounds/manifest.json(N); do
