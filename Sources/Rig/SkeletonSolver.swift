@@ -53,7 +53,7 @@ final class SolvedCatFrame {
     }
 }
 
-/// 1:1 忠实移植 `app.js` CatRig 的 3D 骨骼解算、椭球采样、条纹与面部矢量生成器
+/// 3D 骨骼解算、椭球采样、条纹与面部矢量生成器
 final class SkeletonSolver {
     static let maxEllipsoids = 150
     static let partBody: Int = 0
@@ -63,12 +63,12 @@ final class SkeletonSolver {
     static let partEarL: Int = 7
     static let partEarR: Int = 8
 
-    // 阴影斜向偏移常量（对应 app.js `L=.34, P=.13, EA=34`）
+    // 阴影斜向偏移常量
     private static let shadowShearX: Float = 0.34
     private static let shadowShearZ: Float = 0.13
     private static let shadowFalloffH: Float = 34.0
 
-    // 猫耳基准曲线参数（对应 app.js `lq`）
+    // 猫耳基准曲线参数
     private static let earTipX: Float = 15.5
     private static let earTipY: Float = 41.0
     private static let earTipZ: Float = -2.5
@@ -182,6 +182,7 @@ final class SkeletonSolver {
     var scratchBandRun: [StripeSample] = []
     var scratchBandArcLen: [Float] = []
     var scratchFaceDecals: [FaceDecalPt] = []
+    private var scratchLegEndIndices: [Int] = []
     private var allEllipsoidMinX: Float = 0
     private var allEllipsoidMaxX: Float = 0
     private var allEllipsoidMinY: Float = 0
@@ -208,6 +209,7 @@ final class SkeletonSolver {
         scratchBandRun.reserveCapacity(32)
         scratchBandArcLen.reserveCapacity(32)
         scratchFaceDecals.reserveCapacity(48)
+        scratchLegEndIndices.reserveCapacity(4)
     }
 
     /// 完整解算一帧骨骼 + GPU SDF 图元 + 橘猫条纹/眼睛/口腔/加载圈 + 全部前后层特效顶点
@@ -225,6 +227,7 @@ final class SkeletonSolver {
         rawEllipsoids.removeAll(keepingCapacity: true)
         rawRanges.removeAll(keepingCapacity: true)
         tailPoints.removeAll(keepingCapacity: true)
+        scratchLegEndIndices.removeAll(keepingCapacity: true)
 
         let species = CatSpecies.shared
         let dim = species.dimensions
@@ -232,7 +235,7 @@ final class SkeletonSolver {
         let se = CatMath.sinElev
         let ce = CatMath.cosElev
 
-        // 1. 根坐标系变换（对应 app.js `gV`）
+        // 1. 根坐标系变换
         let sq = CatMath.clamp(pose.root.squash, 0.4, 2.0)
         var rf = RootFrame(
             x: pose.root.x, y: pose.root.y, z: pose.root.z,
@@ -267,7 +270,7 @@ final class SkeletonSolver {
         let minTorsoLift = 8.0 - min(rf.pt(pelvisL).y - pose.root.y, rf.pt(chestL).y - pose.root.y)
         rf.lift = max(0.0, minTorsoLift)
 
-        // 2. 头部坐标系（对应 app.js `cA` 头部部分）
+        // 2. 头部坐标系
         let hw = pose.head
         let hcy = cos(hw.yaw), hsy = sin(hw.yaw)
         let hcp = cos(hw.pitch), hsp = sin(hw.pitch)
@@ -292,7 +295,7 @@ final class SkeletonSolver {
             headPos + headAxisX * lx + headAxisY * ly + headAxisZ * lz
         }
 
-        // 3. 四肢双骨逆向运动学（对应 app.js `uV`）
+        // 3. 四肢双骨逆向运动学
         func solveIK(_ hip: V3, _ target: V3, _ l1In: Float, _ l2In: Float, _ pole: V3) -> (knee: V3, paw: V3) {
             var l1 = l1In, l2 = l2In
             var g = target - hip
@@ -360,7 +363,7 @@ final class SkeletonSolver {
         let legBL = buildLeg(1, false, pose.legBL)
         let legBR = buildLeg(-1, false, pose.legBR)
 
-        // 4. 12 节软尾链（对应 app.js 尾巴递推）
+        // 4. 12 节软尾链
         let tailState = pose.tail
         let tailN = dim.tailN
         let segLen = dim.tailLen / Float(tailN)
@@ -441,7 +444,7 @@ final class SkeletonSolver {
         let neckCtlL = chestL + spineDir * 6.0
         let neckCtlW = rf.pt(neckCtlL)
 
-        // 6. 离散采样为 3D 椭球（对应 app.js `jq` + `YA`）
+        // 6. 离散采样为 3D 椭球
         let axX = rf.vec(V3(1, 0, 0))
         let axY = rf.vec(V3(0, 1, 0))
         let axZ = rf.vec(V3(0, 0, 1))
@@ -543,7 +546,6 @@ final class SkeletonSolver {
 
         // 四肢
         let allLegs = [legFL, legFR, legBL, legBR]
-        var legEndIndices: [Int] = []
         for (idx, leg) in allLegs.enumerated() {
             let part = Self.partLegBase + idx
             let rootW = CatMath.lerpV(leg.hip, leg.front ? chestW : pelvisW, 0.22)
@@ -575,7 +577,7 @@ final class SkeletonSolver {
                 p22 * k2 + cDir.z * cDir.z * sA + sDir.z * sDir.z * kA,
                 groundY
             )
-            legEndIndices.append(rawEllipsoids.count - 1)
+            scratchLegEndIndices.append(rawEllipsoids.count - 1)
             rawRanges.append(RawPartRange(part: part, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 1))
         }
 
@@ -599,7 +601,7 @@ final class SkeletonSolver {
         addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x, skull.y, skull.z)
         rawRanges.append(RawPartRange(part: Self.partSkull, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 2))
 
-        // 双耳（对应 app.js `ZA` + 弯曲叶形截面）
+        // 双耳（弯曲叶形截面）
         func earSection(_ sideSign: Float, _ ear: CatPose.EarState, _ yParam: Float) -> EarSection {
             func curve(_ o: Float, _ q: Float, _ pw: Float) -> Float {
                 q * pow(1.0 - pow(1.0 - min(o / 34.0, 1.0), pw), 0.86)
@@ -691,10 +693,10 @@ final class SkeletonSolver {
                 partMaxY[pt] = max(partMaxY[pt], pMaxY + 0.5)
             }
 
+            let scx = rootX + (e.shX - rootX) * shScale
+            let scz = rootZ + (e.shZ - rootZ) * shScale
+            let spread = max(0.35, 0.55 + max(0.0, e.worldY) / 38.0)
             if idx & 1 == 0 {
-                let scx = rootX + (e.shX - rootX) * shScale
-                let scz = rootZ + (e.shZ - rootZ) * shScale
-                let spread = 0.55 + max(0.0, e.worldY) / 38.0
                 let rMax = sqrt(max(1.0, e.sh00 + e.sh11)) * shScale + 5.8 * spread + 28.0
                 shMinX = min(shMinX, scx - rMax)
                 shMaxX = max(shMaxX, scx + rMax)
@@ -702,16 +704,34 @@ final class SkeletonSolver {
                 shMaxZ = max(shMaxZ, scz + rMax)
             }
 
-            let sDet = e.sh00 * e.sh11 - e.sh01 * e.sh01
-            let sInv00 = sDet > 1e-5 ? e.sh11 / sDet : 0
-            let sInv01 = sDet > 1e-5 ? -e.sh01 / sDet : 0
+            let sh2 = shScale * shScale
+            let s00 = e.sh00 * sh2
+            let s01 = e.sh01 * sh2
+            let s11 = e.sh11 * sh2
+            let sDet = s00 * s11 - s01 * s01
+            let sInv00: Float
+            let sInv01: Float
+            let sInv11: Float
+            let rOverSpread: Float
+            if sDet > 1e-4 {
+                let invDet = 1.0 / sDet
+                sInv00 = s11 * invDet
+                sInv01 = -s01 * invDet
+                sInv11 = s00 * invDet
+                rOverSpread = sqrt(max(1.0, (s00 + s11) * 0.5)) / spread
+            } else {
+                sInv00 = 0
+                sInv01 = 0
+                sInv11 = 0
+                rOverSpread = 0
+            }
             out.ellipsoids.append(EllipsoidGPU(
                 centerDepthY: V4(e.cx, e.cy, e.cz, e.worldY),
                 cov: V4(e.bq, e.sq, e.xq, e.radiusEst),
                 invCov: V4(e.lV, e.rV, e.eV, e.dz2),
                 depthGrad: V4(e.mV, e.mY, Float(e.part), e.maxBoundSq),
-                shadowPosCov: V4(e.shX, e.shZ, e.sh00, e.sh01),
-                shadowExtra: V4(e.sh11, e.shMinR, sInv00, sInv01)
+                shadowPosCov: V4(scx, scz, sInv00, sInv01),
+                shadowExtra: V4(sInv11, rOverSpread, 0, 0)
             ))
         }
         allEllipsoidMinX = minX - 1.0
@@ -755,18 +775,30 @@ final class SkeletonSolver {
             }
         }
 
-        // 趴卧态腿间融合桥接（对应 app.js `Aq()`）
+        // 趴卧态腿间融合桥接（直接按索引计算高度，消除局部临时数组分配）
         let lieBlend = (1.0 - CatMath.smoothstep(17.0, 24.0, pelvisW.y - groundY)) * (1.0 - CatMath.smoothstep(0.2, 0.6, abs(pose.root.roll)))
-        if lieBlend > 0.02 && legEndIndices.count == 4 {
-            let ups = legEndIndices.map { max(0.0, rawEllipsoids[$0].worldY - groundY - 5.0) }
+        if lieBlend > 0.02 && scratchLegEndIndices.count == 4 {
+            let up0 = max(0.0, rawEllipsoids[scratchLegEndIndices[0]].worldY - groundY - 5.0)
+            let up1 = max(0.0, rawEllipsoids[scratchLegEndIndices[1]].worldY - groundY - 5.0)
+            let up2 = max(0.0, rawEllipsoids[scratchLegEndIndices[2]].worldY - groundY - 5.0)
+            let up3 = max(0.0, rawEllipsoids[scratchLegEndIndices[3]].worldY - groundY - 5.0)
+            func legUp(_ idx: Int) -> Float {
+                switch idx {
+                case 0: return up0
+                case 1: return up1
+                case 2: return up2
+                default: return up3
+                }
+            }
             for i in 0..<4 {
+                let ui = legUp(i)
                 for j in (i + 1)..<4 {
-                    let inset = 14.0 * (1.0 - lieBlend) + 1.2 * max(ups[i], ups[j])
-                    pushSegment(legEndIndices[i], legEndIndices[j], Self.partBody, 0, 0, inset)
+                    let inset = 14.0 * (1.0 - lieBlend) + 1.2 * max(ui, legUp(j))
+                    pushSegment(scratchLegEndIndices[i], scratchLegEndIndices[j], Self.partBody, 0, 0, inset)
                 }
                 if i < 2 && upAmount > 0.05 {
-                    let inset = 14.0 * (1.0 - lieBlend * upAmount) + 1.2 * ups[i]
-                    pushSegment(chestIdx, legEndIndices[i], Self.partBody, 0, 0, inset)
+                    let inset = 14.0 * (1.0 - lieBlend * upAmount) + 1.2 * ui
+                    pushSegment(chestIdx, scratchLegEndIndices[i], Self.partBody, 0, 0, inset)
                 }
             }
         }
@@ -869,7 +901,7 @@ final class SkeletonSolver {
         )
     }
 
-    // MARK: - 3D 深度查询（整猫 + 9 部位 AABB 双级剪枝，对应 app.js `hq`）
+    // MARK: - 3D 深度查询（整猫 + 9 部位 AABB 双级剪枝）
 
     func depthAt(_ x: Float, _ y: Float, skipMask: Int) -> Float {
         if x < allEllipsoidMinX || x > allEllipsoidMaxX || y < allEllipsoidMinY || y > allEllipsoidMaxY {

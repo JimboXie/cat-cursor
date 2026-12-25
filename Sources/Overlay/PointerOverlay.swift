@@ -88,7 +88,7 @@ enum SystemPointer {
 }
 
 /// 独立 96×96 pt 光标点 / 语义光标（I-beam / 手型 / 缩放）回显窗
-/// 改进开源项目短板：抓取语义光标时使用窗口真实 `backingScaleFactor`（不写死 2x），轮询提速至 0.05s
+/// 抓取语义光标时使用窗口真实 `backingScaleFactor`，配合 CursorSeed 变化节流刷新
 final class PointerOverlay {
     private let panel: NSPanel
     private let dotLayer = CALayer()

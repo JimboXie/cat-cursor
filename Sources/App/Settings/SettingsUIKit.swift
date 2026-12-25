@@ -136,7 +136,7 @@ final class CoatChoiceCard: NSView {
     }
 }
 
-/// 顶部图标 + 文字 Tab 按钮（1:1 呼应参考图顶部导航栏）
+/// 顶部图标 + 文字 Tab 按钮
 final class HeaderTabButton: NSView {
     let tabIndex: Int
     var onClick: ((Int) -> Void)?

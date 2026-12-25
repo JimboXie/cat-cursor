@@ -1,6 +1,6 @@
 import Foundation
 
-/// 首期启用的猫咪外观（100% 对标 https://cat-cursor-xi.vercel.app/#sheet）
+/// 内置猫咪外观配置
 enum CoatId: String, CaseIterable {
     case black
     case orange
@@ -20,7 +20,7 @@ enum CoatId: String, CaseIterable {
     }
 }
 
-/// 预留扩展物种枚举（app.js 已包含完整定义，首期不启用 UI 与音频）
+/// 预留扩展物种枚举（当前仅启用猫咪外观与音频）
 enum ReservedSpecies: String, CaseIterable {
     case dog
     case pug
@@ -40,7 +40,7 @@ protocol SpeciesDescriptor {
     var dimensions: CatDimensions { get }
 }
 
-/// 骨骼与渲染核心维度（对应 app.js 的 `Iq`）
+/// 骨骼与渲染核心维度
 struct CatDimensions {
     let skull: V3            // [26, 20, 21.5]
     let thigh: Float         // 11.5
@@ -83,7 +83,7 @@ struct CatDimensions {
     )
 }
 
-/// 猫身各部位半径（对应 app.js 的 `yq.body`）
+/// 猫身各部位半径
 struct CatBodyRadii {
     let pelvis: (Float, Float) = (14.8, 19.0)
     let mid: (Float, Float) = (14.4, 19.0)
@@ -112,7 +112,7 @@ struct CatSpecies: SpeciesDescriptor {
     static let shared = CatSpecies()
 }
 
-/// 全局配色表（对应 app.js 的 `Gq`）
+/// 全局配色表
 enum GlobalPalette {
     static let ink = CatMath.colorFromHex("#050505")
     static let sticker = CatMath.colorFromHex("#F6F6F3")
@@ -124,7 +124,7 @@ enum GlobalPalette {
     static let shadowMaxAlpha: Float = 0.16
 }
 
-/// 单个猫咪毛色方案（对应 app.js 的 `IV.black` / `IV.orange`）
+/// 单个猫咪毛色方案
 struct CoatStyle {
     let id: CoatId
     let fur: V4

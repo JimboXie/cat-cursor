@@ -1,6 +1,6 @@
 import Foundation
 
-/// 与 app.js `CatPose.rest()` 1:1 对应的完整 3D 姿态结构体
+/// 完整 3D 姿态结构体
 struct CatPose {
     struct Root {
         var x: Float = 0

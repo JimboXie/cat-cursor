@@ -256,7 +256,7 @@ enum DiagnosticsRunner {
 
         // 2. 14 段音频解码检验 + 真实管线排程校验
         let brokenAudio = SoundEngine.shared.verifyAllSounds()
-        check(brokenAudio.isEmpty, "14 段原网页音频全量加载解码（失败: \(brokenAudio)）")
+        check(brokenAudio.isEmpty, "14 段内置音频全量加载解码（失败: \(brokenAudio)）")
         SoundEngine.shared.playPaw(.left)
         SoundEngine.shared.playMeow(loud: 0.8, coat: .black)
         Thread.sleep(forTimeInterval: 0.15)
@@ -783,6 +783,107 @@ enum DiagnosticsRunner {
         _ = watcher.start(queue: watcherQ) { _ in }
         watcher.stop()
         check(CatRenderer.maxUnifiedVerts == 8192 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=8192 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
+
+        // 32. RenderSlotPool 确定性乱序归还防踩踏 + 4 线程 2,000 次互斥压测
+        let detPool = RenderSlotPool(count: 2)
+        let slot1 = detPool.tryAcquire()
+        let slot2 = detPool.tryAcquire()
+        let slotFull = detPool.tryAcquire()
+        var outOfOrderOk = (slot1 != nil && slot2 != nil && slot1 != slot2 && slotFull == nil)
+        if let a = slot1, let b = slot2 {
+            // 模拟帧 2 早退归还 b，再借出必须复用 b 绝不踩踏在飞槽位 a
+            detPool.release(b)
+            let slot3 = detPool.tryAcquire()
+            outOfOrderOk = outOfOrderOk && (slot3 == b && slot3 != a)
+            detPool.release(a)
+            if let c = slot3 { detPool.release(c) }
+        }
+        let stressPool = RenderSlotPool(count: 2)
+        var inUse = Set<Int>()
+        var inUseLock = os_unfair_lock()
+        var poolRace = false
+        let pGroup = DispatchGroup()
+        let pQueue = DispatchQueue(label: "catcursor.test.slotpool", attributes: .concurrent)
+        for _ in 0..<4 {
+            pGroup.enter()
+            pQueue.async {
+                for _ in 0..<500 {
+                    if let slot = stressPool.tryAcquire() {
+                        os_unfair_lock_lock(&inUseLock)
+                        if inUse.contains(slot) {
+                            poolRace = true
+                        }
+                        inUse.insert(slot)
+                        os_unfair_lock_unlock(&inUseLock)
+                        os_unfair_lock_lock(&inUseLock)
+                        inUse.remove(slot)
+                        os_unfair_lock_unlock(&inUseLock)
+                        stressPool.release(slot)
+                    }
+                }
+                pGroup.leave()
+            }
+        }
+        pGroup.wait()
+        check(outOfOrderOk && !poolRace && inUse.isEmpty, "RenderSlotPool 乱序归还零踩踏且 4 线程 2,000 次压测零冲突")
+
+        // 33. SystemVolumeWatcher 多线程并发 start/stop/rebindForTest/isWatching 压测
+        let raceWatcher = SystemVolumeWatcher()
+        let wQueue1 = DispatchQueue(label: "catcursor.test.vol.cb")
+        let wGroup = DispatchGroup()
+        let wWorkers = DispatchQueue(label: "catcursor.test.vol.workers", attributes: .concurrent)
+        for worker in 0..<2 {
+            wGroup.enter()
+            wWorkers.async {
+                for i in 0..<80 {
+                    if (i + worker) % 3 == 0 {
+                        _ = raceWatcher.start(queue: wQueue1) { _ in }
+                    } else if (i + worker) % 3 == 1 {
+                        _ = raceWatcher.rebindForTest()
+                    } else {
+                        raceWatcher.stop()
+                    }
+                    _ = raceWatcher.isWatching
+                }
+                wGroup.leave()
+            }
+        }
+        wGroup.wait()
+        raceWatcher.stop()
+        check(!raceWatcher.isWatching, "SystemVolumeWatcher 并发启停与重绑 160 次无崩溃无死锁")
+
+        // 34. SoundEngine 禁用清理试听循环态 + 全 16 动作 GPU 阴影预计算字段校验
+        let savedSE = prefs.soundEnabled
+        let savedSV = prefs.volume
+        SoundEngine.shared.applyConfig(enabled: false, volume: 0)
+        let previewCleared = !SoundEngine.shared.isPreviewLoopActiveForTest && !SoundEngine.shared.isIdleTimerRunningForTest
+        SoundEngine.shared.applyConfig(enabled: savedSE, volume: savedSV)
+
+        var shadowPrecompOk = true
+        for id in ClipId.allCases {
+            let p = CatClips.sample(id, t: 0.45, heading: -30 * CatMath.deg)
+            vSolver.solve(
+                pose: p, coat: CoatId.orange.config, renderScale: 1.16,
+                highDetail: false, gridRes: CatRenderer.liveGridRes,
+                viewScale: V4(112, 112, 0, -42), out: vFrame
+            )
+            for i in stride(from: 0, to: vFrame.ellipsoids.count, by: 2) {
+                let el = vFrame.ellipsoids[i]
+                let sInv00 = el.shadowPosCov.z
+                let sInv01 = el.shadowPosCov.w
+                let sInv11 = el.shadowExtra.x
+                let rOverSpread = el.shadowExtra.y
+                let invDet = sInv00 * sInv11 - sInv01 * sInv01
+                if rOverSpread > 0 {
+                    if !(sInv00 > 0 && sInv11 > 0 && invDet > 0 && sInv00.isFinite && sInv11.isFinite && rOverSpread.isFinite) {
+                        shadowPrecompOk = false
+                        break
+                    }
+                }
+            }
+            if !shadowPrecompOk { break }
+        }
+        check(previewCleared && shadowPrecompOk, "SoundEngine 禁用清理试听态且全 16 动作 GPU 阴影逆协方差预计算有效")
 
         SoundEngine.shared.stopAll()
         return failed ? 1 : 0

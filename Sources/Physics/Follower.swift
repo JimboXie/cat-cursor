@@ -5,7 +5,7 @@ enum PawSide {
     case left, right, both
 }
 
-/// 完整 16 动作追踪物理与交互状态机（对应 app.js `CatController` + `wA` 全部阈值）
+/// 完整 16 动作追踪物理与交互状态机
 final class Follower {
     // 核心阈值（严格对齐 docs/ASSET_SPEC.md 第 4.1 节；walkOn/walkOff 适度下调以兼容极慢拖行）
     static let reach: Float = 41.8
@@ -21,7 +21,7 @@ final class Follower {
     static let runWakePx: Float = 26.0
     static let cooldownSec: Double = 1.2
 
-    /// 独立高响应拍爪叠加层（对齐原网页 `T()`：零延迟起跳 + 边走边拍不打断步态 + 支持连点接力）
+    /// 独立高响应拍爪叠加层（零延迟起跳 + 边走边拍不打断步态 + 支持连点接力）
     struct PawStrike {
         var side: PawSide
         var t: Float
@@ -58,7 +58,7 @@ final class Follower {
 
     // 内部物理
     private var yawVel: Float = 0
-    private var turnSign: Float = 0                  // 转向滞回锁（对齐 app.js `h()`）
+    private var turnSign: Float = 0                  // 转向滞回锁
     private var desiredHeading: Float = -45 * CatMath.deg
     private var trailPos: CGPoint = .zero
     private var lastMousePos: CGPoint?
@@ -382,7 +382,7 @@ final class Follower {
         let leashDist = hypot(leashDx, leashDy)
         let leashMax: Float = 12.0 * effScale
 
-        // 速度前瞻偏移（对齐 app.js `lead: [0.045, 0.115]`，上限 1.6 * reach）
+        // 速度前瞻偏移（lead: [0.045, 0.115]，上限 1.6 * reach）
         let leadT = CatMath.lerp(0.045, 0.115, CatMath.smoothstep(150.0, 420.0, ptrSpd))
         var leadX = ptrVelGx * leadT
         var leadZ = ptrVelGz * leadT
@@ -419,7 +419,7 @@ final class Follower {
             }
         }
 
-        // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随拉拽（严格对齐 app.js `tow=0.026, towMax=34`）
+        // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随拉拽
         let locked = (state == .spinFall || state == .purr360)
         let subSteps = max(1, Int(ceil(dtF / 0.005)))
         let sdt = dtF / Float(subSteps)
@@ -451,7 +451,7 @@ final class Follower {
             let dist = hypot(dx, dz)
 
             if locked {
-                // 1:1 对齐原网页 app.js：spinFall 与 purr360 期间完全锁定原地演完动作，彻底消除停住->硬拖->停住卡顿
+                // spinFall 与 purr360 期间完全锁定原地演完动作，彻底消除停住->硬拖->停住卡顿
             } else if dist > Self.reach {
                 let excess = dist - Self.reach
                 let advance: Float
@@ -616,7 +616,7 @@ final class Follower {
             if blendTimer >= blendDuration { blendFromPose = nil }
         }
 
-        // 独立高响应拍爪叠加（严格参考 app.js `T(t, Q)`，加速 1.35x/连点 1.7x，边跑边拍不中断腿部步态）
+        // 独立高响应拍爪叠加（加速 1.35x/连点 1.7x，边跑边拍不中断腿部步态）
         if var paw = activePaw {
             let clipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
             let pInfo = CatClips.info[clipId]!

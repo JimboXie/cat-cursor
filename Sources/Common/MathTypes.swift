@@ -6,7 +6,7 @@ typealias V3 = SIMD3<Float>
 typealias V4 = SIMD4<Float>
 
 enum CatMath {
-    /// 与原网页 `Kq.elev = 22` 一致
+    /// 22° 固定仰角
     static let elevationDeg: Float = 22.0
     static let elevationRad: Float = elevationDeg * .pi / 180.0
     static let sinElev: Float = sin(elevationRad)   // ≈ 0.3746066
@@ -52,7 +52,7 @@ enum CatMath {
         return a * (u * u) + b * (2.0 * u * t) + c * (t * t)
     }
 
-    /// 罗德里格斯轴角旋转（对应 app.js 的 `iV`）
+    /// 罗德里格斯轴角旋转
     @inline(__always)
     static func rotAxis(_ v: V3, _ axis: V3, _ angle: Float) -> V3 {
         let c = cos(angle)
@@ -62,7 +62,7 @@ enum CatMath {
         return v * c + cr * s + axis * d
     }
 
-    /// 22° 固定仰角斜正交投影（对应 app.js 的 `Tq`，Y 向下逻辑坐标）
+    /// 22° 固定仰角斜正交投影（Y 向下逻辑坐标）
     @inline(__always)
     static func project22(_ p: V3) -> (x: Float, y: Float, depth: Float) {
         (p.x, p.z * sinElev - p.y * cosElev, p.z * cosElev + p.y * sinElev)
@@ -92,9 +92,9 @@ struct EllipsoidGPU {
     var invCov: V4
     /// x=gradX(MV), y=gradY(M), z=partId, w=maxBoundSq(Pq)
     var depthGrad: V4
-    /// x=shX(hA), y=shZ(d), z=sh00(DA), w=sh01(n)
+    /// x=scx, y=scz, z=sInv00, w=sInv01（CPU 每帧预计算的缩放投影中心与逆协方差）
     var shadowPosCov: V4
-    /// x=sh11(Y), y=shadowMinR(s), z=shadowInv00, w=shadowInv01
+    /// x=sInv11, y=rOverSpread, z=reserved, w=reserved
     var shadowExtra: V4
 }
 

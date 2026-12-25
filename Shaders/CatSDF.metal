@@ -8,8 +8,8 @@ struct EllipsoidGPU {
     float4 cov;          // m00, m01, m11, radiusEst
     float4 invCov;       // inv00, inv01, inv11, dz2
     float4 depthGrad;    // gradX, gradY, partId, maxBoundSq
-    float4 shadowPosCov; // shX, shZ, sh00, sh01
-    float4 shadowExtra;  // sh11, shadowMinR, sInv00, sInv01
+    float4 shadowPosCov; // scx, scz, sInv00, sInv01
+    float4 shadowExtra;  // sInv11, rOverSpread, 0, 0
 };
 
 struct SegmentGPU {
@@ -160,7 +160,7 @@ kernel void sdf_build_parts(
             partD[part] = sminPoly(cur, d, seg.params.x);
         }
 
-        // 与 app.js `Aq()` 相同的部位平滑合并顺序
+        // 部位平滑合并顺序
         float dBody = partD[0];
         float dE = sminPoly(dBody, partD[6], 4.0f);
         float legBlend = u.blendParams.x;
@@ -209,26 +209,18 @@ kernel void sdf_build_parts(
     bool inShadowBox = (pG.x >= u.shadowBounds.x && pG.x <= u.shadowBounds.z &&
                         pG.y >= u.shadowBounds.y && pG.y <= u.shadowBounds.w);
     if (inShadowBox) {
-        float shScale = u.shadowOrigin.z;
-        float2 rootXZ = u.shadowOrigin.xy;
         float minShadowD = 1e9f;
         for (int i = 0; i < elCount; i += 2) {
             EllipsoidGPU e = ellipsoids[i];
-            float2 c = rootXZ + (e.shadowPosCov.xy - rootXZ) * shScale;
-            float2 dp = pG - c;
+            float rOverSpread = e.shadowExtra.y;
+            if (rOverSpread <= 0.0f) continue;
+            float2 dp = pG - e.shadowPosCov.xy;
             if (dot(dp, dp) > 3600.0f) continue;
-            float s00 = e.shadowPosCov.z * shScale * shScale;
-            float s01 = e.shadowPosCov.w * shScale * shScale;
-            float s11 = e.shadowExtra.x * shScale * shScale;
-            float spread = 0.55f + max(0.0f, e.centerDepthY.w) / 38.0f;
-            float det = s00 * s11 - s01 * s01;
-            if (det <= 1e-4f) continue;
-            float qVal = (dp.x * dp.x * s11 - 2.0f * dp.x * dp.y * s01 + dp.y * dp.y * s00) / det;
-            float rApprox = sqrt(max(1.0f, (s00 + s11) * 0.5f));
-            float dSh = (sqrt(max(0.0f, qVal)) - 1.0f) * rApprox / max(0.35f, spread);
+            float qVal = dp.x * dp.x * e.shadowPosCov.z + 2.0f * dp.x * dp.y * e.shadowPosCov.w + dp.y * dp.y * e.shadowExtra.x;
+            float dSh = (sqrt(max(0.0f, qVal)) - 1.0f) * rOverSpread;
             minShadowD = min(minShadowD, dSh);
         }
-        // 等效原网页 8 层 [-4.5..+4.5] 渐进叠加半影
+        // 等效 8 层 [-4.5..+4.5] 渐进叠加半影
         shadowCov = smoothstep_fast(5.8f, -4.5f, minShadowD);
     }
 
@@ -366,7 +358,7 @@ fragment float4 cat_body_fs(
     return float4(rgb * rim, rim);
 }
 
-// 内轮廓边叠加（置于条纹与五官绘制之后，对齐原网页层次）
+// 内轮廓边叠加（置于条纹与五官绘制之后，保持清晰立体层次）
 fragment float4 cat_rim_fs(
     QuadOut in [[stage_in]],
     constant SDFUniforms &u [[buffer(0)]],

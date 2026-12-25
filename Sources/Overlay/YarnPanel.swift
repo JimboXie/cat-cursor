@@ -9,6 +9,7 @@ final class YarnPanel {
     private let panelSize: CGFloat = 180.0
     private var lastOrderedAboveCat: Bool?
     private var lastRelativeWindowNumber = 0
+    private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
 
     var isPresent: Bool { panel != nil }
     var isMoving: Bool { physics.moving }
@@ -49,6 +50,7 @@ final class YarnPanel {
         }
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
+        lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         physics.spawn(at: pos, scale: scale)
         placeWindow()
         panel?.orderFrontRegardless()
@@ -58,6 +60,7 @@ final class YarnPanel {
     func dismiss() {
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
+        lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         physics.dismiss()
         panel?.orderOut(nil)
         panel = nil
@@ -85,10 +88,12 @@ final class YarnPanel {
 
     private func placeWindow() {
         guard let panel else { return }
-        panel.setFrameOrigin(CGPoint(
-            x: physics.center.x - panelSize * 0.5,
-            y: physics.center.y - panelSize * 0.5
-        ))
+        let nx = ((physics.center.x - panelSize * 0.5) * 2.0).rounded() * 0.5
+        let ny = ((physics.center.y - panelSize * 0.5) * 2.0).rounded() * 0.5
+        let next = CGPoint(x: nx, y: ny)
+        guard next != lastOrigin else { return }
+        lastOrigin = next
+        panel.setFrameOrigin(next)
     }
 }
 

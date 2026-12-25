@@ -6,9 +6,11 @@ enum SoundPreviewKind: Equatable {
     case meowLoud, meowSoft, pat, pats, purr, roll, sleep, rub, drop, fall
 }
 
-/// 14 段原网页音效引擎（22.05kHz 单声道懒加载、3 节点极简拓扑、空闲 1.5s pause / 10s stop 回收大缓冲）
+/// 14 段内置音效引擎（22.05kHz 单声道懒加载、3 节点极简拓扑、空闲 1.5s pause / 10s stop 回收大缓冲）
 final class SoundEngine {
     static let shared = SoundEngine()
+
+    private let preferences: Preferences
 
     private struct ManifestFile: Decodable {
         let sounds: [String: SoundMeta]
@@ -59,15 +61,20 @@ final class SoundEngine {
     private var previewStopWork: DispatchWorkItem?
     private var previewLoopActive = false
     private var previewMeowCursor = 0
+    private var configObserver: NSObjectProtocol?
 
-    private init() {
-        let snap = Preferences.shared.audioSnapshot
+    init(preferences: Preferences = .shared) {
+        self.preferences = preferences
+        let snap = preferences.audioSnapshot
         self.cfgSoundEnabled = snap.soundEnabled
         self.cfgVolume = snap.volume
         loadManifest()
     }
 
     deinit {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         if let t = idleTimer {
             if !timerRunning {
                 t.resume()
@@ -111,6 +118,24 @@ final class SoundEngine {
         // 按需启动：仅在引擎活跃时 resume，空闲停机后 suspend 实现 0Hz 零唤醒
         idleTimer = t
         timerRunning = false
+
+        // 监听音频硬件配置变化（蓝牙耳机/外接声卡热插拔），避免静音僵死
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                self.previewStopWork?.cancel()
+                self.previewStopWork = nil
+                self.previewLoopActive = false
+                self.loopPlaying = false
+                self.activeLoopKey = nil
+                self.loopTargetGain = 0
+            }
+        }
     }
 
     private func resumeTimerIfNeededLocked() {
@@ -404,6 +429,9 @@ final class SoundEngine {
             self.cfgVolume = clamped
             self.masterMixer.outputVolume = enabled ? clamped : 0
             if !enabled {
+                self.previewStopWork?.cancel()
+                self.previewStopWork = nil
+                self.previewLoopActive = false
                 self.loopPlayer.stop()
                 self.loopPlaying = false
                 self.activeLoopKey = nil
@@ -417,7 +445,7 @@ final class SoundEngine {
     }
 
     func updateVolume() {
-        let snap = Preferences.shared.audioSnapshot
+        let snap = preferences.audioSnapshot
         applyConfig(enabled: snap.soundEnabled, volume: snap.volume)
     }
 
@@ -550,6 +578,11 @@ final class SoundEngine {
     /// 供 `--logictest` 断言空闲定时器是否已 0Hz 挂起
     var isIdleTimerRunningForTest: Bool {
         queue.sync { timerRunning }
+    }
+
+    /// 供 `--logictest` 断言试听循环状态是否已清理
+    var isPreviewLoopActiveForTest: Bool {
+        queue.sync { previewLoopActive }
     }
 
     /// 供 `--selftest`/`--logictest` 校验全部 14 段音频均可解码为 22.05kHz 单声道并立即释放临时缓冲

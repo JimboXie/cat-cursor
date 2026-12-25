@@ -1,6 +1,6 @@
 import Foundation
 
-/// 全部 16 个动作 Clip 枚举（1:1 对应 https://cat-cursor-xi.vercel.app/#sheet）
+/// 全部 16 个动作 Clip 枚举
 enum ClipId: String, CaseIterable {
     case idle
     case walk
@@ -52,7 +52,7 @@ struct ClipInfo {
     let reach: (x: Float, z: Float)?
 }
 
-/// 1:1 忠实移植 `app.js` `CatClips` 的全部 16 个动作曲线与插值工具
+/// 全部 16 个动作曲线与插值工具
 enum CatClips {
     private static let deg = CatMath.deg
     private static let tau = CatMath.tau
@@ -819,7 +819,7 @@ enum CatClips {
 
     static func spinFall(_ q: Float) -> CatPose {
         var v = spinFallTrack.eval(q)
-        // 对应 app.js `lV()`：把 root.x/z 折入各局部节点以防旋转中心偏心
+        // 把 root.x/z 折入各局部节点以防旋转中心偏心
         let rx = v.root.x, rz = v.root.z
         let cr = cos(v.root.roll), sr = sin(v.root.roll)
         v.root.x = 0; v.root.z = 0

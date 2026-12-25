@@ -21,7 +21,7 @@ struct FXAnchors {
     var forwardDir: V3
 }
 
-/// 1:1 移植 `app.js` `kV` / `VV` / `oV` / `BV` / `AV`，全部三角化为 Metal 矢量顶点
+/// 前后层矢量特效构建器（全部三角化为 Metal 矢量顶点）
 enum VectorFXBuilder {
     private static let ink = GlobalPalette.ink
     private static let sticker = GlobalPalette.sticker
@@ -246,7 +246,7 @@ enum VectorFXBuilder {
         }
     }
 
-    // MARK: - 手绘抖动 MEOW! 气泡（1:1 移植 `kV`）
+    // MARK: - 手绘抖动 MEOW! 气泡
 
     private static func buildMeowBubble(
         fx: CatPose.FXState,

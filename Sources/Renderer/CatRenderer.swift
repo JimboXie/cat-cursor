@@ -3,8 +3,39 @@ import CoreGraphics
 import Metal
 import QuartzCore
 
+/// 受 os_unfair_lock 保护的精确空闲槽位池（防 Ring Buffer 乱序早退踩踏在飞 GPU 槽位）
+final class RenderSlotPool {
+    private let semaphore: DispatchSemaphore
+    private var lock = os_unfair_lock()
+    private var freeSlots: [Int]
+
+    init(count: Int) {
+        let n = max(1, count)
+        self.semaphore = DispatchSemaphore(value: n)
+        self.freeSlots = Array((0..<n).reversed())
+    }
+
+    func tryAcquire() -> Int? {
+        guard semaphore.wait(timeout: .now()) == .success else { return nil }
+        os_unfair_lock_lock(&lock)
+        let slot = freeSlots.popLast()
+        os_unfair_lock_unlock(&lock)
+        if let slot { return slot }
+        semaphore.signal()
+        return nil
+    }
+
+    func release(_ slot: Int) {
+        // 必须先归还槽位再 signal 信号量，否则被唤醒线程可能读到空栈
+        os_unfair_lock_lock(&lock)
+        freeSlots.append(slot)
+        os_unfair_lock_unlock(&lock)
+        semaphore.signal()
+    }
+}
+
 /// Metal 5-Pass GPU SDF + 全套前后层矢量 FX 渲染器
-/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（双缓冲），设置预览持有独立 1 槽实例，互不抢占 semaphore
+/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（双缓冲），设置预览持有独立 1 槽实例，互不抢占 slotPool
 /// - Compute 合并为 3×3 threadgroup 共享内存卷积（8 Pass → 5 Pass），最终 SDF 输出在 texA
 /// - 离屏 `renderToCGImage` 使用局部临时纹理/缓冲/RenderPassDescriptor，彻底消除与在飞桌面帧的竞态
 final class CatRenderer {
@@ -18,9 +49,8 @@ final class CatRenderer {
 
     private let gridRes = liveGridRes
     private let inflightCount: Int
-    private let semaphore: DispatchSemaphore
+    private let slotPool: RenderSlotPool
     private let renderQueue = DispatchQueue(label: "catcursor.metal.render", qos: .userInteractive)
-    private var slotIndex = 0
 
     private struct PackedDrawJob {
         var uniforms: SDFUniforms
@@ -32,12 +62,10 @@ final class CatRenderer {
         var frontOffset: Int, frontCount: Int
     }
 
-    // 离屏 SDF 与内轮廓掩码纹理槽位（与 semaphore 及 maximumDrawableCount 严格 1:1 匹配）
-    private let texSlots: Int
+    // 离屏 SDF 与内轮廓掩码纹理槽位（与缓冲严格共用同一个借出 slot）
     private let texA: [MTLTexture]
     private let texB: [MTLTexture]
     private let texRim: [MTLTexture]
-    private var texSlotIndex = 0
 
     // 共享环形缓冲 + GPU 私有预计算支撑表（每线段 24 方向 float）
     private let maxEllipsoids = SkeletonSolver.maxEllipsoids
@@ -53,8 +81,7 @@ final class CatRenderer {
     init(inflightCount: Int = 2) {
         let slots = max(1, inflightCount)
         self.inflightCount = slots
-        self.texSlots = slots
-        self.semaphore = DispatchSemaphore(value: slots)
+        self.slotPool = RenderSlotPool(count: slots)
 
         let dev = MetalContext.shared.device
         let res = gridRes
@@ -308,11 +335,7 @@ final class CatRenderer {
     /// 主线程仅做非阻塞槽位获取与 <0.02ms 内存打包；nextDrawable()、编码与 present 全移至后台串行队列
     func draw(_ frame: SolvedCatFrame, in layer: CAMetalLayer) {
         guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return }
-        guard semaphore.wait(timeout: .now()) == .success else { return }
-        let slot = slotIndex
-        slotIndex = (slotIndex + 1) % inflightCount
-        let tSlot = texSlotIndex
-        texSlotIndex = (texSlotIndex + 1) % texSlots
+        guard let slot = slotPool.tryAcquire() else { return }
         guard let job = packFrame(
             frame,
             elBuf: bufEllipsoids[slot],
@@ -320,7 +343,7 @@ final class CatRenderer {
             vBuf: bufVertices[slot],
             vertCapacity: Self.maxUnifiedVerts
         ) else {
-            semaphore.signal()
+            slotPool.release(slot)
             return
         }
 
@@ -334,20 +357,20 @@ final class CatRenderer {
                           job,
                           to: drawable.texture,
                           clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
-                          curTexA: self.texA[tSlot],
-                          curTexB: self.texB[tSlot],
-                          curTexRim: self.texRim[tSlot],
+                          curTexA: self.texA[slot],
+                          curTexB: self.texB[slot],
+                          curTexRim: self.texRim[slot],
                           elBuf: self.bufEllipsoids[slot],
                           segBuf: self.bufSegments[slot],
                           vBuf: self.bufVertices[slot],
                           segSupBuf: self.bufSegSupports[slot],
                           rpd: self.renderPassDesc
                       ) else {
-                    self.semaphore.signal()
+                    self.slotPool.release(slot)
                     return
                 }
                 cb.addCompletedHandler { _ in
-                    self.semaphore.signal()
+                    self.slotPool.release(slot)
                 }
                 cb.present(drawable)
                 cb.commit()

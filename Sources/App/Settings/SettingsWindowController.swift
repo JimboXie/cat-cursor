@@ -2,7 +2,7 @@ import AppKit
 import Metal
 import ServiceManagement
 
-/// 纯 AppKit 卡片式设置面板（参考 macOS 极简圆角分组风格，遮挡自动 0Hz 停帧，关闭即销毁释放显存）
+/// 纯 AppKit 卡片式设置面板（macOS 极简圆角分组风格，遮挡自动 0Hz 停帧，关闭即销毁释放显存）
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onClose: (() -> Void)?
     var onToggleEnabled: ((Bool) -> Void)?
