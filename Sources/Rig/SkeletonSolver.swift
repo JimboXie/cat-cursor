@@ -25,10 +25,10 @@ final class SolvedCatFrame {
     init() {
         ellipsoids.reserveCapacity(150)
         segments.reserveCapacity(200)
-        backFXVertices.reserveCapacity(2048)
-        stripeVertices.reserveCapacity(4096)
-        faceVertices.reserveCapacity(2048)
-        frontFXVertices.reserveCapacity(4096)
+        backFXVertices.reserveCapacity(256)
+        stripeVertices.reserveCapacity(1024)
+        faceVertices.reserveCapacity(256)
+        frontFXVertices.reserveCapacity(512)
     }
 
     func reset() {

@@ -12,8 +12,8 @@ final class CatMetalView: NSView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.isOpaque = false
         metalLayer.framebufferOnly = true
-        // 三缓冲 + 关闭 displaySyncEnabled，由 CADisplayLink 统一节拍，彻底消除 74% 主线程阻塞在 nextDrawable()
-        metalLayer.maximumDrawableCount = 3
+        // 双缓冲 + 关闭 displaySyncEnabled，由 CADisplayLink 统一节拍（较三缓冲立省 33% 帧缓冲显存）
+        metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = false
         metalLayer.allowsNextDrawableTimeout = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)

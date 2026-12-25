@@ -7,8 +7,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
-    private let iconSolver = SkeletonSolver()
-    private let iconFrame = SolvedCatFrame()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bid = Bundle.main.bundleIdentifier,
@@ -53,28 +51,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshStatusIcon() {
-        guard let btn = statusItem.button else { return }
-        let coat = Preferences.shared.coat
-        let pose = CatClips.sit(0)
-        iconSolver.solve(
-            pose: pose,
-            coat: coat.config,
-            renderScale: 1.0,
-            highDetail: false,
-            gridRes: CatRenderer.liveGridRes,
-            viewScale: V4(42, 42, 0, -48),
-            out: iconFrame
-        )
-        if let cg = CatRenderer.shared.renderToCGImage(iconFrame, pixelSize: 44, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
-            let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
-            img.isTemplate = false
-            btn.image = img
-            btn.title = ""
-        } else {
-            btn.image = nil
-            btn.title = coat == .orange ? "橘" : "猫"
+        autoreleasepool {
+            guard let btn = statusItem.button else { return }
+            let coat = Preferences.shared.coat
+            let pose = CatClips.sit(0)
+            let iconSolver = SkeletonSolver()
+            let iconFrame = SolvedCatFrame()
+            iconSolver.solve(
+                pose: pose,
+                coat: coat.config,
+                renderScale: 1.0,
+                highDetail: false,
+                gridRes: CatRenderer.liveGridRes,
+                viewScale: V4(42, 42, 0, -48),
+                out: iconFrame
+            )
+            if let cg = CatRenderer.shared.renderToCGImage(iconFrame, pixelSize: 44, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+                let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
+                img.isTemplate = false
+                btn.image = img
+                btn.title = ""
+            } else {
+                btn.image = nil
+                btn.title = coat == .orange ? "橘" : "猫"
+            }
+            btn.toolTip = "Cat Cursor (\(coat.displayName))"
         }
-        btn.toolTip = "Cat Cursor (\(coat.displayName))"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -143,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cursorTitle = SystemPointer.isAvailable ? "隐藏原生鼠标箭头" : "隐藏原生箭头（当前系统不可用）"
         addItem(cursorTitle, #selector(toggleCursorHide), checked: prefs.hideNativeCursor && SystemPointer.isAvailable, enabled: SystemPointer.isAvailable)
         addItem("打字时自动隐藏", #selector(toggleHideTyping), checked: prefs.hideTyping)
+        addItem("全屏应用时自动暂停", #selector(togglePauseFullscreen), checked: prefs.pauseInFullscreen)
         addItem("音效开关", #selector(toggleSound), checked: prefs.soundEnabled)
 
         let volItem = NSMenuItem(title: "音量", action: nil, keyEquivalent: "")
@@ -197,6 +200,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleHideTyping() {
         Preferences.shared.hideTyping.toggle()
+    }
+
+    @objc private func togglePauseFullscreen() {
+        Preferences.shared.pauseInFullscreen.toggle()
+        coordinator.refreshFullscreenPause()
     }
 
     @objc private func toggleSound() {

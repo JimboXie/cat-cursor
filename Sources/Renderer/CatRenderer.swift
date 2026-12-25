@@ -4,40 +4,39 @@ import Metal
 import QuartzCore
 
 /// Metal 2-Pass GPU SDF + 全套前后层矢量 FX 渲染器
-/// - 实时默认 160×160 SDF 网格（线程数较 256×256 减少 61%），离线导出可切 256×256
-/// - 复用 3 槽位共享环形 MTLBuffer，热路径零堆分配
+/// - 实时默认 160×160 SDF 网格（双缓冲 2 槽离屏纹理，与 maximumDrawableCount = 2 严格 1:1 匹配）
+/// - 单根统一矢量顶点环形 MTLBuffer（每槽 10,240 顶点，较 4 组独立 3 槽缓冲直省 ~2.55 MB）
+/// - 复用预分配 MTLRenderPassDescriptor，热路径包裹 autoreleasepool
 final class CatRenderer {
     static let shared = CatRenderer()
 
     private let ctx = MetalContext.shared
-    /// 常驻 SDF 纹理固定 160×160（仅 256 KB，Compute 线程数较 256×256 减少 61% 且零越界脏像素）
+    /// 常驻 SDF 纹理固定 160×160（Compute 线程数较 256×256 减少 61% 且零越界脏像素）
     static let liveGridRes = 160
+    /// 统一矢量顶点环形缓冲单槽上限
+    static let maxUnifiedVerts = 10240
+
     private let gridRes = liveGridRes
-    private let inflightCount = 3
-    private let semaphore = DispatchSemaphore(value: 3)
+    private let inflightCount = 2
+    private let semaphore = DispatchSemaphore(value: 2)
     private var slotIndex = 0
 
-    // 3 槽位离屏 SDF 与内轮廓掩码纹理（与 semaphore = 3 和 maximumDrawableCount = 3 严格 1:1 匹配）
-    private let texSlots = 3
+    // 2 槽位离屏 SDF 与内轮廓掩码纹理（与 semaphore = 2 和 maximumDrawableCount = 2 严格 1:1 匹配）
+    private let texSlots = 2
     private let texA: [MTLTexture]
     private let texB: [MTLTexture]
     private let texRim: [MTLTexture]
     private var texSlotIndex = 0
 
-    // 3 槽位共享环形缓冲
+    // 2 槽位共享环形缓冲
     private let maxEllipsoids = SkeletonSolver.maxEllipsoids
     private let maxSegments = 200
-    private let maxBackFXVerts = 4096
-    private let maxStripeVerts = 8192
-    private let maxFaceVerts = 4096
-    private let maxFrontFXVerts = 8192
-
     private let bufEllipsoids: [MTLBuffer]
     private let bufSegments: [MTLBuffer]
-    private let bufBackFX: [MTLBuffer]
-    private let bufStripes: [MTLBuffer]
-    private let bufFaces: [MTLBuffer]
-    private let bufFrontFX: [MTLBuffer]
+    private let bufVertices: [MTLBuffer]
+
+    // 复用 RenderPassDescriptor（使用完立即清空 texture，严禁跨帧持有 Drawable 纹理）
+    private let renderPassDesc: MTLRenderPassDescriptor
 
     private init() {
         let dev = MetalContext.shared.device
@@ -45,10 +44,7 @@ final class CatRenderer {
         let ring = inflightCount
         let mEl = maxEllipsoids
         let mSeg = maxSegments
-        let mBack = maxBackFXVerts
-        let mStripe = maxStripeVerts
-        let mFace = maxFaceVerts
-        let mFront = maxFrontFXVerts
+        let mVerts = Self.maxUnifiedVerts
 
         let tSlots = texSlots
         func makeTexRing(_ format: MTLPixelFormat) -> [MTLTexture] {
@@ -77,22 +73,12 @@ final class CatRenderer {
         }
         self.bufEllipsoids = makeRing(mEl, MemoryLayout<EllipsoidGPU>.stride)
         self.bufSegments = makeRing(mSeg, MemoryLayout<SegmentGPU>.stride)
-        self.bufBackFX = makeRing(mBack, MemoryLayout<VectorVertex>.stride)
-        self.bufStripes = makeRing(mStripe, MemoryLayout<VectorVertex>.stride)
-        self.bufFaces = makeRing(mFace, MemoryLayout<VectorVertex>.stride)
-        self.bufFrontFX = makeRing(mFront, MemoryLayout<VectorVertex>.stride)
-    }
+        self.bufVertices = makeRing(mVerts, MemoryLayout<VectorVertex>.stride)
 
-    private func copyVerts(_ src: [VectorVertex], to dst: MTLBuffer, limit: Int) -> Int {
-        let cnt = min(src.count, limit)
-        if cnt > 0 {
-            src.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    memcpy(dst.contents(), base, cnt * MemoryLayout<VectorVertex>.stride)
-                }
-            }
-        }
-        return cnt
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        self.renderPassDesc = rpd
     }
 
     private func encodeAll(_ frame: SolvedCatFrame, to target: MTLTexture, clearColor: MTLClearColor) -> MTLCommandBuffer? {
@@ -108,10 +94,28 @@ final class CatRenderer {
         let segCount = min(frame.segments.count, maxSegments)
         guard elCount > 0, segCount > 0 else { return nil }
 
-        let backCount = copyVerts(frame.backFXVertices, to: bufBackFX[slot], limit: maxBackFXVerts)
-        let stripeCount = copyVerts(frame.stripeVertices, to: bufStripes[slot], limit: maxStripeVerts)
-        let faceCount = copyVerts(frame.faceVertices, to: bufFaces[slot], limit: maxFaceVerts)
-        let frontCount = copyVerts(frame.frontFXVertices, to: bufFrontFX[slot], limit: maxFrontFXVerts)
+        let vStride = MemoryLayout<VectorVertex>.stride
+        let vBase = bufVertices[slot].contents()
+        var vCursor = 0
+        func packVerts(_ src: [VectorVertex]) -> (offset: Int, count: Int) {
+            let avail = max(0, Self.maxUnifiedVerts - vCursor)
+            let cnt = min(src.count, avail)
+            let offset = vCursor * vStride
+            if cnt > 0 {
+                src.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        memcpy(vBase.advanced(by: offset), base, cnt * vStride)
+                    }
+                }
+                vCursor += cnt
+            }
+            return (offset, cnt)
+        }
+
+        let backSlice = packVerts(frame.backFXVertices)
+        let stripeSlice = packVerts(frame.stripeVertices)
+        let faceSlice = packVerts(frame.faceVertices)
+        let frontSlice = packVerts(frame.frontFXVertices)
 
         frame.ellipsoids.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
@@ -182,14 +186,13 @@ final class CatRenderer {
         }
 
         var sampleUniforms = uniforms
+        renderPassDesc.colorAttachments[0].texture = target
+        renderPassDesc.colorAttachments[0].clearColor = clearColor
+        defer { renderPassDesc.colorAttachments[0].texture = nil }
 
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = target
-        rpd.colorAttachments[0].loadAction = .clear
-        rpd.colorAttachments[0].storeAction = .store
-        rpd.colorAttachments[0].clearColor = clearColor
+        if let re = cb.makeRenderCommandEncoder(descriptor: renderPassDesc) {
+            let vBuf = bufVertices[slot]
 
-        if let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
             // (a) 地面阴影 + 外晕
             re.setRenderPipelineState(ctx.psoShadow)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
@@ -198,12 +201,12 @@ final class CatRenderer {
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // (b) 后景特效（背面黄星、呼噜波纹、背面拍击、点击扩散环）
-            if backCount > 0 {
+            if backSlice.count > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFX)
-                re.setVertexBuffer(bufBackFX[slot], offset: 0, index: 0)
+                re.setVertexBuffer(vBuf, offset: backSlice.offset, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.setFragmentTexture(curTexB, index: 0)
-                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: backCount)
+                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: backSlice.count)
             }
 
             // (c) 纯白贴纸边 + 猫本体毛色
@@ -214,21 +217,21 @@ final class CatRenderer {
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // (d) 橘猫条纹（受猫本体 SDF 裁剪）
-            if stripeCount > 0 {
+            if stripeSlice.count > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFX)
-                re.setVertexBuffer(bufStripes[slot], offset: 0, index: 0)
+                re.setVertexBuffer(vBuf, offset: stripeSlice.offset, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.setFragmentTexture(curTexB, index: 0)
-                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: stripeCount)
+                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: stripeSlice.count)
             }
 
             // (e) 眼睛、瞳孔、口腔与加载圈
-            if faceCount > 0 {
+            if faceSlice.count > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFX)
-                re.setVertexBuffer(bufFaces[slot], offset: 0, index: 0)
+                re.setVertexBuffer(vBuf, offset: faceSlice.offset, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.setFragmentTexture(curTexB, index: 0)
-                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: faceCount)
+                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: faceSlice.count)
             }
 
             // (f) 内轮廓边遮挡描边
@@ -240,12 +243,12 @@ final class CatRenderer {
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // (g) 前景特效（前面黄星、Z z、爱心、拍击放射线、MEOW! 手绘气泡）
-            if frontCount > 0 {
+            if frontSlice.count > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFX)
-                re.setVertexBuffer(bufFrontFX[slot], offset: 0, index: 0)
+                re.setVertexBuffer(vBuf, offset: frontSlice.offset, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.setFragmentTexture(curTexB, index: 0)
-                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: frontCount)
+                re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: frontSlice.count)
             }
 
             re.endEncoding()
@@ -255,45 +258,49 @@ final class CatRenderer {
     }
 
     func draw(_ frame: SolvedCatFrame, in layer: CAMetalLayer) {
-        guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return }
-        guard semaphore.wait(timeout: .now()) == .success else { return }
-        guard let drawable = layer.nextDrawable(),
-              let cb = encodeAll(frame, to: drawable.texture, clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) else {
-            semaphore.signal()
-            return
+        autoreleasepool {
+            guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return }
+            guard semaphore.wait(timeout: .now()) == .success else { return }
+            guard let drawable = layer.nextDrawable(),
+                  let cb = encodeAll(frame, to: drawable.texture, clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) else {
+                semaphore.signal()
+                return
+            }
+            cb.addCompletedHandler { [weak self] _ in
+                self?.semaphore.signal()
+            }
+            cb.present(drawable)
+            cb.commit()
         }
-        cb.addCompletedHandler { [weak self] _ in
-            self?.semaphore.signal()
-        }
-        cb.present(drawable)
-        cb.commit()
     }
 
     func renderToCGImage(_ frame: SolvedCatFrame, pixelSize: Int, background: MTLClearColor = MTLClearColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)) -> CGImage? {
-        let dev = ctx.device
-        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: pixelSize, height: pixelSize, mipmapped: false)
-        td.usage = [.renderTarget, .shaderRead]
-        td.storageMode = dev.hasUnifiedMemory ? .shared : .managed
-        guard let tex = dev.makeTexture(descriptor: td),
-              let cb = encodeAll(frame, to: tex, clearColor: background) else { return nil }
-        if td.storageMode == .managed, let blit = cb.makeBlitCommandEncoder() {
-            blit.synchronize(resource: tex)
-            blit.endEncoding()
-        }
-        cb.commit()
-        cb.waitUntilCompleted()
+        autoreleasepool {
+            let dev = ctx.device
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: pixelSize, height: pixelSize, mipmapped: false)
+            td.usage = [.renderTarget, .shaderRead]
+            td.storageMode = dev.hasUnifiedMemory ? .shared : .managed
+            guard let tex = dev.makeTexture(descriptor: td),
+                  let cb = encodeAll(frame, to: tex, clearColor: background) else { return nil }
+            if td.storageMode == .managed, let blit = cb.makeBlitCommandEncoder() {
+                blit.synchronize(resource: tex)
+                blit.endEncoding()
+            }
+            cb.commit()
+            cb.waitUntilCompleted()
 
-        var data = [UInt8](repeating: 0, count: pixelSize * pixelSize * 4)
-        tex.getBytes(&data, bytesPerRow: pixelSize * 4, from: MTLRegionMake2D(0, 0, pixelSize, pixelSize), mipmapLevel: 0)
-        guard let provider = CGDataProvider(data: Data(data) as CFData) else { return nil }
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        return CGImage(
-            width: pixelSize, height: pixelSize,
-            bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: pixelSize * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: info, provider: provider,
-            decode: nil, shouldInterpolate: true, intent: .defaultIntent
-        )
+            var data = [UInt8](repeating: 0, count: pixelSize * pixelSize * 4)
+            tex.getBytes(&data, bytesPerRow: pixelSize * 4, from: MTLRegionMake2D(0, 0, pixelSize, pixelSize), mipmapLevel: 0)
+            guard let provider = CGDataProvider(data: Data(data) as CFData) else { return nil }
+            let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            return CGImage(
+                width: pixelSize, height: pixelSize,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: pixelSize * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: info, provider: provider,
+                decode: nil, shouldInterpolate: true, intent: .defaultIntent
+            )
+        }
     }
 }

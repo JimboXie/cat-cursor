@@ -5,7 +5,7 @@ import QuartzCore
 /// - 免权限事件即时唤醒（点击响应 < 2ms）
 /// - 单屏归属迁移 + 仅钳制异构 DPI 共享接缝边 + Shader 逻辑偏移补偿（边缘/接缝零脱离 + 多屏零分身）
 final class OverlayCoordinator: NSObject {
-    static let baseWindowSize: CGFloat = 280.0
+    static let baseWindowSize: CGFloat = 260.0
     static let baseViewHalfLogic: Float = 112.0
     static let baseCenterOffsetY: Float = -42.0
 
@@ -27,6 +27,8 @@ final class OverlayCoordinator: NSObject {
     private var observers: [NSObjectProtocol] = []
     private var distObservers: [NSObjectProtocol] = []
     private var screenLocked = false
+    private var pausedForFullscreen = false
+    private var lastFullscreenDetected = false
     private(set) var running = false
 
     override init() {
@@ -48,6 +50,11 @@ final class OverlayCoordinator: NSObject {
         }
         inputMonitor.onUrgentInput = { [weak self] isClick in
             self?.handleUrgentInput(isClick: isClick)
+        }
+        inputMonitor.onFullscreenChange = { [weak self] detected in
+            guard let self else { return }
+            self.lastFullscreenDetected = detected
+            self.refreshFullscreenPause()
         }
     }
 
@@ -76,13 +83,14 @@ final class OverlayCoordinator: NSObject {
         let scale = activeScreen?.backingScaleFactor ?? 2.0
 
         follower.reset(at: ptr, scale: prefs.scale)
+        inputMonitor.updateScreenFrames(NSScreen.screens.map(\.frame))
         inputMonitor.start()
         updateWindowSizeIfNeeded(explicitScale: scale)
         updateWindowOrigin(screen: activeScreen)
         renderCurrentFrame(prefs: prefs)
         panel.orderFrontRegardless()
         registerObservers()
-        if !screenLocked {
+        if !screenLocked && !pausedForFullscreen {
             rebuildDisplayLink(for: activeScreen)
         }
     }
@@ -102,7 +110,27 @@ final class OverlayCoordinator: NSObject {
         distObservers.removeAll()
         activeScreen = nil
         clampedShiftPt = .zero
+        pausedForFullscreen = false
         panel.orderOut(nil)
+    }
+
+    func refreshFullscreenPause() {
+        let shouldPause = running && !screenLocked && Preferences.shared.pauseInFullscreen && lastFullscreenDetected
+        guard shouldPause != pausedForFullscreen else { return }
+        pausedForFullscreen = shouldPause
+        if shouldPause {
+            displayLink?.invalidate()
+            displayLink = nil
+            panel.orderOut(nil)
+            pointerOverlay.restore()
+            yarnPanel.dismiss()
+            SoundEngine.shared.stopAll()
+        } else if running && !screenLocked {
+            lastTime = 0
+            activeScreen = screenContaining(NSEvent.mouseLocation)
+            panel.orderFrontRegardless()
+            rebuildDisplayLink(for: activeScreen)
+        }
     }
 
     func refreshScale() {
@@ -135,7 +163,9 @@ final class OverlayCoordinator: NSObject {
     private func registerObservers() {
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.running, !self.screenLocked else { return }
+            guard let self, self.running else { return }
+            self.inputMonitor.updateScreenFrames(NSScreen.screens.map(\.frame))
+            guard !self.screenLocked, !self.pausedForFullscreen else { return }
             self.activeScreen = self.screenContaining(NSEvent.mouseLocation)
             if let scr = self.activeScreen {
                 self.migrate(to: scr, pointer: NSEvent.mouseLocation, prefs: Preferences.shared)
@@ -168,8 +198,10 @@ final class OverlayCoordinator: NSObject {
             SoundEngine.shared.stopAll()
         } else if running {
             lastTime = 0
-            activeScreen = screenContaining(NSEvent.mouseLocation)
-            rebuildDisplayLink(for: activeScreen)
+            if !pausedForFullscreen {
+                activeScreen = screenContaining(NSEvent.mouseLocation)
+                rebuildDisplayLink(for: activeScreen)
+            }
         }
     }
 
@@ -194,7 +226,7 @@ final class OverlayCoordinator: NSObject {
     }
 
     private func handleUrgentInput(isClick: Bool) {
-        guard running && !screenLocked else { return }
+        guard running && !screenLocked && !pausedForFullscreen else { return }
         boostFrameRate()
         let now = CACurrentMediaTime()
         if isClick || (now - lastTime) > 0.010 {
@@ -280,62 +312,64 @@ final class OverlayCoordinator: NSObject {
     }
 
     private func stepAndRender(now: CFTimeInterval) {
-        let dt = lastTime == 0 ? (1.0 / 60.0) : min(0.05, max(0.001, now - lastTime))
-        lastTime = max(lastTime, now)
+        autoreleasepool {
+            let dt = lastTime == 0 ? (1.0 / 60.0) : min(0.05, max(0.001, now - lastTime))
+            lastTime = max(lastTime, now)
 
-        let prefs = Preferences.shared
-        let sample = inputMonitor.sample(dt: dt)
+            let prefs = Preferences.shared
+            let sample = inputMonitor.sample(dt: dt)
 
-        if let targetScreen = screenContaining(sample.position), targetScreen !== activeScreen {
-            migrate(to: targetScreen, pointer: sample.position, prefs: prefs)
-            return
-        }
-        let screenScale = activeScreen?.backingScaleFactor ?? 2.0
-
-        follower.step(dt: dt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping)
-
-        pointerOverlay.update(
-            dt: dt,
-            pointer: sample.position,
-            screenScale: screenScale,
-            hideRequested: prefs.hideNativeCursor && running && !screenLocked,
-            typingHidden: follower.typingHidden
-        )
-
-        yarnPanel.step(
-            dt: dt,
-            pointer: sample.position,
-            leftHeld: sample.leftHeld,
-            scale: prefs.scale,
-            catPos: follower.catPos,
-            catWindowNumber: panel.windowNumber
-        )
-
-        SoundEngine.shared.syncLoops(state: follower.state, coat: prefs.coat)
-
-        updateWindowOrigin(screen: activeScreen)
-        panel.alphaValue = CGFloat(follower.typingAlpha)
-        panel.metalView.syncBackingScale(explicitScale: screenScale)
-
-        if follower.typingAlpha > 0.01 {
-            renderCurrentFrame(prefs: prefs)
-        }
-
-        if let dl = displayLink {
-            let maxHz = Float(activeScreen?.maximumFramesPerSecond ?? 60)
-            let active = follower.activePaw != nil || yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
-            let targetHz: Float
-            if active {
-                targetHz = min(120, max(60, maxHz))
-            } else if follower.state == .sleep {
-                let sleepAge = CACurrentMediaTime() - sleepEnteredAt
-                targetHz = sleepAge > 30.0 ? 8.0 : 10.0
-            } else {
-                targetHz = 20.0
+            if let targetScreen = screenContaining(sample.position), targetScreen !== activeScreen {
+                migrate(to: targetScreen, pointer: sample.position, prefs: prefs)
+                return
             }
-            if abs(targetHz - currentHz) > 0.5 {
-                currentHz = targetHz
-                dl.preferredFrameRateRange = CAFrameRateRange(minimum: min(8, targetHz), maximum: targetHz, preferred: targetHz)
+            let screenScale = activeScreen?.backingScaleFactor ?? 2.0
+
+            follower.step(dt: dt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping)
+
+            pointerOverlay.update(
+                dt: dt,
+                pointer: sample.position,
+                screenScale: screenScale,
+                hideRequested: prefs.hideNativeCursor && running && !screenLocked && !pausedForFullscreen,
+                typingHidden: follower.typingHidden
+            )
+
+            yarnPanel.step(
+                dt: dt,
+                pointer: sample.position,
+                leftHeld: sample.leftHeld,
+                scale: prefs.scale,
+                catPos: follower.catPos,
+                catWindowNumber: panel.windowNumber
+            )
+
+            SoundEngine.shared.syncLoops(state: follower.state, coat: prefs.coat)
+
+            updateWindowOrigin(screen: activeScreen)
+            panel.alphaValue = CGFloat(follower.typingAlpha)
+            panel.metalView.syncBackingScale(explicitScale: screenScale)
+
+            if follower.typingAlpha > 0.01 {
+                renderCurrentFrame(prefs: prefs)
+            }
+
+            if let dl = displayLink {
+                let maxHz = Float(activeScreen?.maximumFramesPerSecond ?? 60)
+                let active = follower.activePaw != nil || yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
+                let targetHz: Float
+                if active {
+                    targetHz = min(120, max(60, maxHz))
+                } else if follower.state == .sleep {
+                    let sleepAge = CACurrentMediaTime() - sleepEnteredAt
+                    targetHz = sleepAge > 30.0 ? 8.0 : 10.0
+                } else {
+                    targetHz = 20.0
+                }
+                if abs(targetHz - currentHz) > 0.5 {
+                    currentHz = targetHz
+                    dl.preferredFrameRateRange = CAFrameRateRange(minimum: min(8, targetHz), maximum: targetHz, preferred: targetHz)
+                }
             }
         }
     }

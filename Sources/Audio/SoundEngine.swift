@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// 14 段原网页音效引擎（懒加载解码、变速变调、无缝区间循环、空闲 1.5s 自动 pause 节能）
+/// 14 段原网页音效引擎（22.05kHz 单声道懒加载、3 节点极简拓扑、空闲 1.5s pause / 10s stop 回收大缓冲）
 final class SoundEngine {
     static let shared = SoundEngine()
 
@@ -15,31 +15,32 @@ final class SoundEngine {
         let loopDuration: Double?
     }
 
-    private final class LoopChannel {
-        let key: String
-        let player = AVAudioPlayerNode()
-        let varispeed = AVAudioUnitVarispeed()
-        var playing = false
-        var targetGain: Float = 0
-        var currentGain: Float = 0
-        var fadeSpeed: Float = 4.0
-
-        init(key: String) { self.key = key }
-    }
-
     private let queue = DispatchQueue(label: "catcursor.sound", qos: .userInteractive)
     private let engine = AVAudioEngine()
     private let masterMixer = AVAudioMixerNode()
-    /// 统一双声道 PCM 格式，彻底避免单声道/双声道 .m4a 混接 AVAudioPlayerNode 崩溃
-    private let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
+    /// 统一 22.05kHz 单声道 PCM 格式（原始 .m4a 全为单声道，较 44.1kHz 双声道直降 75% 内存）
+    private let monoFormat = AVAudioFormat(standardFormatWithSampleRate: 22050.0, channels: 1)!
 
+    /// 短音仅保留 2 路槽位（覆盖并发拍爪/喵叫）
     private var shortNodes: [(player: AVAudioPlayerNode, speed: AVAudioUnitVarispeed)] = []
     private var shortIdx = 0
-    private var loopChannels: [String: LoopChannel] = [:]
+
+    /// 互斥循环音合并为单路（purr / roll / sleep 不会同时发声，AVAudioUnitVarispeed 总数由 7 压至 3）
+    private let loopPlayer = AVAudioPlayerNode()
+    private let loopVarispeed = AVAudioUnitVarispeed()
+    private var activeLoopKey: String?
+    private var loopPlaying = false
+    private var loopTargetGain: Float = 0
+    private var loopCurrentGain: Float = 0
+    private var loopFadeSpeed: Float = 4.0
+
     private var buffers: [String: AVAudioPCMBuffer] = [:]
     private var loopBuffers: [String: AVAudioPCMBuffer] = [:]
     private var meta: [String: SoundMeta] = [:]
     private var lastPlayedAt: [String: TimeInterval] = [:]
+
+    private static let loopKeys: Set<String> = ["purr", "roll", "sleep"]
+    private static let residentKeys: Set<String> = ["pat", "pats"]
 
     private var isSetup = false
     private var lastActivityTime: TimeInterval = 0
@@ -66,25 +67,21 @@ final class SoundEngine {
         isSetup = true
 
         engine.attach(masterMixer)
-        engine.connect(masterMixer, to: engine.mainMixerNode, format: stereoFormat)
+        engine.connect(masterMixer, to: engine.mainMixerNode, format: monoFormat)
 
-        for _ in 0..<4 {
+        for _ in 0..<2 {
             let p = AVAudioPlayerNode()
             let v = AVAudioUnitVarispeed()
             engine.attach(p); engine.attach(v)
-            engine.connect(p, to: v, format: stereoFormat)
-            engine.connect(v, to: masterMixer, format: stereoFormat)
+            engine.connect(p, to: v, format: monoFormat)
+            engine.connect(v, to: masterMixer, format: monoFormat)
             shortNodes.append((p, v))
         }
 
-        for lk in ["purr", "roll", "sleep"] {
-            let ch = LoopChannel(key: lk)
-            engine.attach(ch.player); engine.attach(ch.varispeed)
-            engine.connect(ch.player, to: ch.varispeed, format: stereoFormat)
-            engine.connect(ch.varispeed, to: masterMixer, format: stereoFormat)
-            ch.player.volume = 0
-            loopChannels[lk] = ch
-        }
+        engine.attach(loopPlayer); engine.attach(loopVarispeed)
+        engine.connect(loopPlayer, to: loopVarispeed, format: monoFormat)
+        engine.connect(loopVarispeed, to: masterMixer, format: monoFormat)
+        loopPlayer.volume = 0
 
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.05, repeating: 0.05)
@@ -107,80 +104,98 @@ final class SoundEngine {
         return true
     }
 
-    private func loadBufferLocked(_ key: String) -> AVAudioPCMBuffer? {
-        if let cached = buffers[key] { return cached }
-        guard let info = meta[key] else { return nil }
-        let name = (info.file as NSString).deletingPathExtension
-        let ext = (info.file as NSString).pathExtension
-        guard let url = Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "Sounds"),
-              let file = try? AVAudioFile(forReading: url) else {
-            return nil
-        }
-        let frameCount = AVAudioFrameCount(file.length)
-        guard frameCount > 0,
-              let srcBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
-            return nil
-        }
-        do {
-            try file.read(into: srcBuf)
-        } catch {
-            return nil
-        }
-        // 若源格式与引擎统一 stereoFormat 不一致，自动转换为 44.1kHz 双声道
-        if srcBuf.format.sampleRate == stereoFormat.sampleRate && srcBuf.format.channelCount == stereoFormat.channelCount {
-            buffers[key] = srcBuf
-            return srcBuf
-        }
-        guard let converter = AVAudioConverter(from: srcBuf.format, to: stereoFormat) else {
-            return nil
-        }
-        let ratio = stereoFormat.sampleRate / max(1.0, srcBuf.format.sampleRate)
-        let dstCap = AVAudioFrameCount(ceil(Double(srcBuf.frameLength) * ratio)) + 64
-        guard let dstBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: dstCap) else {
-            return nil
-        }
-        var consumed = false
-        var err: NSError?
-        converter.convert(to: dstBuf, error: &err) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .endOfStream
+    private func decodeToMonoLocked(_ key: String) -> AVAudioPCMBuffer? {
+        autoreleasepool {
+            guard let info = meta[key] else { return nil }
+            let name = (info.file as NSString).deletingPathExtension
+            let ext = (info.file as NSString).pathExtension
+            guard let url = Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "Sounds"),
+                  let file = try? AVAudioFile(forReading: url) else {
                 return nil
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return srcBuf
+            let frameCount = AVAudioFrameCount(file.length)
+            guard frameCount > 0,
+                  let srcBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
+                return nil
+            }
+            do {
+                try file.read(into: srcBuf)
+            } catch {
+                return nil
+            }
+            if srcBuf.format.sampleRate == monoFormat.sampleRate && srcBuf.format.channelCount == monoFormat.channelCount {
+                return srcBuf
+            }
+            guard let converter = AVAudioConverter(from: srcBuf.format, to: monoFormat) else {
+                return nil
+            }
+            let ratio = monoFormat.sampleRate / max(1.0, srcBuf.format.sampleRate)
+            let dstCap = AVAudioFrameCount(ceil(Double(srcBuf.frameLength) * ratio)) + 64
+            guard let dstBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: dstCap) else {
+                return nil
+            }
+            var consumed = false
+            var err: NSError?
+            converter.convert(to: dstBuf, error: &err) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return srcBuf
+            }
+            guard err == nil, dstBuf.frameLength > 0 else {
+                return nil
+            }
+            return dstBuf
         }
-        guard err == nil, dstBuf.frameLength > 0 else {
-            return nil
-        }
-        buffers[key] = dstBuf
-        return dstBuf
     }
 
-    private func loadLoopSliceLocked(_ key: String) -> AVAudioPCMBuffer? {
+    private func loadBufferLocked(_ key: String) -> AVAudioPCMBuffer? {
+        if let cached = buffers[key] { return cached }
+        guard let buf = decodeToMonoLocked(key) else { return nil }
+        buffers[key] = buf
+        return buf
+    }
+
+    /// 循环音直接解码并切片写入 loopBuffers，绝不在 buffers 中保留全量拷贝
+    private func loadLoopBufferLocked(_ key: String) -> AVAudioPCMBuffer? {
         if let cached = loopBuffers[key] { return cached }
-        guard let full = loadBufferLocked(key),
-              let info = meta[key],
-              let ls = info.loopStart,
-              let ld = info.loopDuration else {
-            return buffers[key]
+        return autoreleasepool {
+            guard let full = decodeToMonoLocked(key) else { return nil }
+            guard let info = meta[key],
+                  let ls = info.loopStart,
+                  let ld = info.loopDuration else {
+                loopBuffers[key] = full
+                return full
+            }
+            let sr = full.format.sampleRate
+            let startF = min(Int(ls * sr), max(0, Int(full.frameLength) - 1))
+            let lenF = min(Int(ld * sr), Int(full.frameLength) - startF)
+            guard lenF > 128,
+                  let slice = AVAudioPCMBuffer(pcmFormat: full.format, frameCapacity: AVAudioFrameCount(lenF)),
+                  let srcCh = full.floatChannelData,
+                  let dstCh = slice.floatChannelData else {
+                loopBuffers[key] = full
+                return full
+            }
+            memcpy(dstCh[0], srcCh[0].advanced(by: startF), lenF * MemoryLayout<Float>.size)
+            slice.frameLength = AVAudioFrameCount(lenF)
+            loopBuffers[key] = slice
+            return slice
         }
-        let sr = full.format.sampleRate
-        let startF = min(Int(ls * sr), Int(full.frameLength) - 1)
-        let lenF = min(Int(ld * sr), Int(full.frameLength) - startF)
-        guard lenF > 256,
-              let slice = AVAudioPCMBuffer(pcmFormat: full.format, frameCapacity: AVAudioFrameCount(lenF)),
-              let srcCh = full.floatChannelData,
-              let dstCh = slice.floatChannelData else {
-            return full
+    }
+
+    private func evictNonResidentCachesLocked(includeResident: Bool = false) {
+        loopBuffers.removeAll(keepingCapacity: false)
+        if includeResident {
+            buffers.removeAll(keepingCapacity: false)
+        } else {
+            for key in Array(buffers.keys) where !Self.residentKeys.contains(key) {
+                buffers.removeValue(forKey: key)
+            }
         }
-        let chCount = Int(full.format.channelCount)
-        for c in 0..<chCount {
-            memcpy(dstCh[c], srcCh[c].advanced(by: startF), lenF * MemoryLayout<Float>.size)
-        }
-        slice.frameLength = AVAudioFrameCount(lenF)
-        loopBuffers[key] = slice
-        return slice
     }
 
     private func playShortLocked(_ key: String, rate: Float = 1.0, vary: Float = 0.1, gain: Float = 1.0, gap: Double = 0.04, group: String? = nil) {
@@ -202,55 +217,80 @@ final class SoundEngine {
         if key == "fall" { activeFallPlayer = slot.player }
     }
 
-    private func setLoopLocked(_ key: String, active: Bool, rate: Float = 1.0, fadeIn: Float = 0.35, fadeOut: Float = 0.6) {
-        guard let ch = loopChannels[key] else { return }
-        if active && Preferences.shared.soundEnabled {
-            ch.targetGain = 1.0
-            ch.fadeSpeed = 1.0 / max(0.05, fadeIn)
-            if !ch.playing {
-                guard startEngineIfNeededLocked(), let buf = loadLoopSliceLocked(key) else { return }
-                ch.varispeed.rate = max(0.5, min(2.0, rate))
-                ch.player.stop()
-                ch.player.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
-                ch.player.volume = 0.001
-                ch.currentGain = 0.001
-                ch.player.play()
-                ch.playing = true
+    private func setLoopLocked(_ desiredKey: String?, rate: Float = 1.0, fadeIn: Float = 0.35, fadeOut: Float = 0.6) {
+        guard let key = desiredKey, Preferences.shared.soundEnabled else {
+            if loopPlaying {
+                loopTargetGain = 0.0
+                loopFadeSpeed = 1.0 / max(0.05, fadeOut)
             }
-            lastActivityTime = ProcessInfo.processInfo.systemUptime
-        } else {
-            ch.targetGain = 0.0
-            ch.fadeSpeed = 1.0 / max(0.05, fadeOut)
+            return
         }
+
+        if loopPlaying && activeLoopKey == key {
+            loopTargetGain = 1.0
+            loopFadeSpeed = 1.0 / max(0.05, fadeIn)
+            loopVarispeed.rate = max(0.5, min(2.0, rate))
+            lastActivityTime = ProcessInfo.processInfo.systemUptime
+            return
+        }
+
+        guard startEngineIfNeededLocked(), let buf = loadLoopBufferLocked(key) else { return }
+        loopPlayer.stop()
+        loopVarispeed.rate = max(0.5, min(2.0, rate))
+        loopPlayer.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+        loopPlayer.volume = 0.001
+        loopCurrentGain = 0.001
+        loopTargetGain = 1.0
+        loopFadeSpeed = 1.0 / max(0.05, fadeIn)
+        activeLoopKey = key
+        loopPlaying = true
+        loopPlayer.play()
+        lastActivityTime = ProcessInfo.processInfo.systemUptime
     }
 
     private func tickLocked() {
         let dt: Float = 0.05
         var anyLoopActive = false
-        for ch in loopChannels.values where ch.playing {
-            let step = ch.fadeSpeed * dt
-            if ch.currentGain < ch.targetGain {
-                ch.currentGain = min(ch.targetGain, ch.currentGain + step)
-            } else if ch.currentGain > ch.targetGain {
-                ch.currentGain = max(ch.targetGain, ch.currentGain - step)
+        if loopPlaying {
+            let step = loopFadeSpeed * dt
+            if loopCurrentGain < loopTargetGain {
+                loopCurrentGain = min(loopTargetGain, loopCurrentGain + step)
+            } else if loopCurrentGain > loopTargetGain {
+                loopCurrentGain = max(loopTargetGain, loopCurrentGain - step)
             }
-            ch.player.volume = ch.currentGain
-            if ch.targetGain <= 0 && ch.currentGain <= 0.005 {
-                ch.player.stop()
-                ch.playing = false
+            loopPlayer.volume = loopCurrentGain
+            if loopTargetGain <= 0 && loopCurrentGain <= 0.005 {
+                loopPlayer.stop()
+                loopPlaying = false
+                activeLoopKey = nil
             } else {
                 anyLoopActive = true
             }
         }
+
+        let now = ProcessInfo.processInfo.systemUptime
         if anyLoopActive {
-            lastActivityTime = ProcessInfo.processInfo.systemUptime
-        } else if engine.isRunning {
-            let anyShort = shortNodes.contains { $0.player.isPlaying }
-            if anyShort {
-                lastActivityTime = ProcessInfo.processInfo.systemUptime
-            } else if ProcessInfo.processInfo.systemUptime - lastActivityTime > 1.5 {
-                // 空闲 1.5s 自动暂停，避免持续唤醒 coreaudiod
-                engine.pause()
+            lastActivityTime = now
+            return
+        }
+
+        let anyShort = shortNodes.contains { $0.player.isPlaying }
+        if anyShort {
+            lastActivityTime = now
+            return
+        }
+
+        let idleSec = now - lastActivityTime
+        if engine.isRunning && idleSec > 1.5 {
+            // 空闲 1.5s 自动暂停，避免持续唤醒 coreaudiod
+            engine.pause()
+        }
+        if idleSec > 10.0 {
+            let hasEvictable = !loopBuffers.isEmpty || buffers.keys.contains(where: { !Self.residentKeys.contains($0) })
+            if engine.isRunning || hasEvictable {
+                // 空闲 10s 彻底 stop 并释放非常驻大 PCM 缓冲（仅保留 ~30 KB 的 pat/pats）
+                engine.stop()
+                evictNonResidentCachesLocked()
             }
         }
     }
@@ -304,9 +344,16 @@ final class SoundEngine {
         queue.async {
             let rate = coat.config.playbackRate
             let now = ProcessInfo.processInfo.systemUptime
-            self.setLoopLocked("purr", active: state == .purr360, rate: rate, fadeIn: 0.35, fadeOut: 0.6)
-            self.setLoopLocked("roll", active: state == .roll, rate: 1.0, fadeIn: 0.08, fadeOut: 0.12)
-            self.setLoopLocked("sleep", active: state == .sleep && (now - self.sleepEnteredAt) < 14.0, rate: rate, fadeIn: 1.2, fadeOut: 1.6)
+            if state == .purr360 {
+                self.setLoopLocked("purr", rate: rate, fadeIn: 0.35, fadeOut: 0.6)
+            } else if state == .roll {
+                self.setLoopLocked("roll", rate: 1.0, fadeIn: 0.08, fadeOut: 0.12)
+            } else if state == .sleep && (now - self.sleepEnteredAt) < 14.0 {
+                self.setLoopLocked("sleep", rate: rate, fadeIn: 1.2, fadeOut: 1.6)
+            } else {
+                let fadeOut: Float = (self.activeLoopKey == "roll") ? 0.12 : (self.activeLoopKey == "sleep" ? 1.6 : 0.6)
+                self.setLoopLocked(nil, fadeOut: fadeOut)
+            }
         }
     }
 
@@ -314,11 +361,10 @@ final class SoundEngine {
         queue.async {
             self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
             if !Preferences.shared.soundEnabled {
-                for ch in self.loopChannels.values {
-                    ch.player.stop()
-                    ch.playing = false
-                    ch.targetGain = 0
-                }
+                self.loopPlayer.stop()
+                self.loopPlaying = false
+                self.activeLoopKey = nil
+                self.loopTargetGain = 0
                 for n in self.shortNodes { n.player.stop() }
                 if self.engine.isRunning { self.engine.pause() }
             }
@@ -327,17 +373,37 @@ final class SoundEngine {
 
     func stopAll() {
         queue.sync {
-            for ch in loopChannels.values { ch.player.stop(); ch.playing = false }
+            loopPlayer.stop()
+            loopPlaying = false
+            activeLoopKey = nil
+            loopTargetGain = 0
             for n in shortNodes { n.player.stop() }
             if engine.isRunning { engine.pause() }
         }
     }
 
-    /// 供 `--selftest` 校验全部 14 段音频均可正常解码
+    /// 供 `--selftest`/`--logictest` 校验全部 14 段音频均可解码为 22.05kHz 单声道并立即释放临时缓冲
     func verifyAllSounds() -> [String] {
         let required = ["meow1", "meow2", "meow3", "meow4", "mew1", "mew2", "purr", "sleep", "pat", "pats", "rub", "drop", "fall", "roll"]
         return queue.sync {
-            required.filter { loadBufferLocked($0) == nil }
+            let broken = required.filter { key in
+                Self.loopKeys.contains(key) ? (loadLoopBufferLocked(key) == nil) : (loadBufferLocked(key) == nil)
+            }
+            evictNonResidentCachesLocked()
+            return broken
+        }
+    }
+
+    /// 供回归测试模拟空闲 10s 停机与全缓存回收
+    func evictCachesForTest() {
+        queue.sync {
+            loopPlayer.stop()
+            loopPlaying = false
+            activeLoopKey = nil
+            loopTargetGain = 0
+            for n in shortNodes { n.player.stop() }
+            engine.stop()
+            evictNonResidentCachesLocked(includeResident: true)
         }
     }
 }

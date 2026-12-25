@@ -56,6 +56,8 @@ enum SystemVolumeReader {
 final class InputMonitor {
     /// 当收到鼠标点击/移动/滚轮等即时输入时在主线程回调，立刻唤醒高帧率并推帧
     var onUrgentInput: ((_ isClick: Bool) -> Void)?
+    /// 前台全屏应用状态翻转时在主线程回调（true=检测到覆盖任一屏幕的普通全屏窗口）
+    var onFullscreenChange: ((Bool) -> Void)?
 
     private var prevMouseCounts: [UInt32] = [0, 0, 0]
     private var prevKeyCount: UInt32 = 0
@@ -94,6 +96,16 @@ final class InputMonitor {
     private var sharedLastVolume: Float?
     private var sharedPendingVolume: Float?
     private var sharedMenuOpen = false
+    private var sharedFullscreenActive = false
+    private var sharedScreenSizes: [CGSize] = []
+    private static let ignoredFullscreenOwners: Set<String> = ["Window Server", "Dock", "Finder", "Wallpaper", "Control Center"]
+    private let myPID = ProcessInfo.processInfo.processIdentifier
+
+    func updateScreenFrames(_ frames: [CGRect]) {
+        os_unfair_lock_lock(&stateLock)
+        sharedScreenSizes = frames.map(\.size)
+        os_unfair_lock_unlock(&stateLock)
+    }
 
     private var busyUntil: CFTimeInterval = 0
     private var started = false
@@ -111,6 +123,7 @@ final class InputMonitor {
         os_unfair_lock_lock(&stateLock)
         sharedPendingVolume = nil
         sharedMenuOpen = false
+        sharedFullscreenActive = false
         os_unfair_lock_unlock(&stateLock)
 
         let timer = DispatchSource.makeTimerSource(queue: pollQueue)
@@ -218,20 +231,58 @@ final class InputMonitor {
     }
 
     private func backgroundSlowPoll() {
-        let vol = SystemVolumeReader.read()
-        var isMenu = false
-        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-            isMenu = list.contains { ($0[kCGWindowLayer as String] as? Int) == 101 }
-        }
-        os_unfair_lock_lock(&stateLock)
-        if let v = vol {
-            if let old = sharedLastVolume, abs(old - v) > 0.004 {
-                sharedPendingVolume = v
+        autoreleasepool {
+            let vol = SystemVolumeReader.read()
+            var isMenu = false
+            var isFullscreen = false
+            os_unfair_lock_lock(&stateLock)
+            let screenSizes = sharedScreenSizes
+            os_unfair_lock_unlock(&stateLock)
+
+            if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+                for win in list {
+                    let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
+                    if layer == 101 {
+                        isMenu = true
+                        continue
+                    }
+                    if !isFullscreen && layer == 0 && !screenSizes.isEmpty {
+                        if let pid = win[kCGWindowOwnerPID as String] as? pid_t, pid == myPID { continue }
+                        let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
+                        if alpha <= 0.9 { continue }
+                        if let owner = win[kCGWindowOwnerName as String] as? String,
+                           Self.ignoredFullscreenOwners.contains(owner) { continue }
+                        if let boundsDict = win[kCGWindowBounds as String] as? NSDictionary,
+                           let rect = CGRect(dictionaryRepresentation: boundsDict) {
+                            if screenSizes.contains(where: { abs(rect.width - $0.width) <= 2.0 && abs(rect.height - $0.height) <= 2.0 }) {
+                                isFullscreen = true
+                            }
+                        }
+                    }
+                }
             }
-            sharedLastVolume = v
+
+            var fullscreenChanged: Bool?
+            os_unfair_lock_lock(&stateLock)
+            if let v = vol {
+                if let old = sharedLastVolume, abs(old - v) > 0.004 {
+                    sharedPendingVolume = v
+                }
+                sharedLastVolume = v
+            }
+            sharedMenuOpen = isMenu
+            if isFullscreen != sharedFullscreenActive {
+                sharedFullscreenActive = isFullscreen
+                fullscreenChanged = isFullscreen
+            }
+            os_unfair_lock_unlock(&stateLock)
+
+            if let flag = fullscreenChanged {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onFullscreenChange?(flag)
+                }
+            }
         }
-        sharedMenuOpen = isMenu
-        os_unfair_lock_unlock(&stateLock)
     }
 
     func sample(dt: Double) -> MouseSample {

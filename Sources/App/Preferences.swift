@@ -14,6 +14,7 @@ final class Preferences {
         static let soundEnabled = "catcursor.soundEnabled"
         static let volume = "catcursor.volume"
         static let scale = "catcursor.scale"
+        static let pauseInFullscreen = "catcursor.pauseInFullscreen"
     }
 
     var enabled: Bool {
@@ -47,6 +48,11 @@ final class Preferences {
         didSet { defaults.set(CatMath.clamp(scale, 0.6, 2.2), forKey: Key.scale) }
     }
 
+    /// 前台全屏应用/视频时自动 0Hz 暂停（默认关闭）
+    var pauseInFullscreen: Bool {
+        didSet { defaults.set(pauseInFullscreen, forKey: Key.pauseInFullscreen) }
+    }
+
     private init() {
         enabled = defaults.object(forKey: Key.enabled) as? Bool ?? true
         if let raw = defaults.string(forKey: Key.coat), let c = CoatId(rawValue: raw) {
@@ -59,5 +65,6 @@ final class Preferences {
         soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
         volume = defaults.object(forKey: Key.volume) as? Float ?? 0.8
         scale = defaults.object(forKey: Key.scale) as? Float ?? 1.16
+        pauseInFullscreen = defaults.object(forKey: Key.pauseInFullscreen) as? Bool ?? false
     }
 }

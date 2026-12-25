@@ -10,7 +10,6 @@ final class MetalContext {
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
-    let library: MTLLibrary
 
     let psoBuildParts: MTLComputePipelineState
     let psoBlurH: MTLComputePipelineState
@@ -30,7 +29,6 @@ final class MetalContext {
         let lib = Self.loadLibrary(device: dev)
         self.device = dev
         self.commandQueue = queue
-        self.library = lib
 
         func makeCompute(_ name: String) -> MTLComputePipelineState {
             guard let fn = lib.makeFunction(name: name) else {
