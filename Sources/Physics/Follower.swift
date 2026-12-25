@@ -207,9 +207,14 @@ final class Follower {
     private var restAnchorPos: CGPoint = .zero
     private var ptrVelGx: Float = 0
     private var ptrVelGz: Float = 0
+    private struct CatchupDash {
+        var v: Float
+        var maxSpeed: Float
+    }
+
     private var smoothSpeed: Float = 0
     private var dashTimer: Double = 0
-    private var unlockCatchupSec: Double = 0
+    private var catchupDash: CatchupDash?
     private var purrFarSec: Double = 0
     private var scrollUntil: Double = 0
     private var scrollRate: Float = 0
@@ -252,7 +257,7 @@ final class Follower {
         turnSign = 0
         smoothSpeed = 0
         dashTimer = 0
-        unlockCatchupSec = 0
+        catchupDash = nil
         purrFarSec = 0
         state = .idle
         prevState = .idle
@@ -283,7 +288,7 @@ final class Follower {
         ptrVelGx = 0
         ptrVelGz = 0
         dashTimer = 0.15
-        unlockCatchupSec = 0
+        catchupDash = nil
     }
 
     private func enqueuePaw(_ side: PawSide, at pos: CGPoint) {
@@ -316,14 +321,6 @@ final class Follower {
                 shake.reset()
                 shakeCooldownUntil = max(shakeCooldownUntil, clockSec + Self.cooldownSec)
             }
-            let ptr = lastMousePos ?? catPos
-            let exitDist = hypot(Float(ptr.x - catPos.x), Float(ptr.y - catPos.y))
-            if exitDist > Self.reach * 1.5 {
-                unlockCatchupSec = 0.55
-                dashTimer = 0.35
-            } else {
-                unlockCatchupSec = 0.45
-            }
         }
         if next == .sit || next == .loading || next == .lieDown || next == .sleep || (next == .wake && prevState != .lieDown && prevState != .sleep) {
             restAnchorPos = lastMousePos ?? catPos
@@ -331,6 +328,24 @@ final class Follower {
         clipTime = startNorm
         if next == .roll { rollAccum = 0 }
         onStateChange?(next, prevState)
+    }
+
+    private func finishLockedState(ptrGx: Float, ptrGz: Float, catGx: Float, catGz: Float) {
+        let exitDist = hypot(ptrGx - catGx, ptrGz - catGz)
+        if exitDist > Self.reach + 10.0 {
+            let excess = exitDist - Self.reach
+            catchupDash = CatchupDash(v: 0, maxSpeed: CatMath.clamp(excess / 0.70, 320.0, 560.0))
+            desiredHeading = atan2(ptrGx - catGx, ptrGz - catGz)
+            if excess > 60.0 {
+                transition(to: .run, blend: 0.12)
+                smoothSpeed = max(smoothSpeed, Self.runOn + 40.0)
+            } else {
+                transition(to: .walk, blend: 0.12)
+                smoothSpeed = max(smoothSpeed, Self.walkOn + 20.0)
+            }
+        } else {
+            transition(to: .idle, blend: 0.14)
+        }
     }
 
     func triggerMeow(loud: Float = 1.0) {
@@ -476,7 +491,7 @@ final class Follower {
         }
 
         // 更新闲置时间
-        let hadInput = pointerActive || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || clockSec < demoHoldUntil
+        let hadInput = pointerActive || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || catchupDash != nil || clockSec < demoHoldUntil
         if hadInput {
             idleDuration = 0
         } else {
@@ -488,7 +503,6 @@ final class Follower {
             dashTimer = 0.3
         }
         if dashTimer > 0 { dashTimer = max(0, dashTimer - dt) }
-        if unlockCatchupSec > 0 { unlockCatchupSec = max(0, unlockCatchupSec - dt) }
 
         let sinE = max(0.25, CatMath.sinElev)
         // 精确地面坐标映射：Cocoa +Y 指向屏幕上 => 3D 地面 -Z（符号取反！）
@@ -524,7 +538,13 @@ final class Follower {
         let aimDz = (ptrGz - catGz) + leadZ
         let aimDist = hypot(aimDx, aimDz)
 
-        if leashDist > leashMax || (pointerActive && aimDist > 0.45 * Self.reach) {
+        if catchupDash != nil && state != .spinFall && state != .purr360 {
+            let cDx = ptrGx - catGx
+            let cDz = ptrGz - catGz
+            if hypot(cDx, cDz) > 4.0 {
+                desiredHeading = atan2(cDx, cDz)
+            }
+        } else if leashDist > leashMax || (pointerActive && aimDist > 0.45 * Self.reach) {
             if leashDist > leashMax {
                 trailPos.x = s.position.x - CGFloat(leashDx / leashDist * leashMax)
                 trailPos.y = s.position.y - CGFloat(leashDy / leashDist * leashMax)
@@ -577,9 +597,18 @@ final class Follower {
             } else if dist > Self.reach {
                 let excess = dist - Self.reach
                 let advance: Float
-                if unlockCatchupSec > 0 {
-                    // 刚从眩晕/转圈恢复时平滑奔跑追回，避免起身瞬间瞬移
-                    advance = min(excess * (1.0 - exp(-sdt / 0.08)), 950.0 * sdt)
+                if var dash = catchupDash {
+                    // 距离终止型匀加速冲刺追回（直到到达 reach + 5 以内才结束，绝不中途超时瞬移）
+                    dash.maxSpeed = CatMath.clamp(max(dash.maxSpeed, excess / 0.70), 320.0, 560.0)
+                    let accel = dash.maxSpeed / 0.14
+                    let brakeLimit = excess / 0.09 + 45.0
+                    dash.v = min(dash.v + accel * sdt, dash.maxSpeed, brakeLimit)
+                    advance = min(excess, dash.v * sdt)
+                    if (excess - advance) < 5.0 {
+                        catchupDash = nil
+                    } else {
+                        catchupDash = dash
+                    }
                 } else {
                     // 核心修复：towMax=34 是「最大允许落后距离」，而非单步最大步长！
                     let rem = min(excess * exp(-sdt / 0.026), 34.0)
@@ -591,6 +620,7 @@ final class Follower {
                 catGz += mz
                 totalMoveGround += hypot(mx, mz)
             } else {
+                catchupDash = nil
                 // 鼠标在身旁/内侧时柔和对齐到前爪理想位置 (backLag = 0.06)
                 let goalGx = ptrGx - sin(heading) * Self.reach
                 let goalGz = ptrGz - cos(heading) * Self.reach
@@ -614,7 +644,7 @@ final class Follower {
         catPos.y = CGFloat(-catGz * effScale * sinE)
 
         // 静止转正产生的微位移不计入步态速度；鼠标停稳且靠近目标时迅速刹停，彻底消灭原地踏步抽搐
-        let activelyMoving = (pointerActive || dashTimer > 0 || s.leftHeld)
+        let activelyMoving = (pointerActive || dashTimer > 0 || catchupDash != nil || s.leftHeld)
         let instSpeed: Float = activelyMoving ? (totalMoveGround / dtF) : 0.0
         let speedSmoothK: Float = activelyMoving ? 10.0 : 22.0
         smoothSpeed += (instSpeed - smoothSpeed) * (1.0 - exp(-speedSmoothK * dtF))
@@ -639,14 +669,14 @@ final class Follower {
         } else if state == .spinFall {
             clipTime += dtF / info.duration
             if clipTime >= 1.0 {
-                transition(to: .idle, blend: 0.14)
+                finishLockedState(ptrGx: ptrGx, ptrGz: ptrGz, catGx: catGx, catGz: catGz)
             }
         } else if state == .purr360 {
             clipTime += dtF / info.duration
             let farDist = hypot(ptrGx - catGx, ptrGz - catGz)
             purrFarSec = farDist > 120.0 ? (purrFarSec + dt) : 0
             if clipTime >= 1.0 || purrFarSec > 0.14 {
-                transition(to: .idle, blend: 0.14)
+                finishLockedState(ptrGx: ptrGx, ptrGz: ptrGz, catGx: catGx, catGz: catGz)
             }
         } else if state == .wake {
             let fast = wakeDist > Self.runWakePx || movePx > Self.runWakePx
