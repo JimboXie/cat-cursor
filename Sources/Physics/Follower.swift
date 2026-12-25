@@ -147,10 +147,10 @@ final class ShakeDetector {
 
 /// 完整 16 动作追踪物理与交互状态机（对应 app.js `CatController` + `wA` 全部阈值）
 final class Follower {
-    // 核心阈值（严格对齐 docs/ASSET_SPEC.md 第 4.1 节）
+    // 核心阈值（严格对齐 docs/ASSET_SPEC.md 第 4.1 节；walkOn/walkOff 适度下调以兼容极慢拖行）
     static let reach: Float = 41.8
-    static let walkOn: Float = 20.0
-    static let walkOff: Float = 9.0
+    static let walkOn: Float = 12.0
+    static let walkOff: Float = 6.0
     static let runOn: Float = 185.0
     static let runOff: Float = 130.0
     static let jumpPx: Float = 150.0
@@ -202,6 +202,9 @@ final class Follower {
     private var desiredHeading: Float = -45 * CatMath.deg
     private var trailPos: CGPoint = .zero
     private var lastMousePos: CGPoint?
+    private var pointerStillSec: Double = 10.0
+    private var idleMoveAccum: Float = 0
+    private var restAnchorPos: CGPoint = .zero
     private var ptrVelGx: Float = 0
     private var ptrVelGz: Float = 0
     private var smoothSpeed: Float = 0
@@ -236,6 +239,9 @@ final class Follower {
         catPos = CGPoint(x: pointer.x + 48 * k, y: pointer.y - 20 * k)
         trailPos = pointer
         lastMousePos = pointer
+        pointerStillSec = 10.0
+        idleMoveAccum = 0
+        restAnchorPos = pointer
         ptrVelGx = 0
         ptrVelGz = 0
         heading = -45 * CatMath.deg
@@ -269,6 +275,7 @@ final class Follower {
         catPos = CGPoint(x: pointer.x - CGFloat(dx), y: pointer.y - CGFloat(dy))
         trailPos = pointer
         lastMousePos = pointer
+        restAnchorPos = pointer
         ptrVelGx = 0
         ptrVelGz = 0
         dashTimer = 0.15
@@ -296,6 +303,9 @@ final class Follower {
         blendTimer = 0
         prevState = state
         state = next
+        if next == .sit || next == .loading || next == .lieDown || next == .sleep || (next == .wake && prevState != .lieDown && prevState != .sleep) {
+            restAnchorPos = lastMousePos ?? catPos
+        }
         clipTime = startNorm
         if next == .roll { rollAccum = 0 }
         onStateChange?(next, prevState)
@@ -348,6 +358,22 @@ final class Follower {
         let mdy = Float(s.position.y - prevM.y)
         let movePx = hypot(mdx, mdy)
 
+        // 帧率无关的移动活跃判定：跨帧累计微小位移，避免 120Hz 高刷把单帧像素阈值放大百倍
+        if movePx > 0.02 {
+            idleMoveAccum += movePx
+            if idleMoveAccum >= 0.45 {
+                idleMoveAccum = 0
+                pointerStillSec = 0
+            } else {
+                pointerStillSec += dt
+            }
+        } else {
+            pointerStillSec += dt
+            idleMoveAccum = max(0, idleMoveAccum - 2.0 * dtF)
+        }
+        let pointerActive = (pointerStillSec < 0.14)
+        let wakeDist = hypot(Float(s.position.x - restAnchorPos.x), Float(s.position.y - restAnchorPos.y))
+
         // 摇晃识别
         if movePx > 0.5 && shake.add(x: Float(s.position.x), y: Float(s.position.y), timeMs: clockSec * 1000.0) {
             if clockSec >= shakeCooldownUntil && !s.leftHeld {
@@ -370,7 +396,7 @@ final class Follower {
         if s.keyPresses > 0 && hideTyping && idleDuration > 0.3 {
             typingHidden = true
         }
-        if movePx > 1.5 || s.leftClicks > 0 || s.rightClicks > 0 || s.otherClicks > 0 || abs(s.scrollDelta) > 0.5 {
+        if pointerActive || s.leftClicks > 0 || s.rightClicks > 0 || s.otherClicks > 0 || abs(s.scrollDelta) > 0.5 {
             typingHidden = false
         }
         typingAlpha += ((typingHidden ? 0.0 : 1.0) - typingAlpha) * (1.0 - exp(-10.0 * dtF))
@@ -428,7 +454,7 @@ final class Follower {
         }
 
         // 更新闲置时间
-        let hadInput = movePx > 0.5 || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || clockSec < demoHoldUntil
+        let hadInput = pointerActive || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || clockSec < demoHoldUntil
         if hadInput {
             idleDuration = 0
         } else {
@@ -475,7 +501,7 @@ final class Follower {
         let aimDz = (ptrGz - catGz) + leadZ
         let aimDist = hypot(aimDx, aimDz)
 
-        if leashDist > leashMax || (movePx >= 1.5 && aimDist > 0.45 * Self.reach) {
+        if leashDist > leashMax || (pointerActive && aimDist > 0.45 * Self.reach) {
             if leashDist > leashMax {
                 trailPos.x = s.position.x - CGFloat(leashDx / leashDist * leashMax)
                 trailPos.y = s.position.y - CGFloat(leashDy / leashDist * leashMax)
@@ -560,7 +586,7 @@ final class Follower {
         catPos.y = CGFloat(-catGz * effScale * sinE)
 
         // 静止转正产生的微位移不计入步态速度；鼠标停稳且靠近目标时迅速刹停，彻底消灭原地踏步抽搐
-        let activelyMoving = (movePx >= 1.5 || dashTimer > 0 || s.leftHeld)
+        let activelyMoving = (pointerActive || dashTimer > 0 || s.leftHeld)
         let instSpeed: Float = activelyMoving ? (totalMoveGround / dtF) : 0.0
         let speedSmoothK: Float = activelyMoving ? 10.0 : 22.0
         smoothSpeed += (instSpeed - smoothSpeed) * (1.0 - exp(-speedSmoothK * dtF))
@@ -588,35 +614,35 @@ final class Follower {
                 transition(to: .idle, blend: 0.14)
             }
         } else if state == .wake {
-            let fast = movePx > Self.runWakePx
+            let fast = wakeDist > Self.runWakePx || movePx > Self.runWakePx
             clipTime += dtF / (fast ? 0.26 / CatClips.riseAt : info.duration)
             if (fast && clipTime >= CatClips.riseAt) || clipTime >= 1.0 {
                 transition(to: .idle, blend: 0.14)
             }
         } else if state == .lieDown {
             clipTime += dtF / info.duration
-            if movePx > Self.wakePx || anyClick {
+            if wakeDist > Self.wakePx || anyClick {
                 transition(to: .wake, blend: 0.14)
             } else if clipTime >= 1.0 {
                 transition(to: .sleep, blend: 0.08)
             }
         } else if state == .sleep {
             clipTime += dtF / info.duration
-            if movePx > Self.wakePx || anyClick {
+            if wakeDist > Self.wakePx || anyClick {
                 transition(to: .wake, blend: 0.14)
             }
         } else if state == .sit {
             clipTime += dtF / info.duration
             if s.systemBusy {
                 transition(to: .loading, blend: 0.18)
-            } else if movePx > 2.5 || anyClick || isDragging {
+            } else if wakeDist > 3.0 || anyClick || isDragging {
                 transition(to: isDragging ? .stretch : .idle, blend: 0.12)
             } else if idleDuration > Self.sleepAfter {
                 transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt)
             }
         } else if state == .loading {
             clipTime += dtF / info.duration
-            if !s.systemBusy && clockSec >= demoHoldUntil && (movePx > 2.5 || anyClick) {
+            if !s.systemBusy && clockSec >= demoHoldUntil && (wakeDist > 3.0 || anyClick) {
                 transition(to: .idle, blend: 0.18)
             }
         } else if isDragging || (state == .stretch && clockSec < demoHoldUntil) {
@@ -636,7 +662,7 @@ final class Follower {
                 } else if state == .walk {
                     if speed > Self.runOn { transition(to: .run, blend: 0.12) }
                     else if speed < Self.walkOff { transition(to: .idle, blend: 0.18) }
-                    clipTime += dtF / info.duration * CatMath.clamp(speed / 110.0, 0.75, 1.65)
+                    clipTime += dtF / info.duration * CatMath.clamp(speed / 110.0, 0.45, 1.65)
                 } else {
                     if speed > Self.runOn { transition(to: .run, blend: 0.12) }
                     else if speed > Self.walkOn { transition(to: .walk, blend: 0.12) }

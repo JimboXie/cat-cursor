@@ -267,6 +267,41 @@ private func runSelfTest() -> Int32 {
     let resolveOk = (monEv == 1 && monLagCnt == 0 && monFallback == 1)
     check(dedupOk && resolveOk, "全局 NSEvent 独占点击通道与 eventNumber 去重通过 (dedup=\(dedupOk), ev=\(monEv), lagCnt=\(monLagCnt), fb=\(monFallback))")
 
+    // 14. 120Hz 高刷慢速移动回归：idle->walk、sit->walk、sleep->wake 均不因单帧位移小而失效
+    let fSlow = Follower()
+    fSlow.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    let dt120 = 1.0 / 120.0
+    var px: CGFloat = 400
+    for _ in 0..<72 { // 0.6s @ 30pt/s (0.25pt/帧)
+        px += CGFloat(30.0 * dt120)
+        fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+    }
+    let slowIdleWalk = (fSlow.state == .walk)
+
+    for _ in 0..<156 { // 静止 1.3s -> sit
+        fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+    }
+    let enteredSit = (fSlow.state == .sit)
+    for _ in 0..<84 { // 0.7s @ 25pt/s (0.208pt/帧)
+        px += CGFloat(25.0 * dt120)
+        fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+    }
+    let slowSitWalk = enteredSit && (fSlow.state == .walk)
+
+    var enteredSleep = false
+    for _ in 0..<600 { // 静止 5.0s -> sleep
+        fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+        if fSlow.state == .sleep { enteredSleep = true; break }
+    }
+    var slowSleepWake = false
+    for _ in 0..<36 { // 0.3s @ 30pt/s (累计 9pt > 5pt)
+        px += CGFloat(30.0 * dt120)
+        fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+        if fSlow.state == .wake { slowSleepWake = true }
+    }
+    slowSleepWake = enteredSleep && slowSleepWake
+    check(slowIdleWalk && slowSitWalk && slowSleepWake, "120Hz 慢速移动步态与唤醒正常 (idle->walk=\(slowIdleWalk), sit->walk=\(slowSitWalk), sleep->wake=\(slowSleepWake))")
+
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
 }
