@@ -17,10 +17,12 @@ final class CatRenderer {
     private let semaphore = DispatchSemaphore(value: 2)
     private var slotIndex = 0
 
-    // 复用离屏 SDF 与内轮廓掩码纹理
-    private let texA: MTLTexture
-    private let texB: MTLTexture
-    private let texRim: MTLTexture
+    // 双槽位离屏 SDF 与内轮廓掩码纹理（与 semaphore = 2 严格对应，消除 GPU 并发读写闪烁）
+    private let texSlots = 2
+    private let texA: [MTLTexture]
+    private let texB: [MTLTexture]
+    private let texRim: [MTLTexture]
+    private var texSlotIndex = 0
 
     // 3 槽位共享环形缓冲
     private let maxEllipsoids = SkeletonSolver.maxEllipsoids
@@ -48,18 +50,21 @@ final class CatRenderer {
         let mFace = maxFaceVerts
         let mFront = maxFrontFXVerts
 
-        func makeTex(_ format: MTLPixelFormat) -> MTLTexture {
+        let tSlots = texSlots
+        func makeTexRing(_ format: MTLPixelFormat) -> [MTLTexture] {
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: res, height: res, mipmapped: false)
             td.usage = [.shaderRead, .shaderWrite]
             td.storageMode = .private
-            guard let t = dev.makeTexture(descriptor: td) else {
-                fatalError("无法创建 SDF 离屏纹理")
+            return (0..<tSlots).map { _ in
+                guard let t = dev.makeTexture(descriptor: td) else {
+                    fatalError("无法创建 SDF 离屏纹理")
+                }
+                return t
             }
-            return t
         }
-        self.texA = makeTex(.rgba16Float)
-        self.texB = makeTex(.rgba16Float)
-        self.texRim = makeTex(.r16Float)
+        self.texA = makeTexRing(.rgba16Float)
+        self.texB = makeTexRing(.rgba16Float)
+        self.texRim = makeTexRing(.r16Float)
 
         func makeRing(_ count: Int, _ stride: Int) -> [MTLBuffer] {
             let bytes = max(256, count * stride)
@@ -93,6 +98,11 @@ final class CatRenderer {
     private func encodeAll(_ frame: SolvedCatFrame, to target: MTLTexture, clearColor: MTLClearColor) -> MTLCommandBuffer? {
         let slot = slotIndex
         slotIndex = (slotIndex + 1) % inflightCount
+        let tSlot = texSlotIndex
+        texSlotIndex = (texSlotIndex + 1) % texSlots
+        let curTexA = texA[tSlot]
+        let curTexB = texB[tSlot]
+        let curTexRim = texRim[tSlot]
 
         let elCount = min(frame.ellipsoids.count, maxEllipsoids)
         let segCount = min(frame.segments.count, maxSegments)
@@ -129,8 +139,8 @@ final class CatRenderer {
             let grid = MTLSize(width: res, height: res, depth: 1)
 
             ce.setComputePipelineState(ctx.psoBuildParts)
-            ce.setTexture(texA, index: 0)
-            ce.setTexture(texRim, index: 1)
+            ce.setTexture(curTexA, index: 0)
+            ce.setTexture(curTexRim, index: 1)
             ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             ce.setBuffer(bufEllipsoids[slot], offset: 0, index: 1)
             ce.setBuffer(bufSegments[slot], offset: 0, index: 2)
@@ -138,33 +148,33 @@ final class CatRenderer {
 
             for _ in 0..<2 {
                 ce.setComputePipelineState(ctx.psoBlurH)
-                ce.setTexture(texA, index: 0)
-                ce.setTexture(texB, index: 1)
+                ce.setTexture(curTexA, index: 0)
+                ce.setTexture(curTexB, index: 1)
                 ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
                 ce.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
                 ce.setComputePipelineState(ctx.psoBlurV)
-                ce.setTexture(texB, index: 0)
-                ce.setTexture(texA, index: 1)
+                ce.setTexture(curTexB, index: 0)
+                ce.setTexture(curTexA, index: 1)
                 ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
                 ce.dispatchThreads(grid, threadsPerThreadgroup: tg)
             }
 
             ce.setComputePipelineState(ctx.psoMergeTail)
-            ce.setTexture(texA, index: 0)
-            ce.setTexture(texB, index: 1)
+            ce.setTexture(curTexA, index: 0)
+            ce.setTexture(curTexB, index: 1)
             ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             ce.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
             ce.setComputePipelineState(ctx.psoBlurH)
-            ce.setTexture(texB, index: 0)
-            ce.setTexture(texA, index: 1)
+            ce.setTexture(curTexB, index: 0)
+            ce.setTexture(curTexA, index: 1)
             ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             ce.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
             ce.setComputePipelineState(ctx.psoBlurV)
-            ce.setTexture(texA, index: 0)
-            ce.setTexture(texB, index: 1)
+            ce.setTexture(curTexA, index: 0)
+            ce.setTexture(curTexB, index: 1)
             ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             ce.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
@@ -184,7 +194,7 @@ final class CatRenderer {
             re.setRenderPipelineState(ctx.psoShadow)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentTexture(texB, index: 0)
+            re.setFragmentTexture(curTexB, index: 0)
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // (b) 后景特效（背面黄星、呼噜波纹、背面拍击、点击扩散环）
@@ -192,7 +202,7 @@ final class CatRenderer {
                 re.setRenderPipelineState(ctx.psoVectorFX)
                 re.setVertexBuffer(bufBackFX[slot], offset: 0, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
-                re.setFragmentTexture(texB, index: 0)
+                re.setFragmentTexture(curTexB, index: 0)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: backCount)
             }
 
@@ -200,7 +210,7 @@ final class CatRenderer {
             re.setRenderPipelineState(ctx.psoBody)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentTexture(texB, index: 0)
+            re.setFragmentTexture(curTexB, index: 0)
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // (d) 橘猫条纹（受猫本体 SDF 裁剪）
@@ -208,7 +218,7 @@ final class CatRenderer {
                 re.setRenderPipelineState(ctx.psoVectorFX)
                 re.setVertexBuffer(bufStripes[slot], offset: 0, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
-                re.setFragmentTexture(texB, index: 0)
+                re.setFragmentTexture(curTexB, index: 0)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: stripeCount)
             }
 
@@ -217,7 +227,7 @@ final class CatRenderer {
                 re.setRenderPipelineState(ctx.psoVectorFX)
                 re.setVertexBuffer(bufFaces[slot], offset: 0, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
-                re.setFragmentTexture(texB, index: 0)
+                re.setFragmentTexture(curTexB, index: 0)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: faceCount)
             }
 
@@ -225,8 +235,8 @@ final class CatRenderer {
             re.setRenderPipelineState(ctx.psoRim)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentTexture(texB, index: 0)
-            re.setFragmentTexture(texRim, index: 1)
+            re.setFragmentTexture(curTexB, index: 0)
+            re.setFragmentTexture(curTexRim, index: 1)
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // (g) 前景特效（前面黄星、Z z、爱心、拍击放射线、MEOW! 手绘气泡）
@@ -234,7 +244,7 @@ final class CatRenderer {
                 re.setRenderPipelineState(ctx.psoVectorFX)
                 re.setVertexBuffer(bufFrontFX[slot], offset: 0, index: 0)
                 re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
-                re.setFragmentTexture(texB, index: 0)
+                re.setFragmentTexture(curTexB, index: 0)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: frontCount)
             }
 

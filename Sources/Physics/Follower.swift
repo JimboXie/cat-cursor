@@ -163,7 +163,7 @@ final class Follower {
 
     // 输出状态
     private(set) var catPos: CGPoint = .zero         // 脚底屏幕坐标（Cocoa Y 向上）
-    private(set) var heading: Float = -45 * CatMath.deg // 朝向角（0=+X右，+pi/2=远离，-pi/2=朝前）
+    private(set) var heading: Float = -45 * CatMath.deg // 朝向角（0=+Z屏幕下方, +pi/2=+X右, ±pi=-Z屏幕上方）
     private(set) var state: ClipId = .idle
     private(set) var prevState: ClipId = .idle
     private(set) var clipTime: Float = 0             // 归一化进度
@@ -180,6 +180,7 @@ final class Follower {
 
     // 内部物理
     private var yawVel: Float = 0
+    private var turnSign: Float = 0                  // 转向滞回锁（对齐 app.js `h()`）
     private var desiredHeading: Float = -45 * CatMath.deg
     private var trailPos: CGPoint = .zero
     private var lastMousePos: CGPoint?
@@ -191,7 +192,8 @@ final class Follower {
     private var scrollAccum: Float = 0
     private var rollAccum: Float = 0
 
-    // 过渡混合（五次 smoothstep）
+    // 过渡混合（局部姿态与全局 heading 彻底分离，避免切换动作甩头回抽）
+    private var currentLocalPose: CatPose = CatClips.idle(0)
     private var blendFromPose: CatPose?
     private var blendTimer: Float = 0
     private var blendDuration: Float = 0.14
@@ -217,11 +219,17 @@ final class Follower {
         heading = -45 * CatMath.deg
         desiredHeading = heading
         yawVel = 0
+        turnSign = 0
+        smoothSpeed = 0
+        dashTimer = 0
         state = .idle
         prevState = .idle
         clipTime = 0
         idleDuration = 0
-        currentPose = CatClips.idle(0)
+        currentLocalPose = CatClips.idle(0)
+        var p = currentLocalPose
+        p.root.yaw = CatMath.wrapAngle(p.root.yaw + heading)
+        currentPose = p
         blendFromPose = nil
         shake.reset()
         hitRingWorld.removeAll()
@@ -230,7 +238,7 @@ final class Follower {
 
     private func transition(to next: ClipId, blend: Float = 0.14, startNorm: Float = 0) {
         guard next != state || next == .pawLeft || next == .pawRight || next == .pawBoth || next == .spinFall || next == .purr360 else { return }
-        blendFromPose = currentPose
+        blendFromPose = currentLocalPose
         blendDuration = max(0.05, blend)
         blendTimer = 0
         prevState = state
@@ -380,54 +388,98 @@ final class Follower {
         }
         if dashTimer > 0 { dashTimer = max(0, dashTimer - dt) }
 
+        let sinE = max(0.25, CatMath.sinElev)
+        // 精确地面坐标映射：Cocoa +Y 指向屏幕上 => 3D 地面 -Z（符号取反！）
+        let ptrGx = Float(s.position.x) / effScale
+        let ptrGz = -Float(s.position.y) / (effScale * sinE)
+        var catGx = Float(catPos.x) / effScale
+        var catGz = -Float(catPos.y) / (effScale * sinE)
+
         let leashDx = Float(s.position.x - trailPos.x)
         let leashDy = Float(s.position.y - trailPos.y)
         let leashDist = hypot(leashDx, leashDy)
         let leashMax: Float = 12.0 * effScale
+        let ptrToCatDist = hypot(ptrGx - catGx, ptrGz - catGz)
+
         if leashDist > leashMax {
             trailPos.x = s.position.x - CGFloat(leashDx / leashDist * leashMax)
             trailPos.y = s.position.y - CGFloat(leashDy / leashDist * leashMax)
-            // 朝向（屏幕 Y 向上 -> 地面 Z = -dy / sinElev）
-            desiredHeading = atan2(leashDx, leashDy / max(0.25, CatMath.sinElev))
+            // 仅当指针远离猫中心超过 0.45 * reach 时更新期望朝向，避免猫肚皮下微抖乱转
+            if ptrToCatDist > 0.45 * Self.reach || movePx > 6.0 {
+                let dGx = leashDx / effScale
+                let dGz = -leashDy / (effScale * sinE)
+                desiredHeading = atan2(dGx, dGz)
+            }
         } else if idleDuration > Self.faceAfter && !s.leftHeld && state != .spinFall && state != .purr360 {
-            desiredHeading = sin(desiredHeading) <= 0 ? (-35 * CatMath.deg) : (35 * CatMath.deg)
+            // 静止转正至镜头前微侧 [-1.25,-0.55] 或 [0.55,1.25]（cos > 0 面向玩家）
+            let cur = CatMath.wrapAngle(desiredHeading)
+            let alreadyFacing = (cur >= -1.35 && cur <= -0.5) || (cur >= 0.5 && cur <= 1.35)
+            if !alreadyFacing {
+                desiredHeading = sin(cur) <= 0 ? (-38 * CatMath.deg) : (38 * CatMath.deg)
+            }
         }
 
+        // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随位移（彻底杜绝低帧率发散爆震）
         let locked = (state == .spinFall || state == .purr360)
-        if !locked {
-            var diff = CatMath.wrapAngle(desiredHeading - heading)
-            if abs(diff) > 2.2 && cos(desiredHeading) < 0.4 {
-                diff -= diff > 0 ? CatMath.tau : -CatMath.tau
+        let subSteps = max(1, Int(ceil(dtF / 0.005)))
+        let sdt = dtF / Float(subSteps)
+        let omega: Float = 21.0
+        var totalMoveGround: Float = 0
+
+        for _ in 0..<subSteps {
+            if !locked {
+                var diff = CatMath.wrapAngle(desiredHeading - heading)
+                // 对齐 app.js `h()` 的转向滞回锁，根除 ±180° 边界左右打摆子
+                if abs(diff) > 2.6 && turnSign == 0 {
+                    turnSign = sin(heading) > 0 ? -1.0 : 1.0
+                }
+                let diffSign: Float = diff >= 0 ? 1.0 : -1.0
+                if abs(diff) > 2.4 && turnSign != 0 && diffSign != turnSign {
+                    diff += CatMath.tau * turnSign
+                } else {
+                    turnSign = abs(diff) > 0.6 ? diffSign : 0.0
+                }
+                let acc = omega * omega * diff - 2.0 * omega * yawVel
+                yawVel = CatMath.clamp(yawVel + acc * sdt, -17.0, 17.0)
+                heading = CatMath.wrapAngle(heading + yawVel * sdt)
+            } else {
+                yawVel = 0
+                turnSign = 0
             }
-            let omega: Float = 21.0
-            yawVel = CatMath.clamp(yawVel + (omega * omega * diff - 2.0 * omega * yawVel) * dtF, -17.0, 17.0)
-            heading = CatMath.wrapAngle(heading + yawVel * dtF)
-        } else {
-            yawVel = 0
+
+            // 猫脚底目标位于光标后方 reach 处（地面空间）
+            let goalGx = ptrGx - sin(heading) * Self.reach
+            let goalGz = ptrGz - cos(heading) * Self.reach
+            let ex = goalGx - catGx
+            let ez = goalGz - catGz
+            let err = hypot(ex, ez)
+
+            if !locked || err > 260.0 / effScale {
+                let decay: Float = err > 34.0 ? exp(-sdt / 0.026) : exp(-11.0 * sdt)
+                let maxStep: Float = 34.0
+                let stepDist: Float = min(maxStep, err * (1.0 - decay))
+                if err > 0.01 {
+                    let mx = ex / err * stepDist
+                    let mz = ez / err * stepDist
+                    catGx += mx
+                    catGz += mz
+                    totalMoveGround += hypot(mx, mz)
+                }
+            }
         }
 
-        // 猫脚底追随目标保持在光标后方 `reach` 处
-        let offX = sin(heading) * Self.reach * effScale
-        let offY = cos(heading) * Self.reach * CatMath.sinElev * effScale
-        let goalX = s.position.x - CGFloat(offX)
-        let goalY = s.position.y - CGFloat(offY)
-        let ex = Float(goalX - catPos.x)
-        let ey = Float(goalY - catPos.y)
-        let err = hypot(ex, ey)
+        // 地面坐标写回 Cocoa 屏幕坐标（sy = -gz * effScale * sinE）
+        catPos.x = CGFloat(catGx * effScale)
+        catPos.y = CGFloat(-catGz * effScale * sinE)
 
-        var instSpeed: Float = 0
-        if !locked || err > 260 {
-            let decay = err > 34 ? exp(-dtF / 0.026) : exp(-11.0 * dtF)
-            let stepDist = min(34.0 * effScale, err * (1.0 - decay))
-            if err > 0.01 {
-                let mx = ex / err * stepDist
-                let my = ey / err * stepDist
-                catPos.x += CGFloat(mx)
-                catPos.y += CGFloat(my)
-                instSpeed = hypot(mx, my / max(0.25, CatMath.sinElev)) / dtF
-            }
+        // 静止转正产生的微位移不计入步态速度；鼠标停稳且靠近目标时迅速刹停，彻底消灭原地踏步抽搐
+        let activelyMoving = (movePx >= 1.5 || dashTimer > 0 || s.leftHeld)
+        let instSpeed: Float = activelyMoving ? (totalMoveGround / dtF) : 0.0
+        let speedSmoothK: Float = activelyMoving ? 10.0 : 22.0
+        smoothSpeed += (instSpeed - smoothSpeed) * (1.0 - exp(-speedSmoothK * dtF))
+        if !activelyMoving && smoothSpeed < Self.walkOn {
+            smoothSpeed = 0
         }
-        smoothSpeed += (instSpeed - smoothSpeed) * (1.0 - exp(-10.0 * dtF))
 
         // 状态机主跳转逻辑
         let info = CatClips.info[state]!
@@ -516,14 +568,13 @@ final class Follower {
             }
         }
 
-        // 求值当前 Clip 姿态 + root.yaw + 过渡混合 + 叠加喵叫
-        var pose = CatClips.sample(state, t: clipTime, heading: heading, liftY: isDragging ? 8 : 0)
-        pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
+        // 局部姿态先混合，最后再统一叠加全局 heading（彻底消除动作切换时的甩头回抽）
+        var localPose = CatClips.sample(state, t: clipTime, heading: heading, liftY: isDragging ? 8 : 0)
 
         if let from = blendFromPose {
             blendTimer += dtF
             let u = CatMath.smoothstep(0, blendDuration, blendTimer)
-            pose = CatPose.lerp(from, pose, u)
+            localPose = CatPose.lerp(from, localPose, u)
             if blendTimer >= blendDuration { blendFromPose = nil }
         }
 
@@ -533,10 +584,13 @@ final class Follower {
             if mNorm >= 1.0 {
                 meowTimer = -1
             } else {
-                CatClips.applyMeowOverlay(to: &pose, amount: CatClips.meowAmount(mNorm), loud: meowLoud, timeSec: meowTimer)
+                CatClips.applyMeowOverlay(to: &localPose, amount: CatClips.meowAmount(mNorm), loud: meowLoud, timeSec: meowTimer)
             }
         }
 
+        currentLocalPose = localPose
+        var pose = localPose
+        pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
         currentPose = pose
 
         // 更新点击扩散环（转换到猫脚底局部逻辑坐标）

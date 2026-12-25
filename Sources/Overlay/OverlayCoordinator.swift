@@ -156,9 +156,13 @@ final class OverlayCoordinator: NSObject {
     private func updateWindowOrigin() {
         let sz = panel.frame.size
         let k = sz.width / CGFloat(Self.baseViewHalfLogic * 2.0)
+        let bs = max(1.0, panel.backingScaleFactor)
+        let rawX = follower.catPos.x - sz.width * 0.5
+        let rawY = follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
+        // 对齐物理像素网格，消除窗口半像素抖动
         let origin = CGPoint(
-            x: follower.catPos.x - sz.width * 0.5,
-            y: follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
+            x: (rawX * bs).rounded() / bs,
+            y: (rawY * bs).rounded() / bs
         )
         if origin != panel.frame.origin {
             panel.setFrameOrigin(origin)

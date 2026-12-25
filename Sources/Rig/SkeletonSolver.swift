@@ -677,14 +677,28 @@ final class SkeletonSolver {
         }
         let legBlendA: Float = 0.5 + 4.5 * (1.0 - lieBlend)
 
-        // 8. 统一 SDF 网格映射（默认 160×160 提速 61%，离线导出传 256）
-        let margin: Float = 10.0
-        let span = max(maxX - minX, maxY - minY) + margin * 2.0
-        let cellSize = max(0.45, span / Float(gridRes))
-        let midX = (minX + maxX) * 0.5
-        let midY = (minY + maxY) * 0.5
-        let gridMinX = midX - cellSize * Float(gridRes) * 0.5
-        let gridMinY = midY - cellSize * Float(gridRes) * 0.5
+        // 8. 统一 SDF 网格映射：实时模式锚定固定中心与离散步长档位，彻底消除轮廓亚像素沸腾抖动
+        let gridMinX: Float
+        let gridMinY: Float
+        let cellSize: Float
+        if !highDetail {
+            let maxExtent = max(
+                abs(minX), abs(maxX),
+                abs(minY + 34.0), abs(maxY + 34.0)
+            )
+            let span: Float = (maxExtent + 10.0) > 74.0 ? 196.0 : 152.0
+            cellSize = span / Float(gridRes)
+            gridMinX = -span * 0.5
+            gridMinY = -34.0 - span * 0.5
+        } else {
+            let margin: Float = 10.0
+            let span = max(maxX - minX, maxY - minY) + margin * 2.0
+            cellSize = max(0.45, span / Float(gridRes))
+            let midX = (minX + maxX) * 0.5
+            let midY = (minY + maxY) * 0.5
+            gridMinX = midX - cellSize * Float(gridRes) * 0.5
+            gridMinY = midY - cellSize * Float(gridRes) * 0.5
+        }
 
         // 9. 生成橘猫条纹顶点（裁剪在猫本体 SDF 内）
         if let stripeCol = coat.stripe {

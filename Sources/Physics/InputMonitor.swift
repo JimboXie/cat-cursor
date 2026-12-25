@@ -78,7 +78,9 @@ final class InputMonitor {
 
         let onScroll: (NSEvent) -> Void = { [weak self] ev in
             guard let self else { return }
+            if ev.momentumPhase == .ended || ev.momentumPhase == .cancelled { return }
             let d = Float(ev.scrollingDeltaY != 0 ? ev.scrollingDeltaY : ev.scrollingDeltaX)
+            if !ev.momentumPhase.isEmpty && abs(d) < 2.5 { return }
             self.pendingScroll += ev.hasPreciseScrollingDeltas ? d : d * 12.0
         }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: onScroll) {

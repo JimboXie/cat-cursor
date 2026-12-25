@@ -177,6 +177,53 @@ private func runSelfTest() -> Int32 {
     let hit = yarn.hitByPaw(side: .both, from: CGPoint(x: 400, y: 400), catHeading: 0)
     check(hit && hypot(yarn.velocity.dx, yarn.velocity.dy) > 500, "毛线球双爪拍击命中并赋予冲量")
 
+    // 7. 防鬼畜回归 A：上下方向一致性（鼠标上移 +Y => 猫朝上 cos(heading)<0；下移 -Y => 朝下 cos(heading)>0）
+    let fDir = Follower()
+    fDir.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    for i in 1...15 {
+        fDir.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400, y: 400 + CGFloat(i * 12))), scale: 1.16, hideTyping: false)
+    }
+    let upOk = cos(fDir.heading) < -0.5 && fDir.catPos.y < 400 + 180
+    for i in 1...25 {
+        fDir.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400, y: 580 - CGFloat(i * 14))), scale: 1.16, hideTyping: false)
+    }
+    let downOk = cos(fDir.heading) > 0.5 && fDir.catPos.y > 230
+    check(upOk && downOk, "上下朝向与 3D 地面 Z 轴符号一致 (upOk=\(upOk), downOk=\(downOk))")
+
+    // 8. 防鬼畜回归 B：低帧率 15Hz (dt=0.05s) 大角度 180° 转向无震荡发散
+    let fLow = Follower()
+    fLow.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    var prevStepSign = 0
+    var signFlips = 0
+    var lastH = fLow.heading
+    for i in 1...20 {
+        fLow.step(dt: 0.05, sample: MouseSample(position: CGPoint(x: 400 + CGFloat(min(i, 4) * 30), y: 400 + CGFloat(min(i, 4) * 40))), scale: 1.16, hideTyping: false)
+        let dH = CatMath.wrapAngle(fLow.heading - lastH)
+        lastH = fLow.heading
+        if abs(dH) > 0.03 {
+            let sg = dH > 0 ? 1 : -1
+            if prevStepSign != 0 && sg != prevStepSign { signFlips += 1 }
+            prevStepSign = sg
+        }
+    }
+    check(signFlips <= 1, "低帧率 15Hz 大角度转向平滑无震荡 (符号翻转次数=\(signFlips))")
+
+    // 9. 防鬼畜回归 C：静止转正期间不误触发 walk / run
+    let fStill = Follower()
+    fStill.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    // 先往左上方走一段，然后立刻停下
+    for i in 1...8 {
+        fStill.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400 - CGFloat(i * 10), y: 400 + CGFloat(i * 10))), scale: 1.16, hideTyping: false)
+    }
+    var walkedWhileStill = false
+    for step in 0..<75 { // 1.2s
+        fStill.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 320, y: 480)), scale: 1.16, hideTyping: false)
+        if step > 25 && (fStill.state == .walk || fStill.state == .run) {
+            walkedWhileStill = true
+        }
+    }
+    check(!walkedWhileStill, "鼠标静止后转正不误触发原地 walk/run")
+
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
 }
