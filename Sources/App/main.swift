@@ -338,6 +338,23 @@ private func runSelfTest() -> Int32 {
     Thread.sleep(forTimeInterval: 0.12)
     check(true, "22.05kHz 单声道循环切换与停机清缓存冷重载恢复正常")
 
+    // 17. 眩晕/转圈期间外圈平滑拖行与起身平滑追赶回归（单帧跳变 < 25pt，不再卡住->瞬移 172pt）
+    let fDizzy = Follower()
+    fDizzy.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    fDizzy.triggerDemo(.spinFall, duration: 3.6)
+    var prevCat = fDizzy.catPos
+    var maxJumpPt: CGFloat = 0
+    var dpx: CGFloat = 400
+    for i in 0..<480 { // 4.0s @ 120Hz：前 1.5s 以 400pt/s 拉出 600pt，后 2.5s 覆盖眩晕结束与恢复追回
+        if i < 180 { dpx += CGFloat(400.0 * dt120) }
+        fDizzy.step(dt: dt120, sample: MouseSample(position: CGPoint(x: dpx, y: 400)), scale: 1.16, hideTyping: false)
+        let jp = hypot(fDizzy.catPos.x - prevCat.x, fDizzy.catPos.y - prevCat.y)
+        if jp > maxJumpPt { maxJumpPt = jp }
+        prevCat = fDizzy.catPos
+    }
+    let finalDizzyDist = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
+    check(maxJumpPt < 25.0 && finalDizzyDist < 80.0, "眩晕外圈拖行与恢复无瞬移卡顿 (maxJump=\(String(format: "%.1f", maxJumpPt))pt, finalDist=\(String(format: "%.1f", finalDizzyDist))pt)")
+
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
 }

@@ -209,6 +209,7 @@ final class Follower {
     private var ptrVelGz: Float = 0
     private var smoothSpeed: Float = 0
     private var dashTimer: Double = 0
+    private var unlockCatchupSec: Double = 0
     private var scrollUntil: Double = 0
     private var scrollRate: Float = 0
     private var scrollDir: Float = 1
@@ -250,6 +251,7 @@ final class Follower {
         turnSign = 0
         smoothSpeed = 0
         dashTimer = 0
+        unlockCatchupSec = 0
         state = .idle
         prevState = .idle
         activePaw = nil
@@ -279,6 +281,7 @@ final class Follower {
         ptrVelGx = 0
         ptrVelGz = 0
         dashTimer = 0.15
+        unlockCatchupSec = 0
     }
 
     private func enqueuePaw(_ side: PawSide, at pos: CGPoint) {
@@ -303,6 +306,9 @@ final class Follower {
         blendTimer = 0
         prevState = state
         state = next
+        if (prevState == .spinFall || prevState == .purr360) && next != .spinFall && next != .purr360 {
+            unlockCatchupSec = 0.45
+        }
         if next == .sit || next == .loading || next == .lieDown || next == .sleep || (next == .wake && prevState != .lieDown && prevState != .sleep) {
             restAnchorPos = lastMousePos ?? catPos
         }
@@ -466,6 +472,7 @@ final class Follower {
             dashTimer = 0.3
         }
         if dashTimer > 0 { dashTimer = max(0, dashTimer - dt) }
+        if unlockCatchupSec > 0 { unlockCatchupSec = max(0, unlockCatchupSec - dt) }
 
         let sinE = max(0.25, CatMath.sinElev)
         // 精确地面坐标映射：Cocoa +Y 指向屏幕上 => 3D 地面 -Z（符号取反！）
@@ -549,34 +556,50 @@ final class Follower {
             let dz = ptrGz - catGz
             let dist = hypot(dx, dz)
 
-            if !locked || dist > 260.0 / effScale {
-                if dist > Self.reach {
-                    // 核心修复：towMax=34 是「最大允许落后距离」，而非单步最大步长！
-                    // 鼠标一帧划过 1000px 时，猫咪立刻紧跟推进至距鼠标 reach + 34 以内
-                    let excess = dist - Self.reach
-                    let rem = min(excess * exp(-sdt / 0.026), 34.0)
+            if locked {
+                // 眩晕/转圈期间鼠标在近处时原地演完动作；拉出外圈后沿 leashR 连续平滑拖行，绝不瞬移回 reach
+                let leashR = 220.0 / effScale
+                if dist > leashR {
+                    let excess = dist - leashR
+                    let rem = min(excess * exp(-sdt / 0.06), 45.0)
                     let advance = max(0.0, excess - rem)
                     let mx = (dx / dist) * advance
                     let mz = (dz / dist) * advance
                     catGx += mx
                     catGz += mz
                     totalMoveGround += hypot(mx, mz)
+                }
+            } else if dist > Self.reach {
+                let excess = dist - Self.reach
+                let advance: Float
+                if unlockCatchupSec > 0 {
+                    // 刚从眩晕/转圈恢复时平滑奔跑追回，避免起身瞬间瞬移
+                    advance = min(excess * (1.0 - exp(-sdt / 0.08)), 950.0 * sdt)
                 } else {
-                    // 鼠标在身旁/内侧时柔和对齐到前爪理想位置 (backLag = 0.06)
-                    let goalGx = ptrGx - sin(heading) * Self.reach
-                    let goalGz = ptrGz - cos(heading) * Self.reach
-                    let ex = goalGx - catGx
-                    let ez = goalGz - catGz
-                    let err = hypot(ex, ez)
-                    if err > 0.05 {
-                        let maxBack: Float = 200.0 * sdt
-                        let stepBack = min(err * (1.0 - exp(-sdt / 0.06)), maxBack)
-                        let mx = (ex / err) * stepBack
-                        let mz = (ez / err) * stepBack
-                        catGx += mx
-                        catGz += mz
-                        totalMoveGround += hypot(mx, mz)
-                    }
+                    // 核心修复：towMax=34 是「最大允许落后距离」，而非单步最大步长！
+                    let rem = min(excess * exp(-sdt / 0.026), 34.0)
+                    advance = max(0.0, excess - rem)
+                }
+                let mx = (dx / dist) * advance
+                let mz = (dz / dist) * advance
+                catGx += mx
+                catGz += mz
+                totalMoveGround += hypot(mx, mz)
+            } else {
+                // 鼠标在身旁/内侧时柔和对齐到前爪理想位置 (backLag = 0.06)
+                let goalGx = ptrGx - sin(heading) * Self.reach
+                let goalGz = ptrGz - cos(heading) * Self.reach
+                let ex = goalGx - catGx
+                let ez = goalGz - catGz
+                let err = hypot(ex, ez)
+                if err > 0.05 {
+                    let maxBack: Float = 200.0 * sdt
+                    let stepBack = min(err * (1.0 - exp(-sdt / 0.06)), maxBack)
+                    let mx = (ex / err) * stepBack
+                    let mz = (ez / err) * stepBack
+                    catGx += mx
+                    catGz += mz
+                    totalMoveGround += hypot(mx, mz)
                 }
             }
         }
