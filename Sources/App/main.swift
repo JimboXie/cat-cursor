@@ -152,10 +152,11 @@ private func runSelfTest() -> Int32 {
     f.onHit = { _, _ in hitSeen = true }
     var sample = MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 1)
     f.step(dt: 0.016, sample: sample, scale: 1.16, hideTyping: true)
-    check(f.state == .pawLeft, "左键点击触发 pawLeft（实际: \(f.state)）")
+    check(f.effectiveState == .pawLeft, "左键点击立即触发 pawLeft 叠加层（实际: \(f.effectiveState)）")
     sample.leftClicks = 0
-    for _ in 0..<30 { f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true) }
-    check(hitSeen, "pawLeft 到达 0.4 归一化时刻触发 hit 回调")
+    for _ in 0..<6 { f.step(dt: 0.016, sample: sample, scale: 1.16, hideTyping: true) } // ~96ms 内落爪
+    check(hitSeen, "左键点击 100ms 内即触发 hit 落爪回调")
+    for _ in 0..<25 { f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true) }
 
     // 静止推进 4 秒检查入睡
     var sawSit = false, sawLie = false, sawSleep = false
@@ -238,6 +239,24 @@ private func runSelfTest() -> Int32 {
         if d > worstDist { worstDist = d }
     }
     check(worstDist <= maxAllowedSnap, "高速甩鼠标紧跟不掉队 (最大距离=\(Int(worstDist))pt <= \(Int(maxAllowedSnap))pt)")
+
+    // 11. 边走边拍爪不中断 walk 主步态
+    let fWalkPaw = Follower()
+    fWalkPaw.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    for i in 1...6 {
+        fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400 + CGFloat(i * 15), y: 400)), scale: 1.16, hideTyping: false)
+    }
+    let gaitBefore = fWalkPaw.state
+    fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 505, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
+    check((gaitBefore == .walk || gaitBefore == .run) && fWalkPaw.state == gaitBefore && fWalkPaw.effectiveState == .pawLeft, "边走边点击叠加拍爪不打断步态 (gait=\(fWalkPaw.state), eff=\(fWalkPaw.effectiveState))")
+
+    // 12. 异构 DPI 接缝偏移 Shader 补偿验证（窗口被左钳 -100pt 时猫脚底 NDC 误差 < 0.5pt）
+    let winW: CGFloat = 280
+    let shiftX: CGFloat = -100
+    let vs = OverlayCoordinator.compensatedViewScale(windowWidth: winW, shrinkFactor: 1.0, clampedShiftPt: CGPoint(x: shiftX, y: 0))
+    let ndcX = -vs.z / vs.x // logicPos.x = 0 对应的 NDC X
+    let footOffsetFromCenterPt = CGFloat(ndcX) * (winW * 0.5)
+    check(abs(footOffsetFromCenterPt - (-shiftX)) < 0.5, "异构 DPI 接缝 Shader 补偿精确零脱离 (偏差=\(abs(footOffsetFromCenterPt - (-shiftX)))pt)")
 
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0

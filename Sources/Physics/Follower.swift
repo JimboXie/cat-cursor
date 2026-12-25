@@ -161,11 +161,21 @@ final class Follower {
     static let runWakePx: Float = 26.0
     static let cooldownSec: Double = 1.2
 
+    /// 独立高响应拍爪叠加层（对齐原网页 `T()`：零延迟起跳 + 边走边拍不打断步态 + 支持连点接力）
+    struct PawStrike {
+        var side: PawSide
+        var t: Float
+        var hitFired: Bool
+        var chained: Bool
+        var moveWeight: Float
+    }
+
     // 输出状态
     private(set) var catPos: CGPoint = .zero         // 脚底屏幕坐标（Cocoa Y 向上）
     private(set) var heading: Float = -45 * CatMath.deg // 朝向角（0=+Z屏幕下方, +pi/2=+X右, ±pi=-Z屏幕上方）
     private(set) var state: ClipId = .idle
     private(set) var prevState: ClipId = .idle
+    private(set) var activePaw: PawStrike?
     private(set) var clipTime: Float = 0             // 归一化进度
     private(set) var currentPose: CatPose = CatClips.idle(0)
     private(set) var idleDuration: Double = 0
@@ -173,6 +183,14 @@ final class Follower {
     private(set) var typingHidden: Bool = false
     private(set) var typingAlpha: Float = 1.0
     private(set) var hitRings: [HitRingEffect] = []
+
+    /// 对外显示的有效状态（叠加拍爪优先展示，但不覆盖内部 walk/run 主步态）
+    var effectiveState: ClipId {
+        if let paw = activePaw {
+            return paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
+        }
+        return state
+    }
 
     var onHit: ((PawSide, CGPoint) -> Void)?
     var onMeow: ((Float) -> Void)?
@@ -200,8 +218,8 @@ final class Follower {
     private var blendTimer: Float = 0
     private var blendDuration: Float = 0.14
 
-    // 点击/拖拽/摇晃/喵叫叠加
-    private var hitFired = false
+    // 点击队列/拖拽/摇晃/喵叫叠加
+    private var pawQueue: [PawSide] = []
     private var leftDownTime: Double = -1
     private var leftDownPos: CGPoint = .zero
     private var isDragging = false
@@ -228,6 +246,8 @@ final class Follower {
         dashTimer = 0
         state = .idle
         prevState = .idle
+        activePaw = nil
+        pawQueue.removeAll()
         clipTime = 0
         idleDuration = 0
         currentLocalPose = CatClips.idle(0)
@@ -254,15 +274,29 @@ final class Follower {
         dashTimer = 0.15
     }
 
+    private func enqueuePaw(_ side: PawSide, at pos: CGPoint) {
+        hitRingWorld.append((pos, 0))
+        // 休眠/端坐/加载态点击时立即起身回到 idle 并同步拍爪，绝不拖泥带水
+        if state == .sleep || state == .lieDown || state == .sit || state == .loading {
+            transition(to: .idle, blend: 0.08)
+        }
+        if activePaw == nil {
+            // 直接从 t=0.14 起跳，跳过最初几乎静止的预备死区
+            let mv: Float = (state == .walk || state == .run) ? 1.0 : 0.0
+            activePaw = PawStrike(side: side, t: 0.14, hitFired: false, chained: false, moveWeight: mv)
+        } else if pawQueue.count < 2 {
+            pawQueue.append(side)
+        }
+    }
+
     private func transition(to next: ClipId, blend: Float = 0.14, startNorm: Float = 0) {
-        guard next != state || next == .pawLeft || next == .pawRight || next == .pawBoth || next == .spinFall || next == .purr360 else { return }
+        guard next != state || next == .spinFall || next == .purr360 else { return }
         blendFromPose = currentLocalPose
         blendDuration = max(0.05, blend)
         blendTimer = 0
         prevState = state
         state = next
         clipTime = startNorm
-        hitFired = false
         if next == .roll { rollAccum = 0 }
         onStateChange?(next, prevState)
     }
@@ -376,20 +410,21 @@ final class Follower {
             isDragging = false
         }
 
-        // 点击触发拍击（左/右/中键）
+        // 点击触发独立高响应拍爪叠加层（不中断 walk/run，支持连点队列接力）
         let anyClick = (s.leftClicks + s.rightClicks + s.otherClicks) > 0
-        if s.otherClicks > 0 && state != .spinFall {
-            idleDuration = 0
-            hitRingWorld.append((s.position, 0))
-            transition(to: .pawBoth, blend: 0.08)
-        } else if s.rightClicks > 0 && state != .spinFall {
-            idleDuration = 0
-            hitRingWorld.append((s.position, 0))
-            transition(to: .pawRight, blend: 0.08)
-        } else if s.leftClicks > 0 && state != .spinFall {
-            idleDuration = 0
-            hitRingWorld.append((s.position, 0))
-            transition(to: .pawLeft, blend: 0.08)
+        if state != .spinFall {
+            if s.otherClicks > 0 {
+                idleDuration = 0
+                enqueuePaw(.both, at: s.position)
+            }
+            if s.rightClicks > 0 {
+                idleDuration = 0
+                enqueuePaw(.right, at: s.position)
+            }
+            if s.leftClicks > 0 {
+                idleDuration = 0
+                enqueuePaw(.left, at: s.position)
+            }
         }
 
         // 更新闲置时间
@@ -552,16 +587,6 @@ final class Follower {
             if clipTime >= 1.0 {
                 transition(to: .idle, blend: 0.14)
             }
-        } else if state == .pawLeft || state == .pawRight || state == .pawBoth {
-            clipTime += dtF / info.duration
-            if !hitFired && clipTime >= CatClips.pawHit {
-                hitFired = true
-                let side: PawSide = state == .pawLeft ? .left : (state == .pawRight ? .right : .both)
-                onHit?(side, s.position)
-            }
-            if clipTime >= 1.0 {
-                transition(to: isDragging ? .stretch : .idle, blend: 0.12)
-            }
         } else if state == .wake {
             let fast = movePx > Self.runWakePx
             clipTime += dtF / (fast ? 0.26 / CatClips.riseAt : info.duration)
@@ -620,7 +645,7 @@ final class Follower {
             }
         }
 
-        // 局部姿态先混合，最后再统一叠加全局 heading（彻底消除动作切换时的甩头回抽）
+        // 局部姿态先混合，再叠加独立拍爪层与喵叫，最后统一叠加全局 heading
         var localPose = CatClips.sample(state, t: clipTime, heading: heading, liftY: isDragging ? 8 : 0)
 
         if let from = blendFromPose {
@@ -628,6 +653,78 @@ final class Follower {
             let u = CatMath.smoothstep(0, blendDuration, blendTimer)
             localPose = CatPose.lerp(from, localPose, u)
             if blendTimer >= blendDuration { blendFromPose = nil }
+        }
+
+        // 独立高响应拍爪叠加（严格参考 app.js `T(t, Q)`，加速 1.35x/连点 1.7x，边跑边拍不中断腿部步态）
+        if var paw = activePaw {
+            let clipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
+            let pInfo = CatClips.info[clipId]!
+            let hasQueued = !pawQueue.isEmpty
+            let baseMul: Float = hasQueued ? 1.7 : 1.35
+            let rateMul: Float = paw.t < CatClips.pawHit ? baseMul : baseMul * 1.15
+            paw.t += (dtF / pInfo.duration) * rateMul
+
+            if !paw.hitFired && paw.t >= CatClips.pawHit {
+                paw.hitFired = true
+                onHit?(paw.side, s.position)
+            }
+            if hasQueued && paw.hitFired && paw.t > CatClips.pawHit + 0.06 {
+                let nextSide = pawQueue.removeFirst()
+                let mv: Float = (state == .walk || state == .run) ? 1.0 : 0.0
+                paw = PawStrike(side: nextSide, t: 0.14, hitFired: false, chained: true, moveWeight: mv)
+            }
+
+            if paw.t >= 1.0 || state == .spinFall {
+                activePaw = nil
+            } else {
+                let uPose = CatClips.sample(clipId, t: paw.t, heading: heading)
+                let dPose = CatClips.sample(clipId, t: 0.0, heading: heading)
+                let movingTarget: Float = (state == .walk || state == .run) ? 1.0 : 0.0
+                paw.moveWeight += (movingTarget - paw.moveWeight) * (1.0 - exp(-dtF / 0.05))
+                let v = paw.moveWeight
+                let n = (paw.chained ? 1.0 : CatMath.smoothstep(0.14, 0.22, paw.t)) * (1.0 - CatMath.smoothstep(0.76, 1.0, paw.t))
+
+                // 拍击前爪直接覆盖，确保点击后抬爪/落爪利落醒目
+                if paw.side == .left || paw.side == .both {
+                    localPose.legFL.x = CatMath.lerp(localPose.legFL.x, uPose.legFL.x, n)
+                    localPose.legFL.y = CatMath.lerp(localPose.legFL.y, uPose.legFL.y, n)
+                    localPose.legFL.z = CatMath.lerp(localPose.legFL.z, uPose.legFL.z, n)
+                    localPose.legFL.curl = CatMath.lerp(localPose.legFL.curl, uPose.legFL.curl, n)
+                }
+                if paw.side == .right || paw.side == .both {
+                    localPose.legFR.x = CatMath.lerp(localPose.legFR.x, uPose.legFR.x, n)
+                    localPose.legFR.y = CatMath.lerp(localPose.legFR.y, uPose.legFR.y, n)
+                    localPose.legFR.z = CatMath.lerp(localPose.legFR.z, uPose.legFR.z, n)
+                    localPose.legFR.curl = CatMath.lerp(localPose.legFR.curl, uPose.legFR.curl, n)
+                }
+                // 其余部位增量叠加（跑动时降低躯干/后腿干扰）
+                let chestW: Float = 1.0 - 0.3 * v
+                let pelvisW: Float = 1.0 - 0.55 * v
+                let headW: Float = 1.0 - 0.15 * v
+                let legW: Float = 1.0 - v
+                localPose.chest.x += (uPose.chest.x - dPose.chest.x) * chestW
+                localPose.chest.y += (uPose.chest.y - dPose.chest.y) * chestW
+                localPose.chest.z += (uPose.chest.z - dPose.chest.z) * chestW
+                localPose.chest.roll += (uPose.chest.roll - dPose.chest.roll) * chestW
+                localPose.pelvis.y += (uPose.pelvis.y - dPose.pelvis.y) * pelvisW
+                localPose.pelvis.z += (uPose.pelvis.z - dPose.pelvis.z) * pelvisW
+                localPose.head.x += (uPose.head.x - dPose.head.x) * headW
+                localPose.head.y += (uPose.head.y - dPose.head.y) * headW
+                localPose.head.z += (uPose.head.z - dPose.head.z) * headW
+                localPose.head.pitch += (uPose.head.pitch - dPose.head.pitch) * headW
+                localPose.head.roll += (uPose.head.roll - dPose.head.roll) * headW
+                localPose.earL.pitch += (uPose.earL.pitch - dPose.earL.pitch) * headW
+                localPose.earR.pitch += (uPose.earR.pitch - dPose.earR.pitch) * headW
+                localPose.earL.splay += (uPose.earL.splay - dPose.earL.splay) * headW
+                localPose.earR.splay += (uPose.earR.splay - dPose.earR.splay) * headW
+                localPose.legBL.z += (uPose.legBL.z - dPose.legBL.z) * legW
+                localPose.legBR.z += (uPose.legBR.z - dPose.legBR.z) * legW
+                localPose.tail.lift += (uPose.tail.lift - dPose.tail.lift) * headW
+                localPose.tail.side += (uPose.tail.side - dPose.tail.side) * headW
+                localPose.fx.impactL = max(localPose.fx.impactL, uPose.fx.impactL)
+                localPose.fx.impactR = max(localPose.fx.impactR, uPose.fx.impactR)
+                activePaw = paw
+            }
         }
 
         if meowTimer >= 0 {
