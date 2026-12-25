@@ -35,6 +35,7 @@ final class YarnPanel {
             w.hidesOnDeactivate = false
             w.isReleasedWhenClosed = false
             w.animationBehavior = .none
+            w.sharingType = .none
             w.level = NSWindow.Level(rawValue: 2000)
             w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
 

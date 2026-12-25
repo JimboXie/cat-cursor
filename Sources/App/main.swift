@@ -224,6 +224,21 @@ private func runSelfTest() -> Int32 {
     }
     check(!walkedWhileStill, "鼠标静止后转正不误触发原地 walk/run")
 
+    // 10. 跟手度回归：鼠标 1 帧瞬移 800px + 高速连续滑行 1200px，猫始终紧跟在 reach + 40 内
+    let fFast = Follower()
+    fFast.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+    fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 1200, y: 400)), scale: 1.16, hideTyping: false)
+    let snapDist = Float(hypot(1200 - fFast.catPos.x, 400 - fFast.catPos.y))
+    let maxAllowedSnap: Float = (Follower.reach + 40.0) * 1.16
+    var worstDist = snapDist
+    for i in 1...10 {
+        let px = CGFloat(1200 + i * 120)
+        fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+        let d = Float(hypot(px - fFast.catPos.x, 400 - fFast.catPos.y))
+        if d > worstDist { worstDist = d }
+    }
+    check(worstDist <= maxAllowedSnap, "高速甩鼠标紧跟不掉队 (最大距离=\(Int(worstDist))pt <= \(Int(maxAllowedSnap))pt)")
+
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
 }

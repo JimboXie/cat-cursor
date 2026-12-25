@@ -14,11 +14,11 @@ final class CatRenderer {
     static let liveGridRes = 160
     private let gridRes = liveGridRes
     private let inflightCount = 3
-    private let semaphore = DispatchSemaphore(value: 2)
+    private let semaphore = DispatchSemaphore(value: 3)
     private var slotIndex = 0
 
-    // 双槽位离屏 SDF 与内轮廓掩码纹理（与 semaphore = 2 严格对应，消除 GPU 并发读写闪烁）
-    private let texSlots = 2
+    // 3 槽位离屏 SDF 与内轮廓掩码纹理（与 semaphore = 3 和 maximumDrawableCount = 3 严格 1:1 匹配）
+    private let texSlots = 3
     private let texA: [MTLTexture]
     private let texB: [MTLTexture]
     private let texRim: [MTLTexture]

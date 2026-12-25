@@ -1,6 +1,7 @@
 import AppKit
 import CoreAudio
 import CoreGraphics
+import os
 
 /// 单帧零权限输入快照
 struct MouseSample {
@@ -18,7 +19,7 @@ struct MouseSample {
     var menuOpen = false
 }
 
-/// CoreAudio 读取默认输出设备主音量（免权限）
+/// CoreAudio 读取默认输出设备主音量（免权限，仅在后台 utility 队列调用）
 enum SystemVolumeReader {
     static func read() -> Float? {
         var dev = AudioDeviceID(0)
@@ -51,7 +52,7 @@ enum SystemVolumeReader {
     }
 }
 
-/// 零权限全局输入监控（彻底摒弃 CGEventTap，无需辅助功能/输入监控/录屏权限）
+/// 零权限全局输入监控（彻底摒弃 CGEventTap；将 WindowServer / CoreAudio IPC 移至后台队列，主线程零阻塞）
 final class InputMonitor {
     private var prevMouseCounts: [UInt32] = [0, 0, 0]
     private var prevKeyCount: UInt32 = 0
@@ -59,11 +60,14 @@ final class InputMonitor {
     private var monitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
 
-    private var lastVolume: Float?
-    private var pendingVolumeEvent: Float?
+    private let pollQueue = DispatchQueue(label: "catcursor.slowpoll", qos: .utility)
+    private var pollTimer: DispatchSourceTimer?
+    private var stateLock = os_unfair_lock()
+    private var sharedLastVolume: Float?
+    private var sharedPendingVolume: Float?
+    private var sharedMenuOpen = false
+
     private var busyUntil: CFTimeInterval = 0
-    private var menuOpen = false
-    private var slowAccum: Double = 0
     private var started = false
 
     func start() {
@@ -71,10 +75,20 @@ final class InputMonitor {
         started = true
         prevMouseCounts = readMouseCounts()
         prevKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
-        lastVolume = SystemVolumeReader.read()
         pendingScroll = 0
-        pendingVolumeEvent = nil
-        slowAccum = 0
+
+        os_unfair_lock_lock(&stateLock)
+        sharedPendingVolume = nil
+        sharedMenuOpen = false
+        os_unfair_lock_unlock(&stateLock)
+
+        let timer = DispatchSource.makeTimerSource(queue: pollQueue)
+        timer.schedule(deadline: .now() + 0.05, repeating: 0.35)
+        timer.setEventHandler { [weak self] in
+            self?.backgroundSlowPoll()
+        }
+        timer.resume()
+        pollTimer = timer
 
         let onScroll: (NSEvent) -> Void = { [weak self] ev in
             guard let self else { return }
@@ -106,6 +120,8 @@ final class InputMonitor {
     func stop() {
         guard started else { return }
         started = false
+        pollTimer?.cancel()
+        pollTimer = nil
         for m in monitors { NSEvent.removeMonitor(m) }
         monitors.removeAll()
         for o in observers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
@@ -120,25 +136,24 @@ final class InputMonitor {
         ]
     }
 
-    private func slowPoll() {
-        if let v = SystemVolumeReader.read() {
-            if let old = lastVolume, abs(old - v) > 0.004 {
-                pendingVolumeEvent = v
-            }
-            lastVolume = v
-        }
+    private func backgroundSlowPoll() {
+        let vol = SystemVolumeReader.read()
+        var isMenu = false
         if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-            menuOpen = list.contains { ($0[kCGWindowLayer as String] as? Int) == 101 }
+            isMenu = list.contains { ($0[kCGWindowLayer as String] as? Int) == 101 }
         }
+        os_unfair_lock_lock(&stateLock)
+        if let v = vol {
+            if let old = sharedLastVolume, abs(old - v) > 0.004 {
+                sharedPendingVolume = v
+            }
+            sharedLastVolume = v
+        }
+        sharedMenuOpen = isMenu
+        os_unfair_lock_unlock(&stateLock)
     }
 
     func sample(dt: Double) -> MouseSample {
-        slowAccum += dt
-        if slowAccum >= 0.2 {
-            slowAccum = 0
-            slowPoll()
-        }
-
         var s = MouseSample()
         s.position = NSEvent.mouseLocation
         let buttons = NSEvent.pressedMouseButtons
@@ -159,10 +174,13 @@ final class InputMonitor {
         s.scrollDelta = pendingScroll
         pendingScroll = 0
 
-        s.volumeChanged = pendingVolumeEvent
-        pendingVolumeEvent = nil
+        os_unfair_lock_lock(&stateLock)
+        s.volumeChanged = sharedPendingVolume
+        sharedPendingVolume = nil
+        s.menuOpen = sharedMenuOpen
+        os_unfair_lock_unlock(&stateLock)
+
         s.systemBusy = CACurrentMediaTime() < busyUntil
-        s.menuOpen = menuOpen
         return s
     }
 }

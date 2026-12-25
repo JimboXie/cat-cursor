@@ -184,6 +184,8 @@ final class Follower {
     private var desiredHeading: Float = -45 * CatMath.deg
     private var trailPos: CGPoint = .zero
     private var lastMousePos: CGPoint?
+    private var ptrVelGx: Float = 0
+    private var ptrVelGz: Float = 0
     private var smoothSpeed: Float = 0
     private var dashTimer: Double = 0
     private var scrollUntil: Double = 0
@@ -216,6 +218,8 @@ final class Follower {
         catPos = CGPoint(x: pointer.x + 48 * k, y: pointer.y - 20 * k)
         trailPos = pointer
         lastMousePos = pointer
+        ptrVelGx = 0
+        ptrVelGz = 0
         heading = -45 * CatMath.deg
         desiredHeading = heading
         yawVel = 0
@@ -234,6 +238,20 @@ final class Follower {
         shake.reset()
         hitRingWorld.removeAll()
         hitRings.removeAll()
+    }
+
+    /// 跨显示器切换时立即把猫咪牵引到新屏指针后方 reach 处，避免旧屏拖尾残影
+    func jumpToScreenBoundary(pointer: CGPoint, scale: Float) {
+        let eff = max(0.5, scale * shrinkFactor)
+        let sinE = max(0.25, CatMath.sinElev)
+        let dx = sin(heading) * Self.reach * eff
+        let dy = -cos(heading) * Self.reach * sinE * eff
+        catPos = CGPoint(x: pointer.x - CGFloat(dx), y: pointer.y - CGFloat(dy))
+        trailPos = pointer
+        lastMousePos = pointer
+        ptrVelGx = 0
+        ptrVelGz = 0
+        dashTimer = 0.15
     }
 
     private func transition(to next: ClipId, blend: Float = 0.14, startNorm: Float = 0) {
@@ -395,20 +413,40 @@ final class Follower {
         var catGx = Float(catPos.x) / effScale
         var catGz = -Float(catPos.y) / (effScale * sinE)
 
+        // 平滑估计指针地面速度，用于拐弯速度前瞻（lead）
+        let instPtrVx = (mdx / effScale) / dtF
+        let instPtrVz = (-mdy / (effScale * sinE)) / dtF
+        let vAlpha = 1.0 - exp(-18.0 * dtF)
+        ptrVelGx += (instPtrVx - ptrVelGx) * vAlpha
+        ptrVelGz += (instPtrVz - ptrVelGz) * vAlpha
+        let ptrSpd = hypot(ptrVelGx, ptrVelGz * pow(sinE, 0.62))
+
         let leashDx = Float(s.position.x - trailPos.x)
         let leashDy = Float(s.position.y - trailPos.y)
         let leashDist = hypot(leashDx, leashDy)
         let leashMax: Float = 12.0 * effScale
-        let ptrToCatDist = hypot(ptrGx - catGx, ptrGz - catGz)
 
-        if leashDist > leashMax {
-            trailPos.x = s.position.x - CGFloat(leashDx / leashDist * leashMax)
-            trailPos.y = s.position.y - CGFloat(leashDy / leashDist * leashMax)
-            // 仅当指针远离猫中心超过 0.45 * reach 时更新期望朝向，避免猫肚皮下微抖乱转
-            if ptrToCatDist > 0.45 * Self.reach || movePx > 6.0 {
-                let dGx = leashDx / effScale
-                let dGz = -leashDy / (effScale * sinE)
-                desiredHeading = atan2(dGx, dGz)
+        // 速度前瞻偏移（对齐 app.js `lead: [0.045, 0.115]`，上限 1.6 * reach）
+        let leadT = CatMath.lerp(0.045, 0.115, CatMath.smoothstep(150.0, 420.0, ptrSpd))
+        var leadX = ptrVelGx * leadT
+        var leadZ = ptrVelGz * leadT
+        let leadLen = hypot(leadX, leadZ)
+        let leadCap = 1.6 * Self.reach
+        if leadLen > leadCap {
+            leadX *= leadCap / leadLen
+            leadZ *= leadCap / leadLen
+        }
+        let aimDx = (ptrGx - catGx) + leadX
+        let aimDz = (ptrGz - catGz) + leadZ
+        let aimDist = hypot(aimDx, aimDz)
+
+        if leashDist > leashMax || (movePx >= 1.5 && aimDist > 0.45 * Self.reach) {
+            if leashDist > leashMax {
+                trailPos.x = s.position.x - CGFloat(leashDx / leashDist * leashMax)
+                trailPos.y = s.position.y - CGFloat(leashDy / leashDist * leashMax)
+            }
+            if aimDist > CatMath.lerp(0.45, 0.2, CatMath.smoothstep(150.0, 420.0, ptrSpd)) * Self.reach {
+                desiredHeading = atan2(aimDx, aimDz)
             }
         } else if idleDuration > Self.faceAfter && !s.leftHeld && state != .spinFall && state != .purr360 {
             // 静止转正至镜头前微侧 [-1.25,-0.55] 或 [0.55,1.25]（cos > 0 面向玩家）
@@ -419,7 +457,7 @@ final class Follower {
             }
         }
 
-        // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随位移（彻底杜绝低帧率发散爆震）
+        // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随拉拽（严格对齐 app.js `tow=0.026, towMax=34`）
         let locked = (state == .spinFall || state == .purr360)
         let subSteps = max(1, Int(ceil(dtF / 0.005)))
         let sdt = dtF / Float(subSteps)
@@ -429,7 +467,6 @@ final class Follower {
         for _ in 0..<subSteps {
             if !locked {
                 var diff = CatMath.wrapAngle(desiredHeading - heading)
-                // 对齐 app.js `h()` 的转向滞回锁，根除 ±180° 边界左右打摆子
                 if abs(diff) > 2.6 && turnSign == 0 {
                     turnSign = sin(heading) > 0 ? -1.0 : 1.0
                 }
@@ -447,23 +484,38 @@ final class Follower {
                 turnSign = 0
             }
 
-            // 猫脚底目标位于光标后方 reach 处（地面空间）
-            let goalGx = ptrGx - sin(heading) * Self.reach
-            let goalGz = ptrGz - cos(heading) * Self.reach
-            let ex = goalGx - catGx
-            let ez = goalGz - catGz
-            let err = hypot(ex, ez)
+            let dx = ptrGx - catGx
+            let dz = ptrGz - catGz
+            let dist = hypot(dx, dz)
 
-            if !locked || err > 260.0 / effScale {
-                let decay: Float = err > 34.0 ? exp(-sdt / 0.026) : exp(-11.0 * sdt)
-                let maxStep: Float = 34.0
-                let stepDist: Float = min(maxStep, err * (1.0 - decay))
-                if err > 0.01 {
-                    let mx = ex / err * stepDist
-                    let mz = ez / err * stepDist
+            if !locked || dist > 260.0 / effScale {
+                if dist > Self.reach {
+                    // 核心修复：towMax=34 是「最大允许落后距离」，而非单步最大步长！
+                    // 鼠标一帧划过 1000px 时，猫咪立刻紧跟推进至距鼠标 reach + 34 以内
+                    let excess = dist - Self.reach
+                    let rem = min(excess * exp(-sdt / 0.026), 34.0)
+                    let advance = max(0.0, excess - rem)
+                    let mx = (dx / dist) * advance
+                    let mz = (dz / dist) * advance
                     catGx += mx
                     catGz += mz
                     totalMoveGround += hypot(mx, mz)
+                } else {
+                    // 鼠标在身旁/内侧时柔和对齐到前爪理想位置 (backLag = 0.06)
+                    let goalGx = ptrGx - sin(heading) * Self.reach
+                    let goalGz = ptrGz - cos(heading) * Self.reach
+                    let ex = goalGx - catGx
+                    let ez = goalGz - catGz
+                    let err = hypot(ex, ez)
+                    if err > 0.05 {
+                        let maxBack: Float = 200.0 * sdt
+                        let stepBack = min(err * (1.0 - exp(-sdt / 0.06)), maxBack)
+                        let mx = (ex / err) * stepBack
+                        let mz = (ez / err) * stepBack
+                        catGx += mx
+                        catGz += mz
+                        totalMoveGround += hypot(mx, mz)
+                    }
                 }
             }
         }

@@ -1,7 +1,8 @@
 import AppKit
 import QuartzCore
 
-/// 浮窗总调度器：串联零权限输入 -> 16 动作 Follower -> Metal SDF/FX -> 私有光标隐藏 -> 毛线球 -> 音效 + 锁屏停帧
+/// 浮窗总调度器：串联零权限输入 -> 16 动作 Follower -> Metal SDF/FX -> 私有光标隐藏 -> 毛线球 -> 音效
+/// 核心修复：单屏归属干净迁移（Single-Display Migration），彻底消灭异构 DPI 双屏（2x/1x）残影分身
 final class OverlayCoordinator: NSObject {
     static let baseWindowSize: CGFloat = 280.0
     static let baseViewHalfLogic: Float = 112.0
@@ -16,6 +17,7 @@ final class OverlayCoordinator: NSObject {
     private let solver = SkeletonSolver()
     private let solvedFrame = SolvedCatFrame()
 
+    private var activeScreen: NSScreen?
     private var displayLink: CADisplayLink?
     private var lastTime: CFTimeInterval = 0
     private var currentHz: Float = 60
@@ -44,19 +46,30 @@ final class OverlayCoordinator: NSObject {
         }
     }
 
+    private func screenContaining(_ point: CGPoint) -> NSScreen? {
+        let screens = NSScreen.screens
+        if let hit = screens.first(where: { $0.frame.contains(point) }) { return hit }
+        return activeScreen ?? NSScreen.main ?? screens.first
+    }
+
     func start() {
         guard !running else { return }
         running = true
         lastTime = 0
         let prefs = Preferences.shared
-        follower.reset(at: NSEvent.mouseLocation, scale: prefs.scale)
+        let ptr = NSEvent.mouseLocation
+        activeScreen = screenContaining(ptr)
+        let scale = activeScreen?.backingScaleFactor ?? 2.0
+
+        follower.reset(at: ptr, scale: prefs.scale)
         inputMonitor.start()
-        updateWindowSizeIfNeeded()
-        updateWindowOrigin()
+        updateWindowSizeIfNeeded(explicitScale: scale)
+        updateWindowOrigin(screen: activeScreen)
+        renderCurrentFrame(prefs: prefs)
         panel.orderFrontRegardless()
         registerObservers()
         if !screenLocked {
-            rebuildDisplayLink()
+            rebuildDisplayLink(for: activeScreen)
         }
     }
 
@@ -73,12 +86,14 @@ final class OverlayCoordinator: NSObject {
         observers.removeAll()
         for o in distObservers { DistributedNotificationCenter.default.removeObserver(o) }
         distObservers.removeAll()
+        activeScreen = nil
         panel.orderOut(nil)
     }
 
     func refreshScale() {
-        updateWindowSizeIfNeeded()
-        updateWindowOrigin()
+        let scale = activeScreen?.backingScaleFactor ?? 2.0
+        updateWindowSizeIfNeeded(explicitScale: scale)
+        updateWindowOrigin(screen: activeScreen)
     }
 
     func triggerDemo(_ clip: ClipId) {
@@ -91,26 +106,26 @@ final class OverlayCoordinator: NSObject {
         yarnPanel.toggle(at: NSEvent.mouseLocation, scale: Preferences.shared.scale)
     }
 
-    private func updateWindowSizeIfNeeded() {
+    private func updateWindowSizeIfNeeded(explicitScale: CGFloat) {
         let s = CGFloat(Preferences.shared.scale / 1.16)
         let side = (Self.baseWindowSize * max(0.85, s)).rounded(.up)
         let sz = CGSize(width: side, height: side)
         if panel.frame.size != sz {
             panel.setContentSize(sz)
             panel.metalView.frame = CGRect(origin: .zero, size: sz)
-            panel.metalView.syncBackingScale()
         }
+        panel.metalView.syncBackingScale(explicitScale: explicitScale)
     }
 
     private func registerObservers() {
         let nc = NotificationCenter.default
-        observers.append(nc.addObserver(forName: NSWindow.didChangeBackingPropertiesNotification, object: panel, queue: .main) { [weak self] _ in
-            self?.panel.metalView.syncBackingScale()
-        })
-        observers.append(nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: panel, queue: .main) { [weak self] _ in
+        // 仅监听锁屏/休眠与显示器热插拔；跨屏迁移动态统一由 onFrame 的单屏归属迁移完成，杜绝 didChangeScreen 重入风暴
+        observers.append(nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.running, !self.screenLocked else { return }
-            self.panel.metalView.syncBackingScale()
-            self.rebuildDisplayLink()
+            self.activeScreen = self.screenContaining(NSEvent.mouseLocation)
+            if let scr = self.activeScreen {
+                self.migrate(to: scr, pointer: NSEvent.mouseLocation, prefs: Preferences.shared)
+            }
         })
 
         let ws = NSWorkspace.shared.notificationCenter
@@ -139,27 +154,53 @@ final class OverlayCoordinator: NSObject {
             SoundEngine.shared.stopAll()
         } else if running {
             lastTime = 0
-            rebuildDisplayLink()
+            activeScreen = screenContaining(NSEvent.mouseLocation)
+            rebuildDisplayLink(for: activeScreen)
         }
     }
 
-    private func rebuildDisplayLink() {
+    private func rebuildDisplayLink(for screen: NSScreen?) {
         displayLink?.invalidate()
         let dl = panel.displayLink(target: self, selector: #selector(onFrame(_:)))
-        let maxHz = Float(panel.screen?.maximumFramesPerSecond ?? 60)
+        let maxHz = Float(screen?.maximumFramesPerSecond ?? 60)
         currentHz = min(120, max(60, maxHz))
         dl.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: currentHz, preferred: currentHz)
         dl.add(to: .main, forMode: .common)
         displayLink = dl
     }
 
-    private func updateWindowOrigin() {
+    /// 核心修复：跨异构 DPI / 刷新率显示器干净迁移，先从旧屏摘除窗口合成面再在新屏按真实 DPI 呈现，100% 消灭双猫分身
+    private func migrate(to target: NSScreen, pointer: CGPoint, prefs: Preferences) {
+        panel.orderOut(nil)
+        pointerOverlay.orderOutTemporarily()
+        activeScreen = target
+
+        let newScale = target.backingScaleFactor
+        panel.metalView.syncBackingScale(explicitScale: newScale)
+        follower.jumpToScreenBoundary(pointer: pointer, scale: prefs.scale)
+        updateWindowOrigin(screen: target)
+        renderCurrentFrame(prefs: prefs)
+        panel.orderFrontRegardless()
+        rebuildDisplayLink(for: target)
+    }
+
+    private func updateWindowOrigin(screen: NSScreen?) {
         let sz = panel.frame.size
         let k = sz.width / CGFloat(Self.baseViewHalfLogic * 2.0)
-        let bs = max(1.0, panel.backingScaleFactor)
-        let rawX = follower.catPos.x - sz.width * 0.5
-        let rawY = follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
-        // 对齐物理像素网格，消除窗口半像素抖动
+        let bs = max(1.0, screen?.backingScaleFactor ?? 2.0)
+        var rawX = follower.catPos.x - sz.width * 0.5
+        var rawY = follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * k)
+
+        // 若存在异构 DPI 屏（如 2x 内建 + 1x 外接），把透明窗口钳制在 activeScreen 内，杜绝半截骑缝触发 Space 克隆残影
+        if let scr = screen {
+            let f = scr.frame
+            let hasDiffDPI = NSScreen.screens.contains { $0 !== scr && abs($0.backingScaleFactor - scr.backingScaleFactor) > 0.1 }
+            if hasDiffDPI {
+                rawX = min(max(rawX, f.minX), max(f.minX, f.maxX - sz.width))
+                rawY = min(max(rawY, f.minY), max(f.minY, f.maxY - sz.height))
+            }
+        }
+
         let origin = CGPoint(
             x: (rawX * bs).rounded() / bs,
             y: (rawY * bs).rounded() / bs
@@ -167,6 +208,25 @@ final class OverlayCoordinator: NSObject {
         if origin != panel.frame.origin {
             panel.setFrameOrigin(origin)
         }
+    }
+
+    private func renderCurrentFrame(prefs: Preferences) {
+        let effScale = prefs.scale * follower.shrinkFactor
+        let halfLogic = Self.baseViewHalfLogic / max(0.35, follower.shrinkFactor)
+        let centerY = Self.baseCenterOffsetY / max(0.35, follower.shrinkFactor)
+        let viewScale = V4(halfLogic, halfLogic, 0.0, centerY)
+
+        solver.solve(
+            pose: follower.currentPose,
+            coat: prefs.coat.config,
+            renderScale: effScale,
+            highDetail: false,
+            gridRes: CatRenderer.liveGridRes,
+            viewScale: viewScale,
+            hitRings: follower.hitRings,
+            out: solvedFrame
+        )
+        CatRenderer.shared.draw(solvedFrame, in: panel.metalView.metalLayer)
     }
 
     @objc private func onFrame(_ link: CADisplayLink) {
@@ -177,6 +237,13 @@ final class OverlayCoordinator: NSObject {
         let prefs = Preferences.shared
         let sample = inputMonitor.sample(dt: dt)
 
+        // 0. 单屏归属检测：跨屏时立即干净迁移（摘除旧屏表面 -> 切 DPI -> 贴身到新屏 -> 重建 DisplayLink）
+        if let targetScreen = screenContaining(sample.position), targetScreen !== activeScreen {
+            migrate(to: targetScreen, pointer: sample.position, prefs: prefs)
+            return
+        }
+        let screenScale = activeScreen?.backingScaleFactor ?? 2.0
+
         // 1. 物理状态机步进
         follower.step(dt: dt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping)
 
@@ -184,6 +251,7 @@ final class OverlayCoordinator: NSObject {
         pointerOverlay.update(
             dt: dt,
             pointer: sample.position,
+            screenScale: screenScale,
             hideRequested: prefs.hideNativeCursor && running && !screenLocked,
             typingHidden: follower.typingHidden
         )
@@ -201,33 +269,17 @@ final class OverlayCoordinator: NSObject {
         // 4. 音频循环同步
         SoundEngine.shared.syncLoops(state: follower.state, coat: prefs.coat)
 
-        // 5. 更新窗口位置（不改变 size；菜单缩身通过 Shader viewScale 完成！）
-        updateWindowOrigin()
+        // 5. 更新窗口位置（不改变 size；菜单缩身通过 Shader viewScale 完成）
+        updateWindowOrigin(screen: activeScreen)
         panel.alphaValue = CGFloat(follower.typingAlpha)
-        panel.metalView.syncBackingScale()
+        panel.metalView.syncBackingScale(explicitScale: screenScale)
 
         if follower.typingAlpha > 0.01 {
-            let effScale = prefs.scale * follower.shrinkFactor
-            // 当 shrinkFactor < 1 时扩大逻辑视口半宽，等价于在固定窗口中心缩小猫咪，零纹理重建
-            let halfLogic = Self.baseViewHalfLogic / max(0.35, follower.shrinkFactor)
-            let centerY = Self.baseCenterOffsetY / max(0.35, follower.shrinkFactor)
-            let viewScale = V4(halfLogic, halfLogic, 0.0, centerY)
-
-            solver.solve(
-                pose: follower.currentPose,
-                coat: prefs.coat.config,
-                renderScale: effScale,
-                highDetail: false,
-                gridRes: CatRenderer.liveGridRes,
-                viewScale: viewScale,
-                hitRings: follower.hitRings,
-                out: solvedFrame
-            )
-            CatRenderer.shared.draw(solvedFrame, in: panel.metalView.metalLayer)
+            renderCurrentFrame(prefs: prefs)
         }
 
         // 6. 自适应可变帧率（活跃 60–120Hz -> 闲置 20Hz -> 浅睡 10Hz -> 深睡 8Hz）
-        let maxHz = Float(panel.screen?.maximumFramesPerSecond ?? 60)
+        let maxHz = Float(activeScreen?.maximumFramesPerSecond ?? 60)
         let active = yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .pawLeft || follower.state == .pawRight || follower.state == .pawBoth || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
         let targetHz: Float
         if active {

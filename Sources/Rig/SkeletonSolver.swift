@@ -792,7 +792,9 @@ final class SkeletonSolver {
         out: inout [VectorVertex]
     ) {
         let se = CatMath.sinElev, ce = CatMath.cosElev
-        let samples = highDetail ? 26 : 16
+        let samples = highDetail ? 26 : 10
+        let limbSteps = highDetail ? 10 : 7
+        let headSteps = highDetail ? 12 : 8
 
         func emitBand(_ eval: (Float) -> (p: V3, n: V3, t: V3), halfW: Float, steps: Int, depthBias: Float, taper: Bool) {
             struct Sample { var k: Float; var p: V3; var t: V3; var qx: Float; var qy: Float; var depth: Float; var no: Int }
@@ -909,7 +911,7 @@ final class SkeletonSolver {
             let v1 = leg.front ? bodyR.front.1 : CatMath.lerp(bodyR.backMid.0, bodyR.backMid.1, upAmount)
             for u in [Float(0.56), 0.86] {
                 let rad = (1 - u) * (1 - u) * v0 + 2 * u * (1 - u) * v1 + u * u * bodyR.paw
-                emitBand(ring(CatMath.bez2(rootW, ctlW, leg.paw, u), bezTang(rootW, ctlW, leg.paw, u), outDir, rad, 1.35), halfW: 1.35, steps: 10, depthBias: 2.5, taper: true)
+                emitBand(ring(CatMath.bez2(rootW, ctlW, leg.paw, u), bezTang(rootW, ctlW, leg.paw, u), outDir, rad, 1.35), halfW: 1.35, steps: limbSteps, depthBias: 2.5, taper: true)
             }
         }
 
@@ -920,7 +922,7 @@ final class SkeletonSolver {
             let idx = Int(floor(m))
             let p = CatMath.lerpV(tailPts[idx], tailPts[idx + 1], m - Float(idx))
             let tang = CatMath.nrm(tailPts[idx + 1] - tailPts[idx], fallback: V3(0, 1, 0))
-            emitBand(ring(p, tang, tailUp, tailRadius(m), 1.75), halfW: 1.25, steps: 10, depthBias: 2.0, taper: false)
+            emitBand(ring(p, tang, tailUp, tailRadius(m), 1.75), halfW: 1.25, steps: limbSteps, depthBias: 2.0, taper: false)
         }
         let tipP = CatMath.project22(tailPts[tailN])
         if depthAt(tipP.x, tipP.y, skipMask: 1 << Self.partTail) < tipP.depth + 1.0 {
@@ -952,16 +954,18 @@ final class SkeletonSolver {
                 return (a0.p, a0.n, CatMath.nrm(simd_cross(a1.p - a0.p, a0.n)))
             }, halfW: w, steps: st, depthBias: 1.2, taper: true)
         }
+        let subHeadSteps = highDetail ? 8 : 6
+        let mainHeadSteps = highDetail ? 10 : 7
         for sgn in [Float(1.0), -1.0] {
-            headStripe(sgn * 0.98, 0.02, sgn * 1.5, -0.25, 1.25, 8)
-            headStripe(sgn * 0.94, -0.42, sgn * 1.42, -0.95, 1.2, 8)
-            headStripe(sgn * 0.36, 1.85, sgn * 0.42, 2.75, 1.5, 10)
+            headStripe(sgn * 0.98, 0.02, sgn * 1.5, -0.25, 1.25, subHeadSteps)
+            headStripe(sgn * 0.94, -0.42, sgn * 1.42, -0.95, 1.2, subHeadSteps)
+            headStripe(sgn * 0.36, 1.85, sgn * 0.42, 2.75, 1.5, mainHeadSteps)
         }
-        headStripe(0, 1.75, 0, 2.95, 1.7, 12)
+        headStripe(0, 1.75, 0, 2.95, 1.7, headSteps)
         if (1.0 - CatMath.clamp(spinnerAlpha, 0, 1)) > 0.01 {
-            headStripe(0, 0.62, 0, 1.6, 1.7, 12)
+            headStripe(0, 0.62, 0, 1.6, 1.7, headSteps)
             for sgn in [Float(1.0), -1.0] {
-                headStripe(sgn * 0.27, 0.68, sgn * 0.3, 1.5, 1.5, 12)
+                headStripe(sgn * 0.27, 0.68, sgn * 0.3, 1.5, 1.5, headSteps)
             }
         }
     }

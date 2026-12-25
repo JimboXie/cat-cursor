@@ -87,6 +87,7 @@ final class PointerOverlay {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
+        panel.sharingType = .none
         panel.level = NSWindow.Level(rawValue: 2002)
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
 
@@ -117,34 +118,43 @@ final class PointerOverlay {
         "\(Int(c.image.size.width))x\(Int(c.image.size.height))@\(Int(c.hotSpot.x)),\(Int(c.hotSpot.y))"
     }
 
-    func update(dt: Double, pointer: CGPoint, hideRequested: Bool, typingHidden: Bool) {
+    func update(dt: Double, pointer: CGPoint, screenScale: CGFloat, hideRequested: Bool, typingHidden: Bool) {
         let shouldHide = hideRequested && SystemPointer.isAvailable
         if shouldHide {
             tick += 1
-            if tick % 6 == 0 || !shown {
+            if tick % 12 == 0 || !shown {
                 SystemPointer.hide()
             }
             if !shown {
                 panel.orderFrontRegardless()
                 shown = true
             }
-            panel.setFrameOrigin(CGPoint(x: pointer.x - 48, y: pointer.y - 48))
+            let bs = max(1.0, screenScale)
+            let ox = ((pointer.x - 48) * bs).rounded() / bs
+            let oy = ((pointer.y - 48) * bs).rounded() / bs
+            panel.setFrameOrigin(CGPoint(x: ox, y: oy))
             panel.alphaValue = typingHidden ? 0.0 : 1.0
 
             pollAccum += dt
-            if pollAccum >= 0.05 {
+            if pollAccum >= 0.1 {
                 pollAccum = 0
-                refreshSemanticCursor()
+                refreshSemanticCursor(scale: screenScale)
             }
         } else {
             restore()
         }
     }
 
-    private func refreshSemanticCursor() {
+    func orderOutTemporarily() {
+        if shown {
+            panel.orderOut(nil)
+            shown = false
+        }
+    }
+
+    private func refreshSemanticCursor(scale: CGFloat) {
         guard let cur = NSCursor.currentSystem else { return }
         let sig = Self.signature(cur)
-        let scale = panel.backingScaleFactor
         guard sig != lastSignature || scale != lastScale else { return }
         lastSignature = sig
         lastScale = scale

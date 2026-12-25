@@ -2,19 +2,19 @@ import AppKit
 import Metal
 import QuartzCore
 
-/// 紧致透明金属画布视图（双缓冲 maximumDrawableCount = 2，动态跟随 backingScaleFactor）
+/// 紧致透明金属画布视图（重写 makeBackingLayer 直接返回 CAMetalLayer，消除多余父 backing layer 与跨屏 DPI 错位）
 final class CatMetalView: NSView {
     let metalLayer = CAMetalLayer()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
         metalLayer.device = MetalContext.shared.device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.isOpaque = false
         metalLayer.framebufferOnly = true
-        // 双缓冲立省 33% 帧缓冲显存
-        metalLayer.maximumDrawableCount = 2
+        // 三缓冲 + 关闭 displaySyncEnabled，由 CADisplayLink 统一节拍，彻底消除 74% 主线程阻塞在 nextDrawable()
+        metalLayer.maximumDrawableCount = 3
+        metalLayer.displaySyncEnabled = false
         metalLayer.allowsNextDrawableTimeout = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.actions = [
@@ -23,16 +23,22 @@ final class CatMetalView: NSView {
             "contents": NSNull(),
             "transform": NSNull(),
         ]
-        layer?.addSublayer(metalLayer)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func makeBackingLayer() -> CALayer {
+        return metalLayer
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func syncBackingScale() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let targetSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        guard metalLayer.frame != bounds || metalLayer.contentsScale != scale || metalLayer.drawableSize != targetSize else {
+    func syncBackingScale(explicitScale: CGFloat? = nil) {
+        let scale = explicitScale ?? window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let targetSize = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
+        guard metalLayer.contentsScale != scale || metalLayer.drawableSize != targetSize || metalLayer.frame != bounds else {
             return
         }
         CATransaction.begin()
@@ -44,7 +50,7 @@ final class CatMetalView: NSView {
     }
 }
 
-/// 紧致无边框透明穿透浮窗（固定尺寸仅平移 origin，绝不因缩身动画逐帧重建纹理）
+/// 紧致无边框透明穿透浮窗（固定尺寸仅平移 origin，跨异构 DPI 屏时通过 orderOut/orderFront 干净迁移）
 final class CatPanel: NSPanel {
     let metalView = CatMetalView(frame: .zero)
 
@@ -62,6 +68,7 @@ final class CatPanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         animationBehavior = .none
+        sharingType = .none
         level = NSWindow.Level(rawValue: 2001)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         contentView = metalView
