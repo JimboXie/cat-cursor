@@ -62,8 +62,19 @@ final class InputMonitor {
     private var eventLeftClicks = 0
     private var eventRightClicks = 0
     private var eventOtherClicks = 0
+    /// 各按键最近一次收到 NSEvent 点击的时间戳，用于屏蔽 CGEventSource 计数器的延迟递增
+    private var lastEventClickTime: [CFTimeInterval] = [-10, -10, -10]
     private var pendingScroll: Float = 0
     private var lastMoveWakeTime: CFTimeInterval = 0
+
+    /// 合并 NSEvent 事件计数与 CGEventSource 计数器增量：
+    /// 事件通道有值时直接采用；刚收到事件 150ms 内忽略延迟补报的 counter 增量，避免单次点击拍两下；
+    /// 超过 150ms 无事件（如安全输入窗口屏蔽事件监听）时恢复 counter 兜底。
+    static func mergeClickCount(eventClicks: Int, counterDelta: Int, sinceLastEventSec: CFTimeInterval) -> Int {
+        if eventClicks > 0 { return eventClicks }
+        if sinceLastEventSec < 0.15 { return 0 }
+        return counterDelta
+    }
 
     private var monitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
@@ -86,6 +97,7 @@ final class InputMonitor {
         eventLeftClicks = 0
         eventRightClicks = 0
         eventOtherClicks = 0
+        lastEventClickTime = [-10, -10, -10]
         pendingScroll = 0
 
         os_unfair_lock_lock(&stateLock)
@@ -123,17 +135,21 @@ final class InputMonitor {
         let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged]
         let onMouse: (NSEvent) -> Void = { [weak self] ev in
             guard let self else { return }
+            let now = CACurrentMediaTime()
             switch ev.type {
             case .leftMouseDown:
                 self.eventLeftClicks += 1
+                self.lastEventClickTime[0] = now
                 self.prevMouseCounts[0] = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
                 self.notifyUrgent(isClick: true)
             case .rightMouseDown:
                 self.eventRightClicks += 1
+                self.lastEventClickTime[1] = now
                 self.prevMouseCounts[1] = CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
                 self.notifyUrgent(isClick: true)
             case .otherMouseDown:
                 self.eventOtherClicks += 1
+                self.lastEventClickTime[2] = now
                 self.prevMouseCounts[2] = CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown)
                 self.notifyUrgent(isClick: true)
             default:
@@ -216,16 +232,17 @@ final class InputMonitor {
         s.rightHeld = (buttons & 2) != 0
         s.otherHeld = (buttons & 4) != 0
 
-        // 事件计数优先 + CGEventSource counter 兜底（防止安全输入窗口丢事件且绝不双触发）
+        // 事件计数优先 + CGEventSource counter 兜底（屏蔽事件后 150ms 内的延迟补报，防止单次点击拍两下）
+        let now = CACurrentMediaTime()
         let mc = readMouseCounts()
         let fallbackL = Int(mc[0] &- prevMouseCounts[0])
         let fallbackR = Int(mc[1] &- prevMouseCounts[1])
         let fallbackO = Int(mc[2] &- prevMouseCounts[2])
         prevMouseCounts = mc
 
-        s.leftClicks = eventLeftClicks + (eventLeftClicks == 0 ? fallbackL : 0)
-        s.rightClicks = eventRightClicks + (eventRightClicks == 0 ? fallbackR : 0)
-        s.otherClicks = eventOtherClicks + (eventOtherClicks == 0 ? fallbackO : 0)
+        s.leftClicks = Self.mergeClickCount(eventClicks: eventLeftClicks, counterDelta: fallbackL, sinceLastEventSec: now - lastEventClickTime[0])
+        s.rightClicks = Self.mergeClickCount(eventClicks: eventRightClicks, counterDelta: fallbackR, sinceLastEventSec: now - lastEventClickTime[1])
+        s.otherClicks = Self.mergeClickCount(eventClicks: eventOtherClicks, counterDelta: fallbackO, sinceLastEventSec: now - lastEventClickTime[2])
         eventLeftClicks = 0
         eventRightClicks = 0
         eventOtherClicks = 0
