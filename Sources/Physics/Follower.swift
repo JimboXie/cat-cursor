@@ -334,7 +334,7 @@ final class Follower {
         let exitDist = hypot(ptrGx - catGx, ptrGz - catGz)
         if exitDist > Self.reach + 10.0 {
             let excess = exitDist - Self.reach
-            catchupDash = CatchupDash(v: 0, maxSpeed: CatMath.clamp(excess / 0.70, 320.0, 560.0))
+            catchupDash = CatchupDash(v: 0, maxSpeed: CatMath.clamp(excess / 0.52, 420.0, 740.0))
             desiredHeading = atan2(ptrGx - catGx, ptrGz - catGz)
             if excess > 60.0 {
                 transition(to: .run, blend: 0.12)
@@ -599,9 +599,9 @@ final class Follower {
                 let advance: Float
                 if var dash = catchupDash {
                     // 距离终止型匀加速冲刺追回（直到到达 reach + 5 以内才结束，绝不中途超时瞬移）
-                    dash.maxSpeed = CatMath.clamp(max(dash.maxSpeed, excess / 0.70), 320.0, 560.0)
-                    let accel = dash.maxSpeed / 0.14
-                    let brakeLimit = excess / 0.09 + 45.0
+                    dash.maxSpeed = CatMath.clamp(max(dash.maxSpeed, excess / 0.52), 420.0, 740.0)
+                    let accel = dash.maxSpeed / 0.11
+                    let brakeLimit = excess / 0.08 + 55.0
                     dash.v = min(dash.v + accel * sdt, dash.maxSpeed, brakeLimit)
                     advance = min(excess, dash.v * sdt)
                     if (excess - advance) < 5.0 {
