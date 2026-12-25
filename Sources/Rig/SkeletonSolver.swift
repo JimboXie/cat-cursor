@@ -19,7 +19,9 @@ final class SolvedCatFrame {
         colorsRim: V4(0.25, 0.25, 0.25, 1),
         colorsSticker: GlobalPalette.sticker,
         viewScale: V4(110, 110, 0, -34),
-        drawFlags: V4(1.16, 1.0, 1.0, 0)
+        drawFlags: V4(1.16, 1.0, 1.0, 0),
+        totalBounds: V4(-100, -100, 100, 100),
+        shadowBounds: V4(-100, -100, 100, 100)
     )
 
     init() {
@@ -38,6 +40,16 @@ final class SolvedCatFrame {
         stripeVertices.removeAll(keepingCapacity: true)
         faceVertices.removeAll(keepingCapacity: true)
         frontFXVertices.removeAll(keepingCapacity: true)
+    }
+
+    /// 收缩超出基线的历史峰值顶点缓冲，避免常驻内存只涨不缩
+    func shrinkToBaseline() {
+        if ellipsoids.capacity > 256 { ellipsoids.removeAll(keepingCapacity: false); ellipsoids.reserveCapacity(150) }
+        if segments.capacity > 320 { segments.removeAll(keepingCapacity: false); segments.reserveCapacity(200) }
+        if backFXVertices.capacity > 512 { backFXVertices.removeAll(keepingCapacity: false); backFXVertices.reserveCapacity(256) }
+        if stripeVertices.capacity > 2048 { stripeVertices.removeAll(keepingCapacity: false); stripeVertices.reserveCapacity(1024) }
+        if faceVertices.capacity > 512 { faceVertices.removeAll(keepingCapacity: false); faceVertices.reserveCapacity(256) }
+        if frontFXVertices.capacity > 1024 { frontFXVertices.removeAll(keepingCapacity: false); frontFXVertices.reserveCapacity(512) }
     }
 }
 
@@ -62,8 +74,8 @@ final class SkeletonSolver {
     private static let earTipZ: Float = -2.5
     private static let earHeight: Float = 25.0
 
-    // 内部临时缓冲（复用避免每帧分配）
-    private struct RawEllipsoid {
+    // 内部临时缓冲（复用避免每帧分配，跨文件 extension 共享）
+    struct RawEllipsoid {
         var part: Int
         var worldY: Float
         var cx: Float
@@ -88,14 +100,14 @@ final class SkeletonSolver {
         var shMinR: Float
     }
 
-    private struct RawPartRange {
+    struct RawPartRange {
         var part: Int
         var a: Int
         var b: Int
         var rimKind: Int
     }
 
-    private struct RootFrame {
+    struct RootFrame {
         var x: Float
         var y: Float
         var z: Float
@@ -123,7 +135,7 @@ final class SkeletonSolver {
         }
     }
 
-    private struct SolvedLeg {
+    struct SolvedLeg {
         var hip: V3
         var knee: V3
         var paw: V3
@@ -132,6 +144,23 @@ final class SkeletonSolver {
         var dir: V3
         var side: Float
         var front: Bool
+    }
+
+    struct StripeSample {
+        var k: Float
+        var p: V3
+        var t: V3
+        var qx: Float
+        var qy: Float
+        var depth: Float
+        var no: Int
+    }
+
+    struct FaceDecalPt {
+        var u: Float
+        var v: Float
+        var f: Float
+        var ok: Bool
     }
 
     private struct EarSection {
@@ -144,12 +173,19 @@ final class SkeletonSolver {
         var b: Float
     }
 
-    private var rawEllipsoids: [RawEllipsoid] = []
+    var rawEllipsoids: [RawEllipsoid] = []
     private var rawRanges: [RawPartRange] = []
     private var tailPoints: [V3] = []
-    private var scratchLeft: [V2] = []
-    private var scratchRight: [V2] = []
-    private var scratchPoly: [V2] = []
+    var scratchLeft: [V2] = []
+    var scratchRight: [V2] = []
+    var scratchPoly: [V2] = []
+    var scratchBandRun: [StripeSample] = []
+    var scratchBandArcLen: [Float] = []
+    var scratchFaceDecals: [FaceDecalPt] = []
+    private var allEllipsoidMinX: Float = 0
+    private var allEllipsoidMaxX: Float = 0
+    private var allEllipsoidMinY: Float = 0
+    private var allEllipsoidMaxY: Float = 0
     private var lastLiveSpan: Float = 152.0
 
     init() {
@@ -159,6 +195,9 @@ final class SkeletonSolver {
         scratchLeft.reserveCapacity(64)
         scratchRight.reserveCapacity(64)
         scratchPoly.reserveCapacity(64)
+        scratchBandRun.reserveCapacity(32)
+        scratchBandArcLen.reserveCapacity(32)
+        scratchFaceDecals.reserveCapacity(48)
     }
 
     /// 完整解算一帧骨骼 + GPU SDF 图元 + 橘猫条纹/眼睛/口腔/加载圈 + 全部前后层特效顶点
@@ -608,15 +647,30 @@ final class SkeletonSolver {
             else { earTips.z = tipP.x; earTips.w = tipP.y }
         }
 
-        // 7. 填入 GPU Ellipsoid 数组并计算整帧紧致 SDF 网格包围盒
+        // 7. 填入 GPU Ellipsoid 数组并计算整帧紧致 SDF 网格包围盒与阴影 pG 空间包围盒
         var minX: Float = 1e9, minY: Float = 1e9, maxX: Float = -1e9, maxY: Float = -1e9
-        for e in rawEllipsoids {
+        var shMinX: Float = 1e9, shMinZ: Float = 1e9, shMaxX: Float = -1e9, shMaxZ: Float = -1e9
+        let shScale = pose.shadow.scale
+        let rootX = pose.root.x
+        let rootZ = pose.root.z
+        for (idx, e) in rawEllipsoids.enumerated() {
             let rx = sqrt(max(0.0, e.bq))
             let ry = sqrt(max(0.0, e.xq))
             minX = min(minX, e.cx - rx)
             maxX = max(maxX, e.cx + rx)
             minY = min(minY, e.cy - ry)
             maxY = max(maxY, e.cy + ry)
+
+            if idx & 1 == 0 {
+                let scx = rootX + (e.shX - rootX) * shScale
+                let scz = rootZ + (e.shZ - rootZ) * shScale
+                let spread = 0.55 + max(0.0, e.worldY) / 38.0
+                let rMax = sqrt(max(1.0, e.sh00 + e.sh11)) * shScale + 5.8 * spread + 28.0
+                shMinX = min(shMinX, scx - rMax)
+                shMaxX = max(shMaxX, scx + rMax)
+                shMinZ = min(shMinZ, scz - rMax)
+                shMaxZ = max(shMaxZ, scz + rMax)
+            }
 
             let sDet = e.sh00 * e.sh11 - e.sh01 * e.sh01
             let sInv00 = sDet > 1e-5 ? e.sh11 / sDet : 0
@@ -630,9 +684,15 @@ final class SkeletonSolver {
                 shadowExtra: V4(e.sh11, e.shMinR, sInv00, sInv01)
             ))
         }
+        allEllipsoidMinX = minX - 1.0
+        allEllipsoidMaxX = maxX + 1.0
+        allEllipsoidMinY = minY - 1.0
+        allEllipsoidMaxY = maxY + 1.0
+        let shadowBounds = shMinX <= shMaxX ? V4(shMinX, shMinZ, shMaxX, shMaxZ) : V4(0, 0, 0, 0)
 
         // 构建 Segment 列表（含精确包围盒与趴卧腿间桥接）
         let pad: Float = 9.0
+        var totalMinX: Float = 1e9, totalMinY: Float = 1e9, totalMaxX: Float = -1e9, totalMaxY: Float = -1e9
         func pushSegment(_ a: Int, _ b: Int, _ part: Int, _ rimKind: Int, _ blendK: Float, _ insetG: Float) {
             let ea = rawEllipsoids[a], eb = rawEllipsoids[b]
             let rax = sqrt(max(0.0, ea.bq)), ray = sqrt(max(0.0, ea.xq))
@@ -641,6 +701,10 @@ final class SkeletonSolver {
             let bmaxX = max(ea.cx + rax, eb.cx + rbx) + pad
             let bminY = min(ea.cy - ray, eb.cy - rby) - pad
             let bmaxY = max(ea.cy + ray, eb.cy + rby) + pad
+            totalMinX = min(totalMinX, bminX)
+            totalMaxX = max(totalMaxX, bmaxX)
+            totalMinY = min(totalMinY, bminY)
+            totalMaxY = max(totalMaxY, bmaxY)
             out.segments.append(SegmentGPU(
                 meta: SIMD4<Int32>(Int32(a), Int32(b), Int32(part), Int32(rimKind)),
                 params: V4(blendK, insetG, 0, 0),
@@ -755,7 +819,10 @@ final class SkeletonSolver {
             frontOut: &out.frontFXVertices
         )
 
-        // 12. 填写 Uniforms
+        // 12. 填写 Uniforms（含整猫/阴影早退包围盒）
+        let totalBounds = totalMinX <= totalMaxX
+            ? V4(totalMinX - 6.0, totalMinY - 6.0, totalMaxX + 6.0, totalMaxY + 6.0)
+            : V4(0, 0, 0, 0)
         out.uniforms = SDFUniforms(
             gridBounds: V4(gridMinX, gridMinY, cellSize, 1.0 / cellSize),
             counts: SIMD4<Int32>(Int32(out.ellipsoids.count), Int32(out.segments.count), Int32(gridRes), Int32(gridRes)),
@@ -766,13 +833,18 @@ final class SkeletonSolver {
             colorsRim: coat.rim,
             colorsSticker: GlobalPalette.sticker,
             viewScale: viewScale,
-            drawFlags: V4(renderScale, max(0.85, 1.0 / max(renderScale, 0.5)), 1.0, 0.0)
+            drawFlags: V4(renderScale, max(0.85, 1.0 / max(renderScale, 0.5)), 1.0, 0.0),
+            totalBounds: totalBounds,
+            shadowBounds: shadowBounds
         )
     }
 
-    // MARK: - 3D 深度查询（对应 app.js `hq`）
+    // MARK: - 3D 深度查询（整猫粗包围盒 O(1) 早退，对应 app.js `hq`）
 
-    private func depthAt(_ x: Float, _ y: Float, skipMask: Int) -> Float {
+    func depthAt(_ x: Float, _ y: Float, skipMask: Int) -> Float {
+        if x < allEllipsoidMinX || x > allEllipsoidMaxX || y < allEllipsoidMinY || y > allEllipsoidMaxY {
+            return -1e9
+        }
         var best: Float = -1e9
         for e in rawEllipsoids {
             if (skipMask >> e.part) & 1 != 0 { continue }
@@ -785,461 +857,5 @@ final class SkeletonSolver {
             if d > best { best = d }
         }
         return best
-    }
-
-    // MARK: - 橘猫条纹丝带（对应 app.js `nV` + `Lq`）
-
-    private func buildStripes(
-        color: V4,
-        pelvisW: V3, midW: V3, chestW: V3,
-        upAmount: Float, spineLen: Float, backDir: V3,
-        legs: [SolvedLeg], rf: RootFrame, tailPts: [V3], tailRadius: (Float) -> Float,
-        headPos: V3, headAxisX: V3, headAxisY: V3, headAxisZ: V3,
-        skull: V3, spinnerAlpha: Float, highDetail: Bool,
-        out: inout [VectorVertex]
-    ) {
-        let se = CatMath.sinElev, ce = CatMath.cosElev
-        let samples = highDetail ? 26 : 10
-        let limbSteps = highDetail ? 10 : 7
-        let headSteps = highDetail ? 12 : 8
-
-        func emitBand(_ eval: (Float) -> (p: V3, n: V3, t: V3), halfW: Float, steps: Int, depthBias: Float, taper: Bool) {
-            struct Sample { var k: Float; var p: V3; var t: V3; var qx: Float; var qy: Float; var depth: Float; var no: Int }
-            func sampleAt(_ k: Float) -> Sample {
-                let s = eval(k)
-                let pr = CatMath.project22(s.p)
-                let back = s.n.y * se + s.n.z * ce < -0.12
-                let no: Int
-                if back { no = 1 }
-                else if depthAt(pr.x, pr.y, skipMask: 0) > pr.depth + depthBias { no = 2 }
-                else { no = 0 }
-                return Sample(k: k, p: s.p, t: s.t, qx: pr.x, qy: pr.y, depth: pr.depth, no: no)
-            }
-            func refineEdge(_ vis: Sample, _ hid: Sample) -> (Sample, Bool) {
-                var r = vis, i = hid
-                for _ in 0..<4 {
-                    let m = sampleAt((r.k + i.k) * 0.5)
-                    if m.no != 0 { i = m } else { r = m }
-                }
-                return (r, i.no == 2)
-            }
-            var run: [Sample] = []
-            var cutStart = false
-            func flush(_ cutEnd: Bool) {
-                defer { run.removeAll(keepingCapacity: true) }
-                guard run.count >= 2 else { return }
-                var arcLen: [Float] = [0]
-                arcLen.reserveCapacity(run.count)
-                for i in 1..<run.count {
-                    arcLen.append(arcLen[i - 1] + hypot(run[i].qx - run[i - 1].qx, run[i].qy - run[i - 1].qy))
-                }
-                let totalLen = arcLen[run.count - 1]
-                let visW = CatMath.smoothstep(halfW * 1.4, halfW * 4.0, totalLen)
-                guard visW > 0.05 else { return }
-                let bLen = halfW * 4.0
-                scratchLeft.removeAll(keepingCapacity: true)
-                scratchRight.removeAll(keepingCapacity: true)
-                for i in 0..<run.count {
-                    let sp = run[i]
-                    var w = halfW * visW * (taper ? pow(max(0.0, 1.0 - sp.k * sp.k), 0.6) : 1.0)
-                    if taper && cutStart { w *= sqrt(min(1.0, arcLen[i] / bLen)) }
-                    if taper && cutEnd { w *= sqrt(min(1.0, (totalLen - arcLen[i]) / bLen)) }
-                    let pL = CatMath.project22(sp.p + sp.t * w)
-                    let pR = CatMath.project22(sp.p - sp.t * w)
-                    scratchLeft.append(V2(pL.x, pL.y))
-                    scratchRight.append(V2(pR.x, pR.y))
-                }
-                for i in 0..<(run.count - 1) {
-                    emitQuad(scratchLeft[i], scratchLeft[i + 1], scratchRight[i + 1], scratchRight[i], color: color, clipToBody: 1.0, out: &out)
-                }
-            }
-
-            var prev: Sample? = nil
-            for i in 0...steps {
-                let s = sampleAt(Float(i) / Float(steps) * 2.0 - 1.0)
-                if s.no != 0 {
-                    if let p = prev, p.no == 0 {
-                        let (edge, cut) = refineEdge(p, s)
-                        if edge.k != p.k { run.append(edge) }
-                        flush(cut)
-                    }
-                } else {
-                    if let p = prev, p.no != 0 {
-                        let (edge, cut) = refineEdge(s, p)
-                        cutStart = cut
-                        if edge.k != s.k { run.append(edge) }
-                    } else if prev == nil {
-                        cutStart = false
-                    }
-                    run.append(s)
-                }
-                prev = s
-            }
-            flush(false)
-        }
-
-        func ring(_ center: V3, _ tang: V3, _ upRef: V3, _ rad: Float, _ arc: Float) -> (Float) -> (p: V3, n: V3, t: V3) {
-            let v = CatMath.nrm(upRef + tang * (-simd_dot(upRef, tang)), fallback: V3(0, 1, 0))
-            let b = simd_cross(tang, v)
-            return { u in
-                let a = u * arc
-                let n = v * cos(a) + b * sin(a)
-                return (center + n * rad, n, tang)
-            }
-        }
-
-        func bezTang(_ p0: V3, _ p1: V3, _ p2: V3, _ t: Float) -> V3 {
-            CatMath.nrm(CatMath.bez2(p0, p1, p2, min(1.0, t + 0.05)) - CatMath.bez2(p0, p1, p2, max(0.0, t - 0.05)))
-        }
-
-        let bodyR = CatSpecies.shared.body
-        let cS = CatMath.clamp(pow(28.0 / max(spineLen, 8.0), 0.25), 0.93, 1.13)
-        let hR = CatMath.lerp(bodyR.pelvis.0, bodyR.pelvis.1, upAmount) * cS
-        let mR = CatMath.lerp(bodyR.mid.0, bodyR.mid.1, upAmount) * cS
-        let chR = CatMath.lerp(bodyR.chest.0, bodyR.chest.1, upAmount) * cS
-
-        // 躯干 5 道
-        let torsoStripes: [(Float, Float, Float)] = [
-            (-0.02, 1.5, 1.9), (0.24, 1.95, 2.1), (0.49, 1.5, 2.1), (0.74, 1.95, 2.1), (0.98, 1.45, 1.9)
-        ]
-        for (m, arc, w) in torsoStripes {
-            let center = CatMath.bez2(pelvisW, midW, chestW, m)
-            let rad = (1 - m) * (1 - m) * hR + 2 * m * (1 - m) * mR + m * m * chR
-            let tang = bezTang(pelvisW, midW, chestW, CatMath.clamp(m, 0, 1))
-            emitBand(ring(center, tang, backDir, rad, arc), halfW: w, steps: samples, depthBias: 4.0, taper: true)
-        }
-
-        // 四肢各 2 道
-        for leg in legs {
-            let rootW = CatMath.lerpV(leg.hip, leg.front ? chestW : pelvisW, 0.22)
-            let outDir = rf.dir(V3(leg.side, 0, 0.35))
-            let ctlW = leg.knee * 1.7 - (leg.hip + leg.paw) * 0.35
-            let v0 = leg.front ? bodyR.front.0 : CatMath.lerp(bodyR.backTop.0, bodyR.backTop.1, upAmount)
-            let v1 = leg.front ? bodyR.front.1 : CatMath.lerp(bodyR.backMid.0, bodyR.backMid.1, upAmount)
-            for u in [Float(0.56), 0.86] {
-                let rad = (1 - u) * (1 - u) * v0 + 2 * u * (1 - u) * v1 + u * u * bodyR.paw
-                emitBand(ring(CatMath.bez2(rootW, ctlW, leg.paw, u), bezTang(rootW, ctlW, leg.paw, u), outDir, rad, 1.35), halfW: 1.35, steps: limbSteps, depthBias: 2.5, taper: true)
-            }
-        }
-
-        // 尾巴 4 道 + 尾尖斑
-        let tailN = tailPts.count - 1
-        let tailUp = V3(0, se, ce)
-        for m in [Float(2.5), 4.7, 6.9, 9.1] where Int(m) < tailN {
-            let idx = Int(floor(m))
-            let p = CatMath.lerpV(tailPts[idx], tailPts[idx + 1], m - Float(idx))
-            let tang = CatMath.nrm(tailPts[idx + 1] - tailPts[idx], fallback: V3(0, 1, 0))
-            emitBand(ring(p, tang, tailUp, tailRadius(m), 1.75), halfW: 1.25, steps: limbSteps, depthBias: 2.0, taper: false)
-        }
-        let tipP = CatMath.project22(tailPts[tailN])
-        if depthAt(tipP.x, tipP.y, skipMask: 1 << Self.partTail) < tipP.depth + 1.0 {
-            for u in [Float(10.9), 11.4, 12.0] {
-                let idx = min(tailN - 1, Int(floor(u)))
-                let fp = CatMath.project22(CatMath.lerpV(tailPts[idx], tailPts[idx + 1], u - Float(idx)))
-                emitDisc(center: V2(fp.x, fp.y), radius: tailRadius(u) + 0.9, segments: 12, color: color, clipToBody: 1.0, out: &out)
-            }
-        }
-
-        // 头面条纹
-        let hx = CatMath.nrm(headAxisX), hy = CatMath.nrm(headAxisY), hz = CatMath.nrm(headAxisZ)
-        func headSurf(_ az: Float, _ el: Float) -> (p: V3, n: V3) {
-            let u = skull.x * sin(az) * cos(el)
-            let k = skull.y * cos(az) * sin(el)
-            let f = skull.z * cos(az) * cos(el)
-            let v = u / (skull.x * skull.x)
-            let b = k / (skull.y * skull.y)
-            let a = f / (skull.z * skull.z)
-            let p = headPos + headAxisX * u + headAxisY * k + headAxisZ * f
-            let n = CatMath.nrm(hx * v + hy * b + hz * a)
-            return (p, n)
-        }
-        func headStripe(_ az0: Float, _ el0: Float, _ az1: Float, _ el1: Float, _ w: Float, _ st: Int) {
-            emitBand({ k in
-                let t = (k + 1.0) * 0.5
-                let a0 = headSurf(CatMath.lerp(az0, az1, t), CatMath.lerp(el0, el1, t))
-                let a1 = headSurf(CatMath.lerp(az0, az1, t + 0.03), CatMath.lerp(el0, el1, t + 0.03))
-                return (a0.p, a0.n, CatMath.nrm(simd_cross(a1.p - a0.p, a0.n)))
-            }, halfW: w, steps: st, depthBias: 1.2, taper: true)
-        }
-        let subHeadSteps = highDetail ? 8 : 6
-        let mainHeadSteps = highDetail ? 10 : 7
-        for sgn in [Float(1.0), -1.0] {
-            headStripe(sgn * 0.98, 0.02, sgn * 1.5, -0.25, 1.25, subHeadSteps)
-            headStripe(sgn * 0.94, -0.42, sgn * 1.42, -0.95, 1.2, subHeadSteps)
-            headStripe(sgn * 0.36, 1.85, sgn * 0.42, 2.75, 1.5, mainHeadSteps)
-        }
-        headStripe(0, 1.75, 0, 2.95, 1.7, headSteps)
-        if (1.0 - CatMath.clamp(spinnerAlpha, 0, 1)) > 0.01 {
-            headStripe(0, 0.62, 0, 1.6, 1.7, headSteps)
-            for sgn in [Float(1.0), -1.0] {
-                headStripe(sgn * 0.27, 0.68, sgn * 0.3, 1.5, 1.5, headSteps)
-            }
-        }
-    }
-
-    // MARK: - 颅骨投影五官与加载圈（对应 app.js `SV` + `mV`）
-
-    private func buildFaceAndSpinner(
-        pose: CatPose, coat: CoatStyle, dim: CatDimensions, headScale: Float,
-        headPos: V3, headAxisX: V3, headAxisY: V3, headAxisZ: V3,
-        skull: V3, renderScale: Float, highDetail: Bool,
-        out: inout [VectorVertex]
-    ) {
-        let se = CatMath.sinElev, ce = CatMath.cosElev
-        let minStrokeW = 0.95 / max(renderScale, 0.4)
-
-        struct DecalPt { var u: Float; var v: Float; var f: Float; var ok: Bool }
-        func makeDecal(_ az: Float, _ el: Float, _ bias: Float = 0.3) -> (Float, Float) -> DecalPt {
-            let sa = sin(az) * cos(el), sb = sin(el), sc = cos(az) * cos(el)
-            let invLen = 1.0 / sqrt(pow(sa / skull.x, 2) + pow(sb / skull.y, 2) + pow(sc / skull.z, 2))
-            let hx = sa * invLen, hy = sb * invLen, hz = sc * invLen
-            let rN = CatMath.nrm(V3(hx / (skull.x * skull.x), hy / (skull.y * skull.y), hz / (skull.z * skull.z)))
-            let iA = CatMath.nrm(V3(rN.z, 0, -rN.x), fallback: V3(1, 0, 0))
-            let wV = simd_cross(rN, iA)
-            return { b, qA in
-                var px = hx + iA.x * b + wV.x * qA
-                var py = hy + iA.y * b + wV.y * qA
-                var pz = hz + iA.z * b + wV.z * qA
-                let s = 1.0 / sqrt(pow(px / skull.x, 2) + pow(py / skull.y, 2) + pow(pz / skull.z, 2))
-                px *= s; py *= s; pz *= s
-                let u = px / (skull.x * skull.x), m = py / (skull.y * skull.y), d = pz / (skull.z * skull.z)
-                let ul = simd_length(V3(u, m, d))
-                let ky = headAxisX.y * u + headAxisY.y * m + headAxisZ.y * d
-                let kz = headAxisX.z * u + headAxisY.z * m + headAxisZ.z * d
-                let wp = headPos + headAxisX * px + headAxisY * py + headAxisZ * pz
-                let front = (ky * se + kz * ce) / max(ul, 1e-6) / headScale
-                let pr = CatMath.project22(wp)
-                let ok = front > 0.06 && self.depthAt(pr.x, pr.y, skipMask: 1 << Self.partSkull) < pr.depth + bias
-                return DecalPt(u: pr.x, v: pr.y, f: front, ok: ok)
-            }
-        }
-
-        func strokeDecal(_ pts: [DecalPt], closed: Bool, width: Float, color: V4) {
-            let n = pts.count
-            var sumF: Float = 0; var cnt = 0
-            for p in pts where p.ok { sumF += p.f; cnt += 1 }
-            guard cnt >= 2 else { return }
-            let lw = max(minStrokeW, width * (0.45 + 0.55 * CatMath.clamp(sumF / Float(cnt) * 1.15, 0, 1)))
-            if closed && cnt == n {
-                scratchPoly.removeAll(keepingCapacity: true)
-                for p in pts { scratchPoly.append(V2(p.u, p.v)) }
-                emitPolyline(scratchPoly, closed: true, width: lw, color: color, out: &out)
-            } else {
-                var start = 0
-                if closed {
-                    while start < n && pts[start].ok { start += 1 }
-                }
-                scratchPoly.removeAll(keepingCapacity: true)
-                for i in 0..<n {
-                    let p = pts[(start + i) % n]
-                    if p.ok {
-                        scratchPoly.append(V2(p.u, p.v))
-                    } else if scratchPoly.count >= 2 {
-                        emitPolyline(scratchPoly, closed: false, width: lw, color: color, out: &out)
-                        scratchPoly.removeAll(keepingCapacity: true)
-                    } else {
-                        scratchPoly.removeAll(keepingCapacity: true)
-                    }
-                }
-                if scratchPoly.count >= 2 {
-                    emitPolyline(scratchPoly, closed: false, width: lw, color: color, out: &out)
-                }
-            }
-        }
-
-        // 眼睛
-        let eyes = pose.eyes
-        let open = CatMath.clamp(eyes.open, 0, 1.25)
-        let happy = CatMath.clamp(eyes.happy, 0, 1)
-        let dizzy = CatMath.clamp(eyes.dizzy, 0, 1)
-        for sgn in [Float(1.0), -1.0] {
-            let dec = makeDecal(sgn * dim.eyeAz + CatMath.clamp(eyes.lookX, -1, 1) * 0.09, dim.eyeEl + CatMath.clamp(eyes.lookY, -1, 1) * 0.09)
-            let visAlpha = CatMath.smoothstep(0.08, 0.26, dec(0, 0).f)
-            guard visAlpha > 0.01 else { continue }
-            let closedK = max(happy, 1.0 - CatMath.smoothstep(0.3, 0.55, open))
-            let strokeBase = (dizzy > 0.5 || closedK > 0.5) ? coat.lid : coat.eye
-            let strokeCol = V4(strokeBase.x, strokeBase.y, strokeBase.z, strokeBase.w * visAlpha)
-
-            if dizzy > 0.5 {
-                let kSteps = highDetail ? 44 : 30
-                var dPts: [DecalPt] = []
-                dPts.reserveCapacity(kSteps + 1)
-                let rad = dim.eyeR + 0.5
-                for i in 0...kSteps {
-                    let u = Float(i) / Float(kSteps)
-                    let ang = u * CatMath.tau * 2.15 + eyes.phase * sgn
-                    let rr = rad * (0.06 + 0.94 * u)
-                    dPts.append(dec(cos(ang) * rr * sgn, sin(ang) * rr))
-                }
-                strokeDecal(dPts, closed: false, width: dim.eyeW * 0.92, color: strokeCol)
-                continue
-            }
-
-            let eRad = dim.eyeR * CatMath.lerp(1.0, 0.75, dizzy * 2.0)
-            let nPts = highDetail ? 40 : 28
-            let sOpen = min(open, 1.0)
-            var uTop = sOpen > 0.12 ? CatMath.lerp(0.3, 1.0, (sOpen - 0.12) / 0.88) : CatMath.lerp(-0.5, 0.3, sOpen / 0.12)
-            var mBot = CatMath.lerp(-0.5, -1.0, min(1.0, sOpen / 0.3))
-            let slant = 0.16 * CatMath.smoothstep(0.0, 0.3, sOpen) * (1.0 - CatMath.smoothstep(0.45, 0.95, sOpen)) * (1.0 - happy) * sgn
-            if open > 1.0 { uTop = open; mBot = -open }
-            uTop = CatMath.lerp(uTop, 0.62, happy)
-            mBot = CatMath.lerp(mBot, 0.62, happy)
-            let yOff = CatMath.lerp(CatMath.lerp(1.2, 0.0, sOpen), -2.0, happy)
-            let xStretch = CatMath.lerp(1.0, 1.04, max(happy, 1.0 - sOpen))
-
-            var ePts: [DecalPt] = []
-            ePts.reserveCapacity(nPts)
-            for i in 0..<nPts {
-                let ang = Float(i) / Float(nPts) * CatMath.tau
-                let sn = sin(ang)
-                let vy = yOff + eRad * ((sn > 0 ? uTop * sn : -mBot * sn) - (sn > 0 ? slant * cos(ang) * sn : 0))
-                ePts.append(dec(cos(ang) * eRad * xStretch, vy))
-            }
-
-            if let pupilBase = coat.pupil, closedK <= 0.5 {
-                let pCol = V4(pupilBase.x, pupilBase.y, pupilBase.z, pupilBase.w * visAlpha)
-                scratchPoly.removeAll(keepingCapacity: true)
-                for p in ePts where p.ok { scratchPoly.append(V2(p.u, p.v)) }
-                if scratchPoly.count > 5 {
-                    emitConvexFan(scratchPoly, color: pCol, out: &out)
-                }
-            }
-            strokeDecal(ePts, closed: true, width: dim.eyeW * CatMath.lerp(1.0, 1.12, happy), color: strokeCol)
-        }
-
-        // 口腔（张嘴 + 舌 + 尖牙）
-        let mOpen = CatMath.clamp(pose.mouth.open, 0, 1.15)
-        if mOpen > 0.03 {
-            let dec = makeDecal(0, -0.3, 0.6)
-            let visAlpha = CatMath.smoothstep(0.06, 0.24, dec(0, 0).f)
-            if visAlpha > 0.01 {
-                let b = CatMath.lerp(2.8, 8.0, sqrt(min(1.0, mOpen)))
-                let qA = 12.5 * mOpen
-                let yBase: Float = 3.2
-                let nM = highDetail ? 32 : 22
-                scratchPoly.removeAll(keepingCapacity: true)
-                for i in 0..<nM {
-                    let ang = Float(i) / Float(nM) * CatMath.tau
-                    let sn = sin(ang)
-                    let px = cos(ang) * b * (sn < 0 ? 1.0 - 0.1 * sn * sn : 1.0)
-                    let py = yBase - 1.6 * mOpen + sn * (sn > 0 ? 2.2 * mOpen : qA)
-                    let d = dec(px, py)
-                    if d.ok { scratchPoly.append(V2(d.u, d.v)) }
-                }
-                if scratchPoly.count >= 3 {
-                    let mc = V4(coat.mouth.x, coat.mouth.y, coat.mouth.z, visAlpha)
-                    emitConvexFan(scratchPoly, color: mc, out: &out)
-                }
-                scratchPoly.removeAll(keepingCapacity: true)
-                for i in 0..<nM {
-                    let ang = Float(i) / Float(nM) * CatMath.tau
-                    let sn = sin(ang)
-                    let px = cos(ang) * b * 0.62
-                    let py = yBase - 1.6 * mOpen - qA * 0.72 + sn * qA * (sn > 0 ? 0.26 : 0.2)
-                    let d = dec(px, py)
-                    if d.ok { scratchPoly.append(V2(d.u, d.v)) }
-                }
-                if scratchPoly.count >= 3 {
-                    let tc = V4(GlobalPalette.tongue.x, GlobalPalette.tongue.y, GlobalPalette.tongue.z, visAlpha)
-                    emitConvexFan(scratchPoly, color: tc, out: &out)
-                }
-                if mOpen > 0.35 {
-                    let wc = V4(1, 1, 1, visAlpha)
-                    for sgn in [Float(1.0), -1.0] {
-                        let p0 = dec(sgn * b * 0.74, yBase - 0.5 * mOpen)
-                        let p1 = dec(sgn * b * 0.34, yBase + 0.3 * mOpen)
-                        let p2 = dec(sgn * b * 0.52, yBase - 4.2 * mOpen)
-                        if p0.ok && p1.ok && p2.ok {
-                            emitTri(V2(p0.u, p0.v), V2(p1.u, p1.v), V2(p2.u, p2.v), color: wc, clipToBody: 0, out: &out)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 额头 8 瓣加载指示圈
-        let spAlpha = CatMath.clamp(pose.spinner.alpha, 0, 1) * CatMath.smoothstep(-0.5, -0.15, headAxisZ.y * se + headAxisZ.z * ce)
-        if spAlpha > 0.01 {
-            let dec = makeDecal(0, dim.spinEl, 5.0)
-            let wR = dim.spinR
-            let halfSeg = (dim.spokeL - dim.spokeW) * 0.5
-            let capR = dim.spokeW * 0.5
-            let phase = pose.spinner.phase - floor(pose.spinner.phase)
-            for i in 0..<8 {
-                let e = Float(i) / 8.0 * CatMath.tau
-                let sn = sin(e), cs = cos(e)
-                func mp(_ ba: Float, _ ua: Float) -> DecalPt { dec(-(sn * ba) - cs * ua, cs * ba - sn * ua) }
-                let ctr = mp(wR, 0)
-                let vis = ctr.ok ? CatMath.smoothstep(0.16, 0.42, ctr.f) : 0
-                if vis < 0.02 { continue }
-                let k = (phase - Float(i) / 8.0) - floor(phase - Float(i) / 8.0)
-                let f = CatMath.smoothstep(0.12, 0.98, k)
-                let rgb = coat.spinBright + (coat.spinDim - coat.spinBright) * f
-                let col = V4(rgb.x, rgb.y, rgb.z, spAlpha * vis)
-                scratchPoly.removeAll(keepingCapacity: true)
-                for bIdx in 0..<14 {
-                    let ua: Float = bIdx < 7 ? 1.0 : -1.0
-                    let aa = Float(bIdx % 7) / 6.0 * .pi - .pi * 0.5 + (ua < 0 ? .pi : 0)
-                    let pt = mp(wR + ua * halfSeg + cos(aa) * capR, sin(aa) * capR)
-                    scratchPoly.append(V2(pt.u, pt.v))
-                }
-                emitConvexFan(scratchPoly, color: col, out: &out)
-            }
-        }
-    }
-
-    // MARK: - 矢量三角化工具
-
-    private func emitTri(_ a: V2, _ b: V2, _ c: V2, color: V4, clipToBody: Float, out: inout [VectorVertex]) {
-        let flags = V4(clipToBody, 0, 0, 0)
-        out.append(VectorVertex(pos: a, uv: .zero, color: color, flags: flags))
-        out.append(VectorVertex(pos: b, uv: .zero, color: color, flags: flags))
-        out.append(VectorVertex(pos: c, uv: .zero, color: color, flags: flags))
-    }
-
-    private func emitQuad(_ a: V2, _ b: V2, _ c: V2, _ d: V2, color: V4, clipToBody: Float, out: inout [VectorVertex]) {
-        emitTri(a, b, c, color: color, clipToBody: clipToBody, out: &out)
-        emitTri(a, c, d, color: color, clipToBody: clipToBody, out: &out)
-    }
-
-    private func emitConvexFan(_ pts: [V2], color: V4, clipToBody: Float = 0.0, out: inout [VectorVertex]) {
-        guard pts.count >= 3 else { return }
-        let p0 = pts[0]
-        for i in 1..<(pts.count - 1) {
-            emitTri(p0, pts[i], pts[i + 1], color: color, clipToBody: clipToBody, out: &out)
-        }
-    }
-
-    private func emitDisc(center: V2, radius: Float, segments: Int, color: V4, clipToBody: Float, out: inout [VectorVertex]) {
-        for i in 0..<segments {
-            let a0 = Float(i) / Float(segments) * CatMath.tau
-            let a1 = Float(i + 1) / Float(segments) * CatMath.tau
-            let p1 = center + V2(cos(a0), sin(a0)) * radius
-            let p2 = center + V2(cos(a1), sin(a1)) * radius
-            emitTri(center, p1, p2, color: color, clipToBody: clipToBody, out: &out)
-        }
-    }
-
-    private func emitPolyline(_ pts: [V2], closed: Bool, width: Float, color: V4, out: inout [VectorVertex]) {
-        let n = pts.count
-        guard n >= 2 else { return }
-        let hw = width * 0.5
-        let segCount = closed ? n : n - 1
-        for i in 0..<segCount {
-            let a = pts[i]
-            let b = pts[(i + 1) % n]
-            let d = b - a
-            let l = simd_length(d)
-            if l < 1e-4 { continue }
-            let nx = -d.y / l * hw
-            let ny = d.x / l * hw
-            let off = V2(nx, ny)
-            emitQuad(a + off, b + off, b - off, a - off, color: color, clipToBody: 0.0, out: &out)
-            // 圆头连接
-            emitDisc(center: b, radius: hw, segments: 6, color: color, clipToBody: 0.0, out: &out)
-        }
-        if !closed {
-            emitDisc(center: pts[0], radius: hw, segments: 6, color: color, clipToBody: 0.0, out: &out)
-        }
     }
 }

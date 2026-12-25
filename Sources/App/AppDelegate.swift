@@ -3,7 +3,14 @@ import Carbon.HIToolbox
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let coordinator = OverlayCoordinator()
+    private let preferences = Preferences.shared
+    private let soundEngine = SoundEngine.shared
+    private let renderer = CatRenderer.shared
+    private lazy var coordinator = OverlayCoordinator(
+        preferences: preferences,
+        soundEngine: soundEngine,
+        renderer: renderer
+    )
     private var settingsController: SettingsWindowController?
     private var hotKeyRef: EventHotKeyRef?
     private var sigTermSource: DispatchSourceSignal?
@@ -18,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installSignalHandlers()
         setupStatusItem()
         registerHotKey()
-        if Preferences.shared.enabled {
+        if preferences.enabled {
             coordinator.start()
         }
     }
@@ -56,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshStatusIcon() {
         autoreleasepool {
             guard let btn = statusItem.button else { return }
-            let coat = Preferences.shared.coat
+            let coat = preferences.coat
             let pose = CatClips.sit(0)
             let iconSolver = SkeletonSolver()
             let iconFrame = SolvedCatFrame()
@@ -69,7 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 viewScale: V4(42, 42, 0, -48),
                 out: iconFrame
             )
-            if let cg = CatRenderer.shared.renderToCGImage(iconFrame, pixelSize: 44, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+            if let cg = renderer.renderToCGImage(iconFrame, pixelSize: 44, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
                 let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
                 img.isTemplate = false
                 btn.image = img
@@ -78,8 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 btn.image = nil
                 btn.title = coat == .orange ? "橘" : "猫"
             }
-            btn.alphaValue = Preferences.shared.enabled ? 1.0 : 0.45
-            btn.toolTip = Preferences.shared.enabled
+            btn.alphaValue = preferences.enabled ? 1.0 : 0.45
+            btn.toolTip = preferences.enabled
                 ? "Cat Cursor（\(coat.displayName)）· 左击暂停 · 右击菜单"
                 : "Cat Cursor（已暂停）· 左击启用 · 右击菜单"
         }
@@ -99,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func popupContextMenu(from button: NSStatusBarButton) {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let prefs = Preferences.shared
+        let prefs = preferences
 
         func addItem(_ title: String, _ action: Selector, key: String = "", mods: NSEvent.ModifierFlags = []) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -121,14 +128,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setEnabled(_ enabled: Bool) {
-        Preferences.shared.enabled = enabled
+        preferences.enabled = enabled
         if enabled { coordinator.start() } else { coordinator.stop() }
         refreshStatusIcon()
         settingsController?.syncEnabledState(enabled)
     }
 
     @objc private func toggleEnabled() {
-        setEnabled(!Preferences.shared.enabled)
+        setEnabled(!preferences.enabled)
     }
 
     @objc private func toggleYarn() {
@@ -142,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
-        let sc = SettingsWindowController()
+        let sc = SettingsWindowController(preferences: preferences, soundEngine: soundEngine)
         sc.onClose = { [weak self] in
             self?.settingsController = nil
         }
@@ -157,8 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.coordinator.refreshScale()
         }
         sc.onCursorHideChanged = { [weak self] in
-            if !Preferences.shared.hideNativeCursor {
-                self?.coordinator.pointerOverlay.restore()
+            guard let self else { return }
+            if !self.preferences.hideNativeCursor {
+                self.coordinator.pointerOverlay.restore()
             }
         }
         sc.onPauseFullscreenChanged = { [weak self] in

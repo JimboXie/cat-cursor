@@ -1,10 +1,18 @@
 import Foundation
+import os
 
-/// 用户偏好持久化（纯 UserDefaults，无重型依赖）
+/// 跨线程只读音频偏好快照（值类型，避免后台线程与主线程竞争）
+struct AudioSettingsSnapshot: Equatable {
+    let soundEnabled: Bool
+    let volume: Float
+}
+
+/// 用户偏好持久化（纯 UserDefaults + os_unfair_lock 线程安全读写，无重型依赖）
 final class Preferences {
     static let shared = Preferences()
 
     private let defaults = UserDefaults.standard
+    private var lock = os_unfair_lock()
 
     private enum Key {
         static let enabled = "catcursor.enabled"
@@ -17,54 +25,152 @@ final class Preferences {
         static let pauseInFullscreen = "catcursor.pauseInFullscreen"
     }
 
+    private var _enabled: Bool
+    private var _coat: CoatId
+    private var _hideNativeCursor: Bool
+    private var _hideTyping: Bool
+    private var _soundEnabled: Bool
+    private var _volume: Float
+    private var _scale: Float
+    private var _pauseInFullscreen: Bool
+
     var enabled: Bool {
-        didSet { defaults.set(enabled, forKey: Key.enabled) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _enabled
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _enabled = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue, forKey: Key.enabled)
+        }
     }
 
     var coat: CoatId {
-        didSet { defaults.set(coat.rawValue, forKey: Key.coat) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _coat
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _coat = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue.rawValue, forKey: Key.coat)
+        }
     }
 
     /// 私有 CGS 隐藏系统默认箭头开关（默认开启，可随时切回原生光标）
     var hideNativeCursor: Bool {
-        didSet { defaults.set(hideNativeCursor, forKey: Key.hideNativeCursor) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _hideNativeCursor
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _hideNativeCursor = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue, forKey: Key.hideNativeCursor)
+        }
     }
 
     /// 打字时自动淡出避让开关
     var hideTyping: Bool {
-        didSet { defaults.set(hideTyping, forKey: Key.hideTyping) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _hideTyping
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _hideTyping = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue, forKey: Key.hideTyping)
+        }
     }
 
     var soundEnabled: Bool {
-        didSet { defaults.set(soundEnabled, forKey: Key.soundEnabled) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _soundEnabled
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _soundEnabled = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue, forKey: Key.soundEnabled)
+        }
     }
 
     var volume: Float {
-        didSet { defaults.set(CatMath.clamp(volume, 0.0, 1.0), forKey: Key.volume) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _volume
+        }
+        set {
+            let clamped = CatMath.clamp(newValue, 0.0, 1.0)
+            os_unfair_lock_lock(&lock)
+            _volume = clamped
+            os_unfair_lock_unlock(&lock)
+            defaults.set(clamped, forKey: Key.volume)
+        }
     }
 
     /// 默认缩放 1.16（116%），支持滑块/滚轮调节 50% ~ 150%
     var scale: Float {
-        didSet { defaults.set(CatMath.clamp(scale, 0.5, 1.5), forKey: Key.scale) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _scale
+        }
+        set {
+            let clamped = CatMath.clamp(newValue, 0.5, 1.5)
+            os_unfair_lock_lock(&lock)
+            _scale = clamped
+            os_unfair_lock_unlock(&lock)
+            defaults.set(clamped, forKey: Key.scale)
+        }
     }
 
     /// 前台全屏应用/视频时自动 0Hz 暂停（默认关闭）
     var pauseInFullscreen: Bool {
-        didSet { defaults.set(pauseInFullscreen, forKey: Key.pauseInFullscreen) }
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _pauseInFullscreen
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _pauseInFullscreen = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue, forKey: Key.pauseInFullscreen)
+        }
+    }
+
+    /// 原子读取音频开关与音量快照
+    var audioSnapshot: AudioSettingsSnapshot {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return AudioSettingsSnapshot(soundEnabled: _soundEnabled, volume: _volume)
     }
 
     private init() {
-        enabled = defaults.object(forKey: Key.enabled) as? Bool ?? true
+        _enabled = defaults.object(forKey: Key.enabled) as? Bool ?? true
         if let raw = defaults.string(forKey: Key.coat), let c = CoatId(rawValue: raw) {
-            coat = c
+            _coat = c
         } else {
-            coat = .black
+            _coat = .black
         }
-        hideNativeCursor = defaults.object(forKey: Key.hideNativeCursor) as? Bool ?? true
-        hideTyping = defaults.object(forKey: Key.hideTyping) as? Bool ?? true
-        soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
-        volume = defaults.object(forKey: Key.volume) as? Float ?? 0.8
-        scale = CatMath.clamp(defaults.object(forKey: Key.scale) as? Float ?? 1.16, 0.5, 1.5)
-        pauseInFullscreen = defaults.object(forKey: Key.pauseInFullscreen) as? Bool ?? false
+        _hideNativeCursor = defaults.object(forKey: Key.hideNativeCursor) as? Bool ?? true
+        _hideTyping = defaults.object(forKey: Key.hideTyping) as? Bool ?? true
+        _soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
+        _volume = CatMath.clamp(defaults.object(forKey: Key.volume) as? Float ?? 0.8, 0.0, 1.0)
+        _scale = CatMath.clamp(defaults.object(forKey: Key.scale) as? Float ?? 1.16, 0.5, 1.5)
+        _pauseInFullscreen = defaults.object(forKey: Key.pauseInFullscreen) as? Bool ?? false
     }
 }

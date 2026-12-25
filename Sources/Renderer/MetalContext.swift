@@ -12,8 +12,7 @@ final class MetalContext {
     let commandQueue: MTLCommandQueue
 
     let psoBuildParts: MTLComputePipelineState
-    let psoBlurH: MTLComputePipelineState
-    let psoBlurV: MTLComputePipelineState
+    let psoBlur3x3: MTLComputePipelineState
     let psoMergeTail: MTLComputePipelineState
 
     let psoShadow: MTLRenderPipelineState
@@ -71,8 +70,7 @@ final class MetalContext {
         }
 
         self.psoBuildParts = makeCompute("sdf_build_parts")
-        self.psoBlurH = makeCompute("sdf_blur_h")
-        self.psoBlurV = makeCompute("sdf_blur_v")
+        self.psoBlur3x3 = makeCompute("sdf_blur_3x3")
         self.psoMergeTail = makeCompute("sdf_merge_tail")
 
         self.psoShadow = makeRender(vs: "cat_composite_vs", fs: "cat_shadow_fs", blend: false)

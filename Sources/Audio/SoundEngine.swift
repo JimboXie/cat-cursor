@@ -53,12 +53,27 @@ final class SoundEngine {
     private var meowIndex = 0
     private var activeFallPlayer: AVAudioPlayerNode?
     private var idleTimer: DispatchSourceTimer?
+    private var timerRunning = false
+    private var cfgSoundEnabled: Bool
+    private var cfgVolume: Float
     private var previewStopWork: DispatchWorkItem?
     private var previewLoopActive = false
     private var previewMeowCursor = 0
 
     private init() {
+        let snap = Preferences.shared.audioSnapshot
+        self.cfgSoundEnabled = snap.soundEnabled
+        self.cfgVolume = snap.volume
         loadManifest()
+    }
+
+    deinit {
+        if let t = idleTimer {
+            if !timerRunning {
+                t.resume()
+            }
+            t.cancel()
+        }
     }
 
     private func loadManifest() {
@@ -92,15 +107,28 @@ final class SoundEngine {
         loopPlayer.volume = 0
 
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 0.05, repeating: 0.05)
         t.setEventHandler { [weak self] in self?.tickLocked() }
-        t.resume()
+        // 按需启动：仅在引擎活跃时 resume，空闲停机后 suspend 实现 0Hz 零唤醒
         idleTimer = t
+        timerRunning = false
+    }
+
+    private func resumeTimerIfNeededLocked() {
+        guard let t = idleTimer, !timerRunning else { return }
+        t.schedule(deadline: .now() + 0.05, repeating: 0.05)
+        t.resume()
+        timerRunning = true
+    }
+
+    private func suspendTimerIfNeededLocked() {
+        guard let t = idleTimer, timerRunning else { return }
+        t.suspend()
+        timerRunning = false
     }
 
     private func startEngineIfNeededLocked() -> Bool {
         ensureSetupLocked()
-        masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+        masterMixer.outputVolume = cfgSoundEnabled ? cfgVolume : 0
         if !engine.isRunning {
             do {
                 try engine.start()
@@ -109,6 +137,7 @@ final class SoundEngine {
             }
         }
         lastActivityTime = ProcessInfo.processInfo.systemUptime
+        resumeTimerIfNeededLocked()
         return true
     }
 
@@ -207,7 +236,7 @@ final class SoundEngine {
     }
 
     private func playShortLocked(_ key: String, rate: Float = 1.0, vary: Float = 0.1, gain: Float = 1.0, gap: Double = 0.04, group: String? = nil) {
-        guard Preferences.shared.soundEnabled else { return }
+        guard cfgSoundEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let gKey = group ?? key
         if let last = lastPlayedAt[gKey], now - last < gap { return }
@@ -226,7 +255,7 @@ final class SoundEngine {
     }
 
     private func setLoopLocked(_ desiredKey: String?, rate: Float = 1.0, fadeIn: Float = 0.35, fadeOut: Float = 0.6) {
-        guard let key = desiredKey, Preferences.shared.soundEnabled else {
+        guard let key = desiredKey, cfgSoundEnabled else {
             if loopPlaying {
                 loopTargetGain = 0.0
                 loopFadeSpeed = 1.0 / max(0.05, fadeOut)
@@ -296,10 +325,11 @@ final class SoundEngine {
         if idleSec > 10.0 {
             let hasEvictable = !loopBuffers.isEmpty || buffers.keys.contains(where: { !Self.residentKeys.contains($0) })
             if engine.isRunning || hasEvictable {
-                // 空闲 10s 彻底 stop 并释放非常驻大 PCM 缓冲（仅保留 ~30 KB 的 pat/pats）
+                // 空闲 10s 彻底 stop 并释放非常驻大 PCM 缓冲（仅保留 ~30 KB 的 pat/pats），随后挂起定时器至 0Hz
                 engine.stop()
                 evictNonResidentCachesLocked()
             }
+            suspendTimerIfNeededLocked()
         }
     }
 
@@ -367,18 +397,28 @@ final class SoundEngine {
         }
     }
 
-    func updateVolume() {
+    func applyConfig(enabled: Bool, volume: Float) {
+        let clamped = CatMath.clamp(volume, 0.0, 1.0)
         queue.async {
-            self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
-            if !Preferences.shared.soundEnabled {
+            self.cfgSoundEnabled = enabled
+            self.cfgVolume = clamped
+            self.masterMixer.outputVolume = enabled ? clamped : 0
+            if !enabled {
                 self.loopPlayer.stop()
                 self.loopPlaying = false
                 self.activeLoopKey = nil
                 self.loopTargetGain = 0
                 for n in self.shortNodes { n.player.stop() }
-                if self.engine.isRunning { self.engine.pause() }
+                if self.engine.isRunning { self.engine.stop() }
+                self.evictNonResidentCachesLocked()
+                self.suspendTimerIfNeededLocked()
             }
         }
+    }
+
+    func updateVolume() {
+        let snap = Preferences.shared.audioSnapshot
+        applyConfig(enabled: snap.soundEnabled, volume: snap.volume)
     }
 
     /// 设置面板试听接口（按当前选中猫音调播放；试听音量不低于 0.4；循环音 3s 自动淡出）
@@ -393,7 +433,7 @@ final class SoundEngine {
                 if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                 return
             }
-            self.masterMixer.outputVolume = max(0.4, Preferences.shared.volume)
+            self.masterMixer.outputVolume = max(0.4, self.cfgVolume)
 
             let catRate = coat.config.playbackRate
             let isLoop: Bool
@@ -443,7 +483,7 @@ final class SoundEngine {
                     self.previewLoopActive = false
                     self.previewStopWork = nil
                     self.setLoopLocked(nil, fadeOut: 0.35)
-                    self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+                    self.masterMixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
                     if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                 }
                 self.previewStopWork = work
@@ -466,7 +506,7 @@ final class SoundEngine {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.previewStopWork = nil
-                    self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+                    self.masterMixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
                     if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                 }
                 self.previewStopWork = work
@@ -487,7 +527,7 @@ final class SoundEngine {
                 self.loopTargetGain = 0
             }
             for n in self.shortNodes { n.player.stop() }
-            self.masterMixer.outputVolume = Preferences.shared.soundEnabled ? Preferences.shared.volume : 0
+            self.masterMixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
         }
     }
 
@@ -501,8 +541,15 @@ final class SoundEngine {
             activeLoopKey = nil
             loopTargetGain = 0
             for n in shortNodes { n.player.stop() }
-            if engine.isRunning { engine.pause() }
+            if engine.isRunning { engine.stop() }
+            evictNonResidentCachesLocked()
+            suspendTimerIfNeededLocked()
         }
+    }
+
+    /// 供 `--logictest` 断言空闲定时器是否已 0Hz 挂起
+    var isIdleTimerRunningForTest: Bool {
+        queue.sync { timerRunning }
     }
 
     /// 供 `--selftest`/`--logictest` 校验全部 14 段音频均可解码为 22.05kHz 单声道并立即释放临时缓冲
@@ -527,6 +574,7 @@ final class SoundEngine {
             for n in shortNodes { n.player.stop() }
             engine.stop()
             evictNonResidentCachesLocked(includeResident: true)
+            suspendTimerIfNeededLocked()
         }
     }
 }

@@ -10,6 +10,9 @@ enum SystemPointer {
     private typealias VisibleFn = @convention(c) () -> UInt32
 
     private static var hidden = false
+    private static var forceShowBurstCount = 0
+    private static var forceShowWindowStart: CFTimeInterval = 0
+    private static var backoffUntil: CFTimeInterval = 0
     private static let handle = dlopen(nil, RTLD_NOW)
 
     private static let isReady: Bool = {
@@ -47,6 +50,20 @@ enum SystemPointer {
                 hidden = true
             }
         } else if isVisible {
+            // 若第三方应用（远控/游戏）持续抢夺光标，1s 内超过 5 次强制回显则退避 1.5s 避免 IPC 抖动与闪烁
+            let now = CACurrentMediaTime()
+            if now < backoffUntil { return }
+            if now - forceShowWindowStart > 1.0 {
+                forceShowWindowStart = now
+                forceShowBurstCount = 1
+            } else {
+                forceShowBurstCount += 1
+            }
+            if forceShowBurstCount >= 5 {
+                backoffUntil = now + 1.5
+                forceShowBurstCount = 0
+                return
+            }
             // macOS 切换前台应用时会重新显示箭头，先释放再压制
             CGDisplayShowCursor(CGMainDisplayID())
             CGDisplayHideCursor(CGMainDisplayID())
@@ -54,6 +71,8 @@ enum SystemPointer {
     }
 
     static func show() {
+        forceShowBurstCount = 0
+        backoffUntil = 0
         if hidden {
             CGDisplayShowCursor(CGMainDisplayID())
             hidden = false
@@ -85,6 +104,8 @@ final class PointerOverlay {
     private var pollAccum: Double = 0
     private var tick = 0
     private var shown = false
+    private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var lastAlpha: CGFloat = -1
 
     init() {
         let size = CGSize(width: 96, height: 96)
@@ -146,8 +167,16 @@ final class PointerOverlay {
             let bs = max(1.0, screenScale)
             let ox = ((pointer.x - 48) * bs).rounded() / bs
             let oy = ((pointer.y - 48) * bs).rounded() / bs
-            panel.setFrameOrigin(CGPoint(x: ox, y: oy))
-            panel.alphaValue = typingHidden ? 0.0 : 1.0
+            let newOrigin = CGPoint(x: ox, y: oy)
+            if newOrigin != lastOrigin {
+                lastOrigin = newOrigin
+                panel.setFrameOrigin(newOrigin)
+            }
+            let targetAlpha: CGFloat = typingHidden ? 0.0 : 1.0
+            if targetAlpha != lastAlpha {
+                lastAlpha = targetAlpha
+                panel.alphaValue = targetAlpha
+            }
 
             if let seed = SystemPointer.cursorSeed {
                 if seed != lastCursorSeed || abs(screenScale - lastScale) >= 0.01 {
@@ -177,13 +206,6 @@ final class PointerOverlay {
             }
         } else {
             restore()
-        }
-    }
-
-    func orderOutTemporarily() {
-        if shown {
-            panel.orderOut(nil)
-            shown = false
         }
     }
 
@@ -229,5 +251,6 @@ final class PointerOverlay {
             panel.orderOut(nil)
             shown = false
         }
+        lastAlpha = -1
     }
 }

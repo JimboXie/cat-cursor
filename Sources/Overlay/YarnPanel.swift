@@ -7,6 +7,8 @@ final class YarnPanel {
     private var panel: NSPanel?
     private var view: YarnView?
     private let panelSize: CGFloat = 180.0
+    private var lastOrderedAboveCat: Bool?
+    private var lastRelativeWindowNumber = 0
 
     var isPresent: Bool { panel != nil }
     var isMoving: Bool { physics.moving }
@@ -45,6 +47,8 @@ final class YarnPanel {
             panel = w
             view = yv
         }
+        lastOrderedAboveCat = nil
+        lastRelativeWindowNumber = 0
         physics.spawn(at: pos, scale: scale)
         placeWindow()
         panel?.orderFrontRegardless()
@@ -52,28 +56,30 @@ final class YarnPanel {
     }
 
     func dismiss() {
+        lastOrderedAboveCat = nil
+        lastRelativeWindowNumber = 0
         physics.dismiss()
         panel?.orderOut(nil)
         panel = nil
         view = nil
     }
 
-    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, catPos: CGPoint, catWindowNumber: Int) {
+    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, catPos: CGPoint, catWindowNumber: Int, visibleScreenFrames: [CGRect]) {
         guard let panel, let view else { return }
         physics.scale = scale
         let wasMoving = physics.moving
-        let screens = NSScreen.screens.map(\.visibleFrame)
-        physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screens: screens)
+        physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screens: visibleScreenFrames)
 
         if wasMoving || physics.moving {
             placeWindow()
             view.needsDisplay = true
         }
-        // 按 Y（地面深度）动态排序毛线球与猫的前后遮挡
-        if physics.center.y < catPos.y {
-            panel.order(.above, relativeTo: catWindowNumber)
-        } else {
-            panel.order(.below, relativeTo: catWindowNumber)
+        // 按 Y（地面深度）动态排序毛线球与猫的前后遮挡，仅在相对关系变化时调用 WindowServer order
+        let shouldBeAbove = physics.center.y < catPos.y
+        if lastOrderedAboveCat != shouldBeAbove || lastRelativeWindowNumber != catWindowNumber {
+            lastOrderedAboveCat = shouldBeAbove
+            lastRelativeWindowNumber = catWindowNumber
+            panel.order(shouldBeAbove ? .above : .below, relativeTo: catWindowNumber)
         }
     }
 

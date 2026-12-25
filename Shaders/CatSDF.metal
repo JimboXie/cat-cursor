@@ -29,6 +29,8 @@ struct SDFUniforms {
     float4 colorsSticker;
     float4 viewScale;     // viewHalfW, viewHalfH, centerOffsetX, centerOffsetY
     float4 drawFlags;     // renderScale, rimWidthLogic, showRim, reserved
+    float4 totalBounds;   // minX, minY, maxX, maxY（整猫线段并集包围盒）
+    float4 shadowBounds;  // minX, minY, maxX, maxY（地面投影 pG 空间包围盒）
 };
 
 constant float SDF_MAX_DIST = 30.0f;
@@ -114,125 +116,147 @@ kernel void sdf_build_parts(
     if (int(gid.x) >= gridW || int(gid.y) >= gridH) return;
 
     float2 p = u.gridBounds.xy + (float2(gid) + 0.5f) * u.gridBounds.z;
-    float partD[9];
-    for (int i = 0; i < 9; ++i) partD[i] = SDF_MAX_DIST;
-
+    int elCount = u.counts.x;
     int segCount = u.counts.y;
-    for (int s = 0; s < segCount; ++s) {
-        SegmentGPU seg = segments[s];
-        if (p.x < seg.bounds.x || p.x > seg.bounds.z || p.y < seg.bounds.y || p.y > seg.bounds.w) {
-            continue;
+
+    float mergedNoTail = SDF_MAX_DIST;
+    float tailD = SDF_MAX_DIST;
+    float rimMask = 0.0f;
+
+    // 整猫 AABB 早退：跳过外围空白像素的线段 SDF 循环与内轮廓判定
+    bool inBodyBox = (p.x >= u.totalBounds.x && p.x <= u.totalBounds.z &&
+                      p.y >= u.totalBounds.y && p.y <= u.totalBounds.w);
+    if (inBodyBox) {
+        float partD[9];
+        for (int i = 0; i < 9; ++i) partD[i] = SDF_MAX_DIST;
+
+        for (int s = 0; s < segCount; ++s) {
+            SegmentGPU seg = segments[s];
+            if (p.x < seg.bounds.x || p.x > seg.bounds.z || p.y < seg.bounds.y || p.y > seg.bounds.w) {
+                continue;
+            }
+            int part = seg.meta.z;
+            EllipsoidGPU ea = ellipsoids[seg.meta.x];
+            EllipsoidGPU eb = ellipsoids[seg.meta.y];
+            float cur = partD[part];
+            if (cur < -7.0f) continue;
+            float d = capsuleSupportDist(p, ea, eb, seg.params.y);
+            partD[part] = sminPoly(cur, d, seg.params.x);
         }
-        int part = seg.meta.z;
-        EllipsoidGPU ea = ellipsoids[seg.meta.x];
-        EllipsoidGPU eb = ellipsoids[seg.meta.y];
-        float cur = partD[part];
-        if (cur < -7.0f) continue;
-        float d = capsuleSupportDist(p, ea, eb, seg.params.y);
-        partD[part] = sminPoly(cur, d, seg.params.x);
+
+        // 与 app.js `Aq()` 相同的部位平滑合并顺序
+        float dBody = partD[0];
+        float dE = sminPoly(dBody, partD[6], 4.0f);
+        float legBlend = u.blendParams.x;
+        for (int leg = 1; leg <= 4; ++leg) {
+            dE = min(dE, sminPoly(dBody, partD[leg], legBlend));
+        }
+        float headEar = sminPoly(partD[6], min(partD[7], partD[8]), u.blendParams.y);
+        mergedNoTail = min(dE, headEar);
+        tailD = partD[5];
+
+        // 内轮廓边缘遮挡判定（还原黑猫 #414141 与橘猫 #B4520F 的清晰立体分界线）
+        float rimW = max(1.35f, u.drawFlags.y * 1.45f);
+        if (mergedNoTail < 0.0f && u.drawFlags.z > 0.5f) {
+            float eLTipDist = length(p - u.earTips.xy);
+            float eRTipDist = length(p - u.earTips.zw);
+            for (int pt = 1; pt <= 8; ++pt) {
+                float pd = partD[pt];
+                if (pd >= 0.0f || pd < -(rimW + 0.8f)) continue;
+                float selfD = queryDepth(p, ellipsoids, elCount, ~(1 << pt));
+                if (selfD < -1e7f) continue;
+                int skipMask = (1 << pt);
+                float eLo = 0.6f, eHi = 3.2f;
+                if (pt == 6) {
+                    skipMask |= (1 << 7) | (1 << 8);
+                    eLo = 0.8f; eHi = 4.6f;
+                } else if (pt >= 7) {
+                    skipMask |= (1 << 6);
+                    eLo = 4.5f; eHi = 13.0f;
+                }
+                float behindD = queryDepth(p, ellipsoids, elCount, skipMask);
+                if (behindD > -1e7f && behindD < selfD + 0.6f) {
+                    float k = smoothstep_fast(eLo, eHi, selfD - behindD) * smoothstep_fast(0.0f, 1.8f, -mergedNoTail);
+                    if (pt == 7) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, eLTipDist));
+                    if (pt == 8) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, eRTipDist));
+                    float edgeFade = smoothstep_fast(rimW + 0.4f, 0.2f, -pd);
+                    rimMask = max(rimMask, k * edgeFade);
+                }
+            }
+        }
     }
 
-    // 与 app.js `Aq()` 相同的部位平滑合并顺序
-    float dBody = partD[0];
-    float dE = sminPoly(dBody, partD[6], 4.0f);
-    float legBlend = u.blendParams.x;
-    for (int leg = 1; leg <= 4; ++leg) {
-        dE = min(dE, sminPoly(dBody, partD[leg], legBlend));
-    }
-    float headEar = sminPoly(partD[6], min(partD[7], partD[8]), u.blendParams.y);
-    float mergedNoTail = min(dE, headEar);
-    float tailD = partD[5];
-
-    // 地面投影透明度估算（地面压扁坐标 pG = (x, y / sinElev)，间隔采样提升 GPU 性能）
+    // 地面投影透明度估算（pG 空间 AABB 早退 + 间隔采样提升 GPU 性能）
     float sinE = max(0.1f, u.shadowOrigin.w);
     float2 pG = float2(p.x, p.y / sinE);
-    float shScale = u.shadowOrigin.z;
-    float2 rootXZ = u.shadowOrigin.xy;
-    float minShadowD = 1e9f;
-    int elCount = u.counts.x;
-    for (int i = 0; i < elCount; i += 2) {
-        EllipsoidGPU e = ellipsoids[i];
-        float2 c = rootXZ + (e.shadowPosCov.xy - rootXZ) * shScale;
-        float2 dp = pG - c;
-        if (dot(dp, dp) > 3600.0f) continue;
-        float s00 = e.shadowPosCov.z * shScale * shScale;
-        float s01 = e.shadowPosCov.w * shScale * shScale;
-        float s11 = e.shadowExtra.x * shScale * shScale;
-        float spread = 0.55f + max(0.0f, e.centerDepthY.w) / 38.0f;
-        float det = s00 * s11 - s01 * s01;
-        if (det <= 1e-4f) continue;
-        float qVal = (dp.x * dp.x * s11 - 2.0f * dp.x * dp.y * s01 + dp.y * dp.y * s00) / det;
-        float rApprox = sqrt(max(1.0f, (s00 + s11) * 0.5f));
-        float dSh = (sqrt(max(0.0f, qVal)) - 1.0f) * rApprox / max(0.35f, spread);
-        minShadowD = min(minShadowD, dSh);
-    }
-    // 等效原网页 8 层 [-4.5..+4.5] 渐进叠加半影
-    float shadowCov = smoothstep_fast(5.8f, -4.5f, minShadowD);
-
-    // 内轮廓边缘遮挡判定（还原黑猫 #414141 与橘猫 #B4520F 的清晰立体分界线）
-    float rimMask = 0.0f;
-    float rimW = max(1.35f, u.drawFlags.y * 1.45f);
-    if (mergedNoTail < 0.0f && u.drawFlags.z > 0.5f) {
-        float eLTipDist = length(p - u.earTips.xy);
-        float eRTipDist = length(p - u.earTips.zw);
-        for (int pt = 1; pt <= 8; ++pt) {
-            float pd = partD[pt];
-            if (pd >= 0.0f || pd < -(rimW + 0.8f)) continue;
-            float selfD = queryDepth(p, ellipsoids, elCount, ~(1 << pt));
-            if (selfD < -1e7f) continue;
-            int skipMask = (1 << pt);
-            float eLo = 0.6f, eHi = 3.2f;
-            if (pt == 6) {
-                skipMask |= (1 << 7) | (1 << 8);
-                eLo = 0.8f; eHi = 4.6f;
-            } else if (pt >= 7) {
-                skipMask |= (1 << 6);
-                eLo = 4.5f; eHi = 13.0f;
-            }
-            float behindD = queryDepth(p, ellipsoids, elCount, skipMask);
-            if (behindD > -1e7f && behindD < selfD + 0.6f) {
-                float k = smoothstep_fast(eLo, eHi, selfD - behindD) * smoothstep_fast(0.0f, 1.8f, -mergedNoTail);
-                if (pt == 7) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, eLTipDist));
-                if (pt == 8) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, eRTipDist));
-                float edgeFade = smoothstep_fast(rimW + 0.4f, 0.2f, -pd);
-                rimMask = max(rimMask, k * edgeFade);
-            }
+    float shadowCov = 0.0f;
+    bool inShadowBox = (pG.x >= u.shadowBounds.x && pG.x <= u.shadowBounds.z &&
+                        pG.y >= u.shadowBounds.y && pG.y <= u.shadowBounds.w);
+    if (inShadowBox) {
+        float shScale = u.shadowOrigin.z;
+        float2 rootXZ = u.shadowOrigin.xy;
+        float minShadowD = 1e9f;
+        for (int i = 0; i < elCount; i += 2) {
+            EllipsoidGPU e = ellipsoids[i];
+            float2 c = rootXZ + (e.shadowPosCov.xy - rootXZ) * shScale;
+            float2 dp = pG - c;
+            if (dot(dp, dp) > 3600.0f) continue;
+            float s00 = e.shadowPosCov.z * shScale * shScale;
+            float s01 = e.shadowPosCov.w * shScale * shScale;
+            float s11 = e.shadowExtra.x * shScale * shScale;
+            float spread = 0.55f + max(0.0f, e.centerDepthY.w) / 38.0f;
+            float det = s00 * s11 - s01 * s01;
+            if (det <= 1e-4f) continue;
+            float qVal = (dp.x * dp.x * s11 - 2.0f * dp.x * dp.y * s01 + dp.y * dp.y * s00) / det;
+            float rApprox = sqrt(max(1.0f, (s00 + s11) * 0.5f));
+            float dSh = (sqrt(max(0.0f, qVal)) - 1.0f) * rApprox / max(0.35f, spread);
+            minShadowD = min(minShadowD, dSh);
         }
+        // 等效原网页 8 层 [-4.5..+4.5] 渐进叠加半影
+        shadowCov = smoothstep_fast(5.8f, -4.5f, minShadowD);
     }
 
     outA.write(float4(mergedNoTail, tailD, shadowCov, mergedNoTail), gid);
     outRim.write(float4(rimMask, 0.0f, 0.0f, 0.0f), gid);
 }
 
-// MARK: - Compute Pass 2: 可分离 [1,2,1]/4 平滑卷积（仅平滑 R 通道主轮廓）
+// MARK: - Compute Pass 2: threadgroup 共享内存合并 3×3 平滑卷积（等价 [1,2,1]⊗[1,2,1]/16，仅平滑 R 通道）
 
-kernel void sdf_blur_h(
+kernel void sdf_blur_3x3(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
     constant SDFUniforms &u [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     int w = u.counts.z, h = u.counts.w;
-    if (int(gid.x) >= w || int(gid.y) >= h) return;
-    float4 c = inTex.read(gid);
-    float l = inTex.read(uint2(max(0, int(gid.x) - 1), gid.y)).r;
-    float r = inTex.read(uint2(min(w - 1, int(gid.x) + 1), gid.y)).r;
-    c.r = (l + 2.0f * c.r + r) * 0.25f;
-    outTex.write(c, gid);
-}
+    threadgroup float tile[18][18];
 
-kernel void sdf_blur_v(
-    texture2d<float, access::read> inTex [[texture(0)]],
-    texture2d<float, access::write> outTex [[texture(1)]],
-    constant SDFUniforms &u [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    int w = u.counts.z, h = u.counts.w;
+    int baseX = int(tgid.x) * 16 - 1;
+    int baseY = int(tgid.y) * 16 - 1;
+    int lx = int(lid.x);
+    int ly = int(lid.y);
+
+    // 全部 16×16 线程协作填充 18×18 共享内存（包含 1px 边界 halo 与 4 个角点）
+    for (int ty = ly; ty < 18; ty += 16) {
+        int sy = clamp(baseY + ty, 0, h - 1);
+        for (int tx = lx; tx < 18; tx += 16) {
+            int sx = clamp(baseX + tx, 0, w - 1);
+            tile[ty][tx] = inTex.read(uint2(sx, sy)).r;
+        }
+    }
+
+    // 禁止在 barrier 之前对越界线程提前 return
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (int(gid.x) >= w || int(gid.y) >= h) return;
+
     float4 c = inTex.read(gid);
-    float t = inTex.read(uint2(gid.x, max(0, int(gid.y) - 1))).r;
-    float b = inTex.read(uint2(gid.x, min(h - 1, int(gid.y) + 1))).r;
-    c.r = (t + 2.0f * c.r + b) * 0.25f;
+    float rTop = tile[ly    ][lx] + 2.0f * tile[ly    ][lx + 1] + tile[ly    ][lx + 2];
+    float rMid = tile[ly + 1][lx] + 2.0f * tile[ly + 1][lx + 1] + tile[ly + 1][lx + 2];
+    float rBot = tile[ly + 2][lx] + 2.0f * tile[ly + 2][lx + 1] + tile[ly + 2][lx + 2];
+    c.r = (rTop + 2.0f * rMid + rBot) * 0.0625f;
     outTex.write(c, gid);
 }
 

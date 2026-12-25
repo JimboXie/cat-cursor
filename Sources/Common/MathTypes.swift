@@ -108,7 +108,7 @@ struct SegmentGPU {
     var bounds: V4
 }
 
-/// SDF 计算与合成 Uniforms（对应 Shaders/CatSDF.metal `SDFUniforms`，160 bytes）
+/// SDF 计算与合成 Uniforms（对应 Shaders/CatSDF.metal `SDFUniforms`，192 bytes）
 struct SDFUniforms {
     /// x=gridMinX, y=gridMinY, z=cellSize, w=invCellSize
     var gridBounds: V4
@@ -130,6 +130,10 @@ struct SDFUniforms {
     var viewScale: V4
     /// x=renderScale(用于耳/轮廓线宽计算), y=rimWidthLogic, z=showRim(0/1), w=reserved
     var drawFlags: V4
+    /// x=minX, y=minY, z=maxX, w=maxY（整猫线段并集包围盒，供本体与内轮廓早退）
+    var totalBounds: V4
+    /// x=minX, y=minY, z=maxX, w=maxY（地面投影 pG 空间并集包围盒，供阴影循环早退）
+    var shadowBounds: V4
 }
 
 /// 矢量 FX 顶点（对应 Shaders/CatVectorFX.metal `VectorVertex`，48 bytes）

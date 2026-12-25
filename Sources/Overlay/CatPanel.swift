@@ -15,7 +15,7 @@ final class CatMetalView: NSView {
         // 双缓冲 + 关闭 displaySyncEnabled，由 CADisplayLink 统一节拍（较三缓冲立省 33% 帧缓冲显存）
         metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = false
-        metalLayer.allowsNextDrawableTimeout = true
+        metalLayer.allowsNextDrawableTimeout = false
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.actions = [
             "bounds": NSNull(),
@@ -46,6 +46,16 @@ final class CatMetalView: NSView {
         metalLayer.frame = bounds
         metalLayer.contentsScale = scale
         metalLayer.drawableSize = targetSize
+        CATransaction.commit()
+    }
+
+    /// 暂停/锁屏/全屏避让时缩回 1×1 释放 IOSurface 显存，恢复时由 syncBackingScale 自动还原
+    func releaseDrawableMemory() {
+        let minSize = CGSize(width: 1, height: 1)
+        guard metalLayer.drawableSize != minSize else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.drawableSize = minSize
         CATransaction.commit()
     }
 }

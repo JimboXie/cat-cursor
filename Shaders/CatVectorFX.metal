@@ -12,6 +12,8 @@ struct SDFUniforms {
     float4 colorsSticker;
     float4 viewScale;
     float4 drawFlags;
+    float4 totalBounds;
+    float4 shadowBounds;
 };
 
 struct VectorVertex {

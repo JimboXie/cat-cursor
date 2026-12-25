@@ -97,14 +97,31 @@ final class InputMonitor {
     private var sharedPendingVolume: Float?
     private var sharedMenuOpen = false
     private var sharedFullscreenActive = false
+    private var sharedFullscreenCheckEnabled = false
     private var sharedScreenSizes: [CGSize] = []
     private static let ignoredFullscreenOwners: Set<String> = ["Window Server", "Dock", "Finder", "Wallpaper", "Control Center"]
     private let myPID = ProcessInfo.processInfo.processIdentifier
+    private var lastTrackTyping = true
 
     func updateScreenFrames(_ frames: [CGRect]) {
         os_unfair_lock_lock(&stateLock)
         sharedScreenSizes = frames.map(\.size)
         os_unfair_lock_unlock(&stateLock)
+    }
+
+    func setFullscreenCheckEnabled(_ enabled: Bool) {
+        os_unfair_lock_lock(&stateLock)
+        sharedFullscreenCheckEnabled = enabled
+        if !enabled {
+            sharedFullscreenActive = false
+        }
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    /// 供测试与本地监听复用：判断窗口是否属于应忽略的普通应用窗口（如设置面板）
+    static func shouldIgnoreLocalEvent(windowLevelRaw: Int?) -> Bool {
+        guard let level = windowLevelRaw else { return false }
+        return level < 2000
     }
 
     private var busyUntil: CFTimeInterval = 0
@@ -127,7 +144,8 @@ final class InputMonitor {
         os_unfair_lock_unlock(&stateLock)
 
         let timer = DispatchSource.makeTimerSource(queue: pollQueue)
-        timer.schedule(deadline: .now() + 0.05, repeating: 0.35)
+        // 降频至 0.75s，降低多窗口场景下 CGWindowListCopyWindowInfo 对 WindowServer 的锁竞争
+        timer.schedule(deadline: .now() + 0.05, repeating: 0.75)
         timer.setEventHandler { [weak self] in
             self?.backgroundSlowPoll()
         }
@@ -186,6 +204,11 @@ final class InputMonitor {
             monitors.append(gm)
         }
         if let lm = NSEvent.addLocalMonitorForEvents(matching: clickMask, handler: { ev in
+            // 过滤设置面板等普通层级窗口内的鼠标点击，避免点击按钮误触发桌面猫拍爪
+            if (ev.type == .leftMouseDown || ev.type == .rightMouseDown || ev.type == .otherMouseDown),
+               Self.shouldIgnoreLocalEvent(windowLevelRaw: ev.window?.level.rawValue) {
+                return ev
+            }
             onMouse(ev)
             return ev
         }) {
@@ -241,6 +264,7 @@ final class InputMonitor {
             var isFullscreen = false
             os_unfair_lock_lock(&stateLock)
             let screenSizes = sharedScreenSizes
+            let checkFullscreen = sharedFullscreenCheckEnabled
             os_unfair_lock_unlock(&stateLock)
 
             if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
@@ -248,9 +272,10 @@ final class InputMonitor {
                     let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
                     if layer == 101 {
                         isMenu = true
+                        if !checkFullscreen { break }
                         continue
                     }
-                    if !isFullscreen && layer == 0 && !screenSizes.isEmpty {
+                    if checkFullscreen && !isFullscreen && layer == 0 && !screenSizes.isEmpty {
                         if let pid = win[kCGWindowOwnerPID as String] as? pid_t, pid == myPID { continue }
                         let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
                         if alpha <= 0.9 { continue }
@@ -275,7 +300,7 @@ final class InputMonitor {
                 sharedLastVolume = v
             }
             sharedMenuOpen = isMenu
-            if isFullscreen != sharedFullscreenActive {
+            if checkFullscreen && isFullscreen != sharedFullscreenActive {
                 sharedFullscreenActive = isFullscreen
                 fullscreenChanged = isFullscreen
             }
@@ -289,7 +314,7 @@ final class InputMonitor {
         }
     }
 
-    func sample(dt: Double) -> MouseSample {
+    func sample(dt: Double, trackTyping: Bool = true) -> MouseSample {
         var s = MouseSample()
         s.position = NSEvent.mouseLocation
         let buttons = NSEvent.pressedMouseButtons
@@ -320,9 +345,20 @@ final class InputMonitor {
         s.rightClicks = emitted[1]
         s.otherClicks = emitted[2]
 
-        let kc = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
-        s.keyPresses = Int(kc &- prevKeyCount)
-        prevKeyCount = kc
+        if trackTyping {
+            let kc = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+            if !lastTrackTyping {
+                // 从关闭切回开启时同步基线，避免把历史敲击数一次性算作打字
+                s.keyPresses = 0
+            } else {
+                s.keyPresses = Int(kc &- prevKeyCount)
+            }
+            prevKeyCount = kc
+            lastTrackTyping = true
+        } else {
+            s.keyPresses = 0
+            lastTrackTyping = false
+        }
 
         s.scrollDelta = pendingScroll
         pendingScroll = 0

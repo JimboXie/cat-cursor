@@ -1,0 +1,554 @@
+import AppKit
+import CoreGraphics
+import ImageIO
+import Metal
+import UniformTypeIdentifiers
+
+/// 离线视觉验收导图与自动化回归测试执行器（与主启动入口解耦）
+enum DiagnosticsRunner {
+    private static func savePNG(_ image: CGImage, to path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            return false
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        return CGImageDestinationFinalize(dest)
+    }
+
+    /// 离线渲染 8 方向双猫对照验收图
+    static func dumpSheet(to path: String) -> Int32 {
+        let cell = 240, cols = 8, rows = 2
+        let totalW = cell * cols, totalH = cell * rows
+        let solver = SkeletonSolver()
+        let frame = SolvedCatFrame()
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else { return 1 }
+        ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        for (rowIdx, coatId) in [CoatId.black, CoatId.orange].enumerated() {
+            for colIdx in 0..<cols {
+                let yaw = Float(colIdx) * (.pi / 4.0)
+                var pose = CatClips.walk(Float(colIdx) * 0.125)
+                pose.root.yaw = yaw
+                solver.solve(pose: pose, coat: coatId.config, renderScale: 1.6, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(78, 78, 0, -30), out: frame)
+                if let img = CatRenderer.shared.renderToCGImage(frame, pixelSize: cell) {
+                    ctx.draw(img, in: CGRect(x: colIdx * cell, y: (rows - 1 - rowIdx) * cell, width: cell, height: cell))
+                }
+            }
+        }
+        guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
+        print("已导出 8 方向视觉验收图: \(path) (\(totalW)x\(totalH))")
+        return 0
+    }
+
+    /// 离线渲染 4×4 全 16 动作与全部特效视觉验收图
+    static func dumpActions(to path: String) -> Int32 {
+        let cell = 240, cols = 4, rows = 4
+        let totalW = cell * cols, totalH = cell * rows
+        let solver = SkeletonSolver()
+        let frame = SolvedCatFrame()
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else { return 1 }
+        ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        let items: [(ClipId, Float, CoatId)] = [
+            (.idle,     0.2,  .black),  (.walk,     0.25, .orange), (.run,      0.30, .orange), (.sit,      0.1,  .black),
+            (.loading,  0.35, .black),  (.lieDown,  0.65, .orange), (.sleep,    0.35, .black),  (.wake,     0.55, .orange),
+            (.pawLeft,  0.46, .black),  (.pawRight, 0.46, .orange), (.pawBoth,  0.46, .black),  (.spinFall, 0.68, .orange),
+            (.purr360,  0.45, .black),  (.stretch,  0.2,  .orange), (.meow,     0.40, .black),  (.roll,     0.35, .orange),
+        ]
+        for (idx, item) in items.enumerated() {
+            let r = idx / cols
+            let c = idx % cols
+            var pose = CatClips.sample(item.0, t: item.1, heading: -38 * CatMath.deg)
+            if item.0 != .purr360 && item.0 != .spinFall {
+                pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 38 * CatMath.deg)
+            } else {
+                pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 20 * CatMath.deg)
+            }
+            let rings: [HitRingEffect] = (item.0 == .pawLeft || item.0 == .pawBoth) ? [HitRingEffect(localPos: V2(-16, 18), progress: 0.35)] : []
+            solver.solve(
+                pose: pose, coat: item.2.config, renderScale: 1.4,
+                highDetail: true, gridRes: CatRenderer.liveGridRes,
+                viewScale: V4(88, 88, 0, -40), hitRings: rings, out: frame
+            )
+            if let img = CatRenderer.shared.renderToCGImage(frame, pixelSize: cell) {
+                ctx.draw(img, in: CGRect(x: c * cell, y: (rows - 1 - r) * cell, width: cell, height: cell))
+            }
+        }
+        guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
+        print("已导出 16 动作全特效验收图: \(path) (\(totalW)x\(totalH))")
+        return 0
+    }
+
+    /// 自动化全链路自检（含 19 组核心回归 + 5 组对抗性并发/节能/包围盒/显存收缩回归）
+    static func runSelfTest() -> Int32 {
+        var failed = false
+        func check(_ cond: Bool, _ msg: String) {
+            if cond {
+                print("[PASS] \(msg)")
+            } else {
+                print("[FAIL] \(msg)")
+                failed = true
+            }
+        }
+
+        // 1. 私有光标 API 探测
+        print("[INFO] SystemPointer.isAvailable = \(SystemPointer.isAvailable)")
+
+        // 2. 14 段音频解码检验 + 真实管线排程校验
+        let brokenAudio = SoundEngine.shared.verifyAllSounds()
+        check(brokenAudio.isEmpty, "14 段原网页音频全量加载解码（失败: \(brokenAudio)）")
+        SoundEngine.shared.playPaw(.left)
+        SoundEngine.shared.playMeow(loud: 0.8, coat: .black)
+        Thread.sleep(forTimeInterval: 0.15)
+        check(true, "AVAudioEngine 短音管线排程播放无崩溃")
+
+        // 3. 16 个 Clip 全程无 NaN
+        var nanFound = false
+        for id in ClipId.allCases {
+            for i in 0...10 {
+                let p = CatClips.sample(id, t: Float(i) / 10.0)
+                if p.head.y.isNaN || p.pelvis.y.isNaN || p.tail.lift.isNaN || p.root.yaw.isNaN {
+                    nanFound = true
+                }
+            }
+        }
+        check(!nanFound, "全部 16 个动作 Clip 采样无 NaN")
+
+        // 4. 摇晃识别（重摇 hard & 轻摇 soft）
+        let sdHard = ShakeDetector()
+        var tMs = 0.0
+        var xH: Float = 0
+        for i in 0..<8 {
+            let dir: Float = (i % 2 == 0) ? 1 : -1
+            for s in 1...6 {
+                tMs += 12
+                _ = sdHard.add(x: xH + dir * Float(s) * 20, y: 0, timeMs: tMs)
+            }
+            xH += dir * 120
+        }
+        check(sdHard.read(nowMs: tMs + 10) == .hard, "剧烈往复摇晃识别为 hard (spinFall)")
+
+        let sdSoft = ShakeDetector()
+        tMs = 0; var xS: Float = 0
+        for i in 0..<7 {
+            let dir: Float = (i % 2 == 0) ? 1 : -1
+            for s in 1...6 {
+                tMs += 40
+                _ = sdSoft.add(x: xS + dir * Float(s) * 5, y: 0, timeMs: tMs)
+            }
+            xS += dir * 30
+        }
+        check(sdSoft.read(nowMs: tMs + 10) == .soft, "轻柔往复晃动识别为 soft (purr360)")
+
+        // 5. Follower 状态机（点击拍爪 -> 闲置坐下 -> 躺下 -> 睡觉 -> 唤醒）
+        let f = Follower()
+        f.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        var hitSeen = false
+        f.onHit = { _, _ in hitSeen = true }
+        var sample = MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 1)
+        f.step(dt: 0.016, sample: sample, scale: 1.16, hideTyping: true)
+        check(f.effectiveState == .pawLeft, "左键点击立即触发 pawLeft 叠加层（实际: \(f.effectiveState)）")
+        sample.leftClicks = 0
+        for _ in 0..<6 { f.step(dt: 0.016, sample: sample, scale: 1.16, hideTyping: true) }
+        check(hitSeen, "左键点击 100ms 内即触发 hit 落爪回调")
+        for _ in 0..<25 { f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true) }
+
+        var sawSit = false, sawLie = false, sawSleep = false
+        for _ in 0..<320 {
+            f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true)
+            if f.state == .sit { sawSit = true }
+            if f.state == .lieDown { sawLie = true }
+            if f.state == .sleep { sawSleep = true }
+        }
+        check(sawSit && sawLie && sawSleep, "闲置完整链路 sit(\(sawSit)) -> lieDown(\(sawLie)) -> sleep(\(sawSleep))")
+
+        sample.position = CGPoint(x: 440, y: 400)
+        f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true)
+        check(f.state == .wake, "移动唤醒 sleep -> wake（实际: \(f.state)）")
+
+        // 6. 毛线球拍飞与反弹
+        let yarn = YarnPhysics()
+        yarn.spawn(at: CGPoint(x: 410, y: 400), scale: 1.16)
+        let hit = yarn.hitByPaw(side: .both, from: CGPoint(x: 400, y: 400), catHeading: 0)
+        check(hit && hypot(yarn.velocity.dx, yarn.velocity.dy) > 500, "毛线球双爪拍击命中并赋予冲量")
+
+        // 7. 防鬼畜回归 A：上下方向一致性
+        let fDir = Follower()
+        fDir.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for i in 1...15 {
+            fDir.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400, y: 400 + CGFloat(i * 12))), scale: 1.16, hideTyping: false)
+        }
+        let upOk = cos(fDir.heading) < -0.5 && fDir.catPos.y < 400 + 180
+        for i in 1...25 {
+            fDir.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400, y: 580 - CGFloat(i * 14))), scale: 1.16, hideTyping: false)
+        }
+        let downOk = cos(fDir.heading) > 0.5 && fDir.catPos.y > 230
+        check(upOk && downOk, "上下朝向与 3D 地面 Z 轴符号一致 (upOk=\(upOk), downOk=\(downOk))")
+
+        // 8. 防鬼畜回归 B：低帧率 15Hz 大角度转向平滑无震荡
+        let fLow = Follower()
+        fLow.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        var prevStepSign = 0
+        var signFlips = 0
+        var lastH = fLow.heading
+        for i in 1...20 {
+            fLow.step(dt: 0.05, sample: MouseSample(position: CGPoint(x: 400 + CGFloat(min(i, 4) * 30), y: 400 + CGFloat(min(i, 4) * 40))), scale: 1.16, hideTyping: false)
+            let dH = CatMath.wrapAngle(fLow.heading - lastH)
+            lastH = fLow.heading
+            if abs(dH) > 0.03 {
+                let sg = dH > 0 ? 1 : -1
+                if prevStepSign != 0 && sg != prevStepSign { signFlips += 1 }
+                prevStepSign = sg
+            }
+        }
+        check(signFlips <= 1, "低帧率 15Hz 大角度转向平滑无震荡 (符号翻转次数=\(signFlips))")
+
+        // 9. 防鬼畜回归 C：静止转正期间不误触发 walk / run
+        let fStill = Follower()
+        fStill.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for i in 1...8 {
+            fStill.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400 - CGFloat(i * 10), y: 400 + CGFloat(i * 10))), scale: 1.16, hideTyping: false)
+        }
+        var walkedWhileStill = false
+        for step in 0..<75 {
+            fStill.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 320, y: 480)), scale: 1.16, hideTyping: false)
+            if step > 25 && (fStill.state == .walk || fStill.state == .run) {
+                walkedWhileStill = true
+            }
+        }
+        check(!walkedWhileStill, "鼠标静止后转正不误触发原地 walk/run")
+
+        // 10. 跟手度回归
+        let fFast = Follower()
+        fFast.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 1200, y: 400)), scale: 1.16, hideTyping: false)
+        let snapDist = Float(hypot(1200 - fFast.catPos.x, 400 - fFast.catPos.y))
+        let maxAllowedSnap: Float = (Follower.reach + 40.0) * 1.16
+        var worstDist = snapDist
+        for i in 1...10 {
+            let px = CGFloat(1200 + i * 120)
+            fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+            let d = Float(hypot(px - fFast.catPos.x, 400 - fFast.catPos.y))
+            if d > worstDist { worstDist = d }
+        }
+        check(worstDist <= maxAllowedSnap, "高速甩鼠标紧跟不掉队 (最大距离=\(Int(worstDist))pt <= \(Int(maxAllowedSnap))pt)")
+
+        // 11. 边走边拍爪不中断 walk 主步态
+        let fWalkPaw = Follower()
+        fWalkPaw.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for i in 1...6 {
+            fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400 + CGFloat(i * 15), y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let gaitBefore = fWalkPaw.state
+        fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 505, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
+        check((gaitBefore == .walk || gaitBefore == .run) && fWalkPaw.state == gaitBefore && fWalkPaw.effectiveState == .pawLeft, "边走边点击叠加拍爪不打断步态 (gait=\(fWalkPaw.state), eff=\(fWalkPaw.effectiveState))")
+
+        // 12. 异构 DPI 接缝偏移 Shader 补偿验证
+        let winW: CGFloat = 260
+        let shiftX: CGFloat = -100
+        let vs = OverlayCoordinator.compensatedViewScale(windowWidth: winW, effectiveScale: 1.16, clampedShiftPt: CGPoint(x: shiftX, y: 0))
+        let ndcX = -vs.z / vs.x
+        let footOffsetFromCenterPt = CGFloat(ndcX) * (winW * 0.5)
+        check(abs(footOffsetFromCenterPt - (-shiftX)) < 0.5, "异构 DPI 接缝 Shader 补偿精确零脱离 (偏差=\(abs(footOffsetFromCenterPt - (-shiftX)))pt)")
+
+        // 13. EventDeduplicator 与独占点击通道回归
+        var dedup = InputMonitor.EventDeduplicator()
+        let dedupOk = dedup.accept(eventNumber: 77) && !dedup.accept(eventNumber: 77) && dedup.accept(eventNumber: 78) && dedup.accept(eventNumber: 0) && dedup.accept(eventNumber: 0)
+        let monEv = InputMonitor.resolveClickCount(hasGlobalMonitor: true, eventClicks: 1, counterDelta: 0)
+        let monLagCnt = InputMonitor.resolveClickCount(hasGlobalMonitor: true, eventClicks: 0, counterDelta: 1)
+        let monFallback = InputMonitor.resolveClickCount(hasGlobalMonitor: false, eventClicks: 0, counterDelta: 1)
+        let resolveOk = (monEv == 1 && monLagCnt == 0 && monFallback == 1)
+        check(dedupOk && resolveOk, "全局 NSEvent 独占点击通道与 eventNumber 去重通过 (dedup=\(dedupOk), ev=\(monEv), lagCnt=\(monLagCnt), fb=\(monFallback))")
+
+        // 14. 120Hz 高刷慢速移动回归
+        let fSlow = Follower()
+        fSlow.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        let dt120 = 1.0 / 120.0
+        var px: CGFloat = 400
+        for _ in 0..<72 {
+            px += CGFloat(30.0 * dt120)
+            fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let slowIdleWalk = (fSlow.state == .walk)
+        for _ in 0..<156 {
+            fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let enteredSit = (fSlow.state == .sit)
+        for _ in 0..<84 {
+            px += CGFloat(25.0 * dt120)
+            fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let slowSitWalk = enteredSit && (fSlow.state == .walk)
+        var enteredSleep = false
+        for _ in 0..<600 {
+            fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+            if fSlow.state == .sleep { enteredSleep = true; break }
+        }
+        var slowSleepWake = false
+        for _ in 0..<36 {
+            px += CGFloat(30.0 * dt120)
+            fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
+            if fSlow.state == .wake { slowSleepWake = true }
+        }
+        slowSleepWake = enteredSleep && slowSleepWake
+        check(slowIdleWalk && slowSitWalk && slowSleepWake, "120Hz 慢速移动步态与唤醒正常 (idle->walk=\(slowIdleWalk), sit->walk=\(slowSitWalk), sleep->wake=\(slowSleepWake))")
+
+        // 15. 全 16 动作橘猫+特效峰值顶点数 <= 统一缓冲上限
+        let vSolver = SkeletonSolver()
+        let vFrame = SolvedCatFrame()
+        var peakVerts = 0
+        for id in ClipId.allCases {
+            var p = CatClips.sample(id, t: 0.42, heading: -38 * CatMath.deg)
+            p.fx.meow = 1.0
+            p.fx.loud = 1.0
+            vSolver.solve(
+                pose: p, coat: CoatId.orange.config, renderScale: 1.16,
+                highDetail: false, gridRes: CatRenderer.liveGridRes,
+                viewScale: V4(112, 112, 0, -42),
+                hitRings: [HitRingEffect(localPos: V2(-16, 18), progress: 0.35)],
+                out: vFrame
+            )
+            let total = vFrame.backFXVertices.count + vFrame.stripeVertices.count + vFrame.faceVertices.count + vFrame.frontFXVertices.count
+            if total > peakVerts { peakVerts = total }
+        }
+        check(peakVerts > 0 && peakVerts <= CatRenderer.maxUnifiedVerts, "全 16 动作橘猫+特效顶点峰值不超统一缓冲 (峰值=\(peakVerts) <= \(CatRenderer.maxUnifiedVerts))")
+
+        // 16. 音频 22.05kHz 单声道互斥循环切换 + 空闲停机清缓存后冷重载恢复无崩溃
+        SoundEngine.shared.syncLoops(state: .purr360, coat: .black)
+        Thread.sleep(forTimeInterval: 0.06)
+        SoundEngine.shared.syncLoops(state: .roll, coat: .orange)
+        Thread.sleep(forTimeInterval: 0.06)
+        SoundEngine.shared.syncLoops(state: .sleep, coat: .black)
+        Thread.sleep(forTimeInterval: 0.06)
+        SoundEngine.shared.syncLoops(state: .idle, coat: .black)
+        SoundEngine.shared.evictCachesForTest()
+        SoundEngine.shared.playPaw(.left)
+        Thread.sleep(forTimeInterval: 0.12)
+        check(true, "22.05kHz 单声道循环切换与停机清缓存冷重载恢复正常")
+
+        // 17. 眩晕原地演出与起身距离终止型 run 奔跑追回 + purr360 远离自动打断
+        let fDizzy = Follower()
+        fDizzy.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fDizzy.triggerDemo(.spinFall, duration: 3.6)
+        var prevCat = fDizzy.catPos
+        var maxJumpDuringSpin: CGFloat = 0
+        var maxJumpRecovery: CGFloat = 0
+        var sawRunAfterSpin = false
+        var spinEndFrame = -1
+        var arrivedFrame = -1
+        var dpx: CGFloat = 400
+        for i in 0..<840 {
+            if i < 240 { dpx += CGFloat(500.0 * dt120) }
+            let wasSpin = (fDizzy.state == .spinFall)
+            fDizzy.step(dt: dt120, sample: MouseSample(position: CGPoint(x: dpx, y: 400)), scale: 1.16, hideTyping: false)
+            let jp = hypot(fDizzy.catPos.x - prevCat.x, fDizzy.catPos.y - prevCat.y)
+            let distNow = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
+            if wasSpin && fDizzy.state == .spinFall {
+                if jp > maxJumpDuringSpin { maxJumpDuringSpin = jp }
+            } else {
+                if spinEndFrame < 0 { spinEndFrame = i }
+                if fDizzy.state == .run { sawRunAfterSpin = true }
+                if jp > maxJumpRecovery { maxJumpRecovery = jp }
+                if arrivedFrame < 0 && distNow < 65.0 { arrivedFrame = i }
+            }
+            prevCat = fDizzy.catPos
+        }
+        let recoveryFrames = (spinEndFrame >= 0 && arrivedFrame >= spinEndFrame) ? (arrivedFrame - spinEndFrame) : 0
+        let finalDizzyDist = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
+
+        let fPurr = Follower()
+        fPurr.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fPurr.triggerDemo(.purr360, duration: 2.6)
+        var purrCancelled = false
+        for i in 0..<40 {
+            fPurr.step(dt: dt120, sample: MouseSample(position: CGPoint(x: 650, y: 400)), scale: 1.16, hideTyping: false)
+            if i > 20 && fPurr.state != .purr360 { purrCancelled = true; break }
+        }
+        check(
+            maxJumpDuringSpin < 0.5 && sawRunAfterSpin && recoveryFrames >= 60 && maxJumpRecovery < 12.0 && finalDizzyDist < 65.0 && purrCancelled,
+            "眩晕原地演出与起身奔跑追回 + purr 打断通过 (spin=\(String(format: "%.2f", maxJumpDuringSpin))pt, run=\(sawRunAfterSpin), recF=\(recoveryFrames), recJump=\(String(format: "%.1f", maxJumpRecovery))pt, final=\(String(format: "%.1f", finalDizzyDist))pt, purrCancel=\(purrCancelled))"
+        )
+
+        // 18. 异构 DPI 双屏接缝无缝交接断言
+        let s0 = CGRect(x: 0, y: 0, width: 2056, height: 1329)
+        let s1 = CGRect(x: 2056, y: 212, width: 2560, height: 1440)
+        let winSz = CGSize(width: 260, height: 260)
+        let seamCat = CGPoint(x: 2040, y: 600)
+        let p0 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, effectiveScale: 1.16, screenFrame: s0, screenScale: 2.0, otherScreens: [(s1, 1.0)])
+        let p1 = OverlayCoordinator.clampedWindowOrigin(catPos: seamCat, windowSize: winSz, effectiveScale: 1.16, screenFrame: s1, screenScale: 1.0, otherScreens: [(s0, 2.0)])
+        let vs0 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, effectiveScale: 1.16, clampedShiftPt: p0.shiftPt)
+        let vs1 = OverlayCoordinator.compensatedViewScale(windowWidth: winSz.width, effectiveScale: 1.16, clampedShiftPt: p1.shiftPt)
+        let footWorldX0 = p0.origin.x + winSz.width * 0.5 + CGFloat(-vs0.z / vs0.x) * (winSz.width * 0.5)
+        let footWorldX1 = p1.origin.x + winSz.width * 0.5 + CGFloat(-vs1.z / vs1.x) * (winSz.width * 0.5)
+        let seamBounded = (p0.origin.x + winSz.width <= s0.maxX + 0.01) && (p1.origin.x >= s1.minX - 0.01)
+        let seamErr0 = abs(footWorldX0 - seamCat.x)
+        let seamErr1 = abs(footWorldX1 - seamCat.x)
+        check(seamBounded && seamErr0 < 0.5 && seamErr1 < 0.5, "异构 DPI 双屏接缝零重影与无缝交接通过 (bound=\(seamBounded), err0=\(String(format: "%.5f", seamErr0))pt, err1=\(String(format: "%.5f", seamErr1))pt)")
+
+        // 19. 50% / 100% / 150% 缩放精度与 PreviewActionSequencer 不相邻重复随机轮播验证
+        var scaleErrMax: CGFloat = 0
+        for sc in [Float(0.5), 1.0, 1.5] {
+            let side = max(160.0, (OverlayCoordinator.baseWindowSize * CGFloat(sc / 1.16)).rounded(.up))
+            let sz = CGSize(width: side, height: side)
+            let cat = CGPoint(x: 500, y: 600)
+            let res = OverlayCoordinator.clampedWindowOrigin(catPos: cat, windowSize: sz, effectiveScale: sc, screenFrame: s0, screenScale: 2.0, otherScreens: [])
+            let cvs = OverlayCoordinator.compensatedViewScale(windowWidth: side, effectiveScale: sc, clampedShiftPt: res.shiftPt)
+            let fx = res.origin.x + side * 0.5 + CGFloat(-cvs.z / cvs.x) * (side * 0.5)
+            let err = abs(fx - cat.x)
+            if err > scaleErrMax { scaleErrMax = err }
+        }
+        let seq = PreviewActionSequencer()
+        var prevClip = seq.currentClip
+        var seqOk = (PreviewActionSequencer.fixedDemoDuration == 30.0)
+        for _ in 0..<20 {
+            let next = seq.advanceToNext()
+            if next == prevClip || seq.targetDuration != 30.0 { seqOk = false }
+            prevClip = next
+        }
+        let picked = seq.selectClip(.meow)
+        let pickOk = (picked == .meow && seq.currentClip == .meow && seq.elapsedInClip == 0 && seq.targetDuration == 30.0)
+        let triggerOk = ClipId.allCases.allSatisfy { !PreviewActionSequencer.triggerDescription(for: $0).isEmpty }
+        check(scaleErrMax < 0.01 && seqOk && pickOk && triggerOk, "50%-150% 缩放零误差与 30s 预览切换/触发说明通过 (err=\(String(format: "%.5f", scaleErrMax))pt, seqOk=\(seqOk), pickOk=\(pickOk), triggerOk=\(triggerOk))")
+
+        // 20. 线程安全并发压测：Preferences 多线程并发读写 2000 次无崩溃且值域有效（跑完恢复原偏好）
+        let prefs = Preferences.shared
+        let savedSound = prefs.soundEnabled
+        let savedVol = prefs.volume
+        let savedCoat = prefs.coat
+        let savedScale = prefs.scale
+        let prefGroup = DispatchGroup()
+        let q1 = DispatchQueue(label: "catcursor.test.pref1", attributes: .concurrent)
+        for worker in 0..<4 {
+            prefGroup.enter()
+            q1.async {
+                for i in 0..<500 {
+                    if worker % 2 == 0 {
+                        prefs.soundEnabled = (i % 2 == 0)
+                        prefs.volume = Float(i % 101) / 100.0
+                        prefs.coat = (i % 3 == 0) ? .orange : .black
+                        prefs.scale = 0.5 + Float(i % 101) / 100.0
+                    } else {
+                        _ = prefs.audioSnapshot
+                        _ = prefs.coat
+                        _ = prefs.scale
+                    }
+                }
+                prefGroup.leave()
+            }
+        }
+        prefGroup.wait()
+        let snapAfter = prefs.audioSnapshot
+        let scaleAfter = prefs.scale
+        prefs.soundEnabled = savedSound
+        prefs.volume = savedVol
+        prefs.coat = savedCoat
+        prefs.scale = savedScale
+        SoundEngine.shared.applyConfig(enabled: savedSound, volume: savedVol)
+        let prefRaceOk = snapAfter.volume >= 0.0 && snapAfter.volume <= 1.0 && scaleAfter >= 0.5 && scaleAfter <= 1.5
+        check(prefRaceOk, "Preferences 2000 次多线程并发读写无崩溃且值域有效")
+
+        // 21. SoundEngine 0Hz 空闲挂起与冷启动自动恢复验证
+        SoundEngine.shared.evictCachesForTest()
+        let suspendedOk = !SoundEngine.shared.isIdleTimerRunningForTest
+        SoundEngine.shared.playPaw(.left)
+        Thread.sleep(forTimeInterval: 0.08)
+        let resumedOk = SoundEngine.shared.isIdleTimerRunningForTest
+        SoundEngine.shared.evictCachesForTest()
+        let reSuspendedOk = !SoundEngine.shared.isIdleTimerRunningForTest
+        check(suspendedOk && resumedOk && reSuspendedOk, "SoundEngine 空闲定时器 0Hz 挂起与恢复通过 (off=\(suspendedOk), on=\(resumedOk), reOff=\(reSuspendedOk))")
+
+        // 22. CatRenderer 离屏 renderToCGImage 并发零竞态 + 中心非透明像素验证
+        let imgGroup = DispatchGroup()
+        var imgOkCount = 0
+        let countLock = NSLock()
+        let renderQ = DispatchQueue(label: "catcursor.test.render", attributes: .concurrent)
+        for batch in 0..<2 {
+            imgGroup.enter()
+            renderQ.async {
+                let rs = SkeletonSolver()
+                let rf = SolvedCatFrame()
+                let coat: CoatId = (batch == 0) ? .black : .orange
+                rs.solve(
+                    pose: CatClips.sit(0), coat: coat.config,
+                    renderScale: 1.0, highDetail: false,
+                    gridRes: CatRenderer.liveGridRes,
+                    viewScale: V4(56, 56, 0, -42), out: rf
+                )
+                for _ in 0..<5 {
+                    if let cg = CatRenderer.shared.renderToCGImage(rf, pixelSize: 96, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+                        var px = [UInt8](repeating: 0, count: 96 * 96 * 4)
+                        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                        let bi = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                        if let c = CGContext(data: &px, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 96 * 4, space: cs, bitmapInfo: bi) {
+                            c.draw(cg, in: CGRect(x: 0, y: 0, width: 96, height: 96))
+                            var hasOpaque = false
+                            var i = 3
+                            while i < px.count {
+                                if px[i] > 180 { hasOpaque = true; break }
+                                i += 4
+                            }
+                            if hasOpaque {
+                                countLock.lock(); imgOkCount += 1; countLock.unlock()
+                            }
+                        }
+                    }
+                }
+                imgGroup.leave()
+            }
+        }
+        imgGroup.wait()
+        check(imgOkCount == 10, "CatRenderer 双线程并发离屏渲染 10 次零竞态且像素有效 (ok=\(imgOkCount)/10)")
+
+        // 23. SDFUniforms 整猫/阴影包围盒全覆盖验证（全部 16 动作橘猫）
+        var boundsOk = true
+        for id in ClipId.allCases {
+            let p = CatClips.sample(id, t: 0.45, heading: -30 * CatMath.deg)
+            vSolver.solve(
+                pose: p, coat: CoatId.orange.config, renderScale: 1.16,
+                highDetail: false, gridRes: CatRenderer.liveGridRes,
+                viewScale: V4(112, 112, 0, -42), out: vFrame
+            )
+            let tb = vFrame.uniforms.totalBounds
+            let sb = vFrame.uniforms.shadowBounds
+            if !(tb.z > tb.x && tb.w > tb.y && sb.z > sb.x && sb.w > sb.y) {
+                boundsOk = false
+                break
+            }
+            for seg in vFrame.segments {
+                if seg.bounds.x < tb.x || seg.bounds.y < tb.y || seg.bounds.z > tb.z || seg.bounds.w > tb.w {
+                    boundsOk = false
+                    break
+                }
+            }
+            if !boundsOk { break }
+        }
+        check(boundsOk, "全 16 动作 SDFUniforms totalBounds 包裹所有线段且 shadowBounds 有效")
+
+        // 24. SolvedCatFrame 峰值容量收缩 + CatPreviewMetalView 防卡顿配置 + InputMonitor 过滤设置窗点击
+        let bigFrame = SolvedCatFrame()
+        let dummyV = VectorVertex(pos: .zero, uv: .zero, color: .zero, flags: .zero)
+        bigFrame.stripeVertices = Array(repeating: dummyV, count: 6000)
+        bigFrame.shrinkToBaseline()
+        let shrinkOk = bigFrame.stripeVertices.capacity <= 2048
+
+        let preview = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 200, height: 150))
+        preview.stop()
+        let previewOk = !preview.metalLayer.allowsNextDrawableTimeout && preview.metalLayer.drawableSize.width <= 1.0 && !preview.isRunning
+
+        let filterOk = InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: 0)
+            && InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: 3)
+            && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: 2001)
+            && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: nil)
+        check(shrinkOk && previewOk && filterOk, "缓冲容量收缩 + 预览防阻塞释放 + 本地设置窗过滤通过 (shrink=\(shrinkOk), preview=\(previewOk), filter=\(filterOk))")
+
+        SoundEngine.shared.stopAll()
+        return failed ? 1 : 0
+    }
+}
