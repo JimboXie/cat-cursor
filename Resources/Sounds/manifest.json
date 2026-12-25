@@ -1,0 +1,91 @@
+{
+  "source": "https://cat-cursor-xi.vercel.app/app.js",
+  "format": "m4a (aac 64kbps)",
+  "scope": "core-cat",
+  "playbackRates": {
+    "black": 1.06,
+    "orange": 0.88,
+    "default": 1.0
+  },
+  "sounds": {
+    "meow1": {
+      "file": "meow1.m4a",
+      "sourceMp3Bytes": 8927,
+      "m4aBytes": 10669
+    },
+    "meow2": {
+      "file": "meow2.m4a",
+      "sourceMp3Bytes": 11016,
+      "m4aBytes": 11537
+    },
+    "meow3": {
+      "file": "meow3.m4a",
+      "sourceMp3Bytes": 9449,
+      "m4aBytes": 11590
+    },
+    "meow4": {
+      "file": "meow4.m4a",
+      "sourceMp3Bytes": 8143,
+      "m4aBytes": 10591
+    },
+    "mew1": {
+      "file": "mew1.m4a",
+      "sourceMp3Bytes": 4225,
+      "m4aBytes": 7433
+    },
+    "mew2": {
+      "file": "mew2.m4a",
+      "sourceMp3Bytes": 5270,
+      "m4aBytes": 7609
+    },
+    "purr": {
+      "file": "purr.m4a",
+      "sourceMp3Bytes": 58192,
+      "m4aBytes": 69545,
+      "loopStart": 0.1,
+      "loopDuration": 8.03263,
+      "loopEnd": 8.13263
+    },
+    "sleep": {
+      "file": "sleep.m4a",
+      "sourceMp3Bytes": 39541,
+      "m4aBytes": 45059,
+      "loopStart": 0.1,
+      "loopDuration": 5.37363,
+      "loopEnd": 5.47363
+    },
+    "pat": {
+      "file": "pat.m4a",
+      "sourceMp3Bytes": 3441,
+      "m4aBytes": 6193
+    },
+    "pats": {
+      "file": "pats.m4a",
+      "sourceMp3Bytes": 4225,
+      "m4aBytes": 6901
+    },
+    "rub": {
+      "file": "rub.m4a",
+      "sourceMp3Bytes": 5008,
+      "m4aBytes": 7978
+    },
+    "drop": {
+      "file": "drop.m4a",
+      "sourceMp3Bytes": 4486,
+      "m4aBytes": 7207
+    },
+    "fall": {
+      "file": "fall.m4a",
+      "sourceMp3Bytes": 25384,
+      "m4aBytes": 24124
+    },
+    "roll": {
+      "file": "roll.m4a",
+      "sourceMp3Bytes": 7359,
+      "m4aBytes": 10196,
+      "loopStart": 0.1,
+      "loopDuration": 0.46,
+      "loopEnd": 0.56
+    }
+  }
+}

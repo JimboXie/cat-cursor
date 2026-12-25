@@ -1,0 +1,94 @@
+#!/bin/zsh
+# 构建 Cat Cursor.app（离线预编译 Metal Shader，可选 Universal 二进制与安装）
+set -euo pipefail
+cd "$(dirname "$0")"
+
+INSTALL=0
+UNIVERSAL=0
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL=1 ;;
+    --no-install) INSTALL=0 ;;
+    --universal) UNIVERSAL=1 ;;
+    *) echo "未知参数: $arg (支持 --no-install | --install | --universal)"; exit 1 ;;
+  esac
+done
+
+APP="build/Cat Cursor.app"
+rm -rf build
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "build/metal"
+
+# 1. 编译 Metal Shader（优先离线预编译 default.metallib，未装组件时回退打包源码）
+METAL_FILES=(Shaders/*.metal(N))
+if (( ${#METAL_FILES[@]} > 0 )); then
+  if xcrun metal --version >/dev/null 2>&1; then
+    echo "检测到 MetalToolchain，正在离线预编译 default.metallib..."
+    AIR_FILES=()
+    for mf in "${METAL_FILES[@]}"; do
+      base="${mf:t:r}"
+      air="build/metal/${base}.air"
+      xcrun -sdk macosx metal -O2 -std=macos-metal2.4 -c "$mf" -o "$air"
+      AIR_FILES+=("$air")
+    done
+    xcrun -sdk macosx metallib "${AIR_FILES[@]}" -o "$APP/Contents/Resources/default.metallib"
+    echo "已生成: $APP/Contents/Resources/default.metallib"
+  else
+    echo "未检测到 MetalToolchain，回退为打包 .metal 源码（运行时将自动使用 MTLBinaryArchive 缓存）"
+    mkdir -p "$APP/Contents/Resources/Shaders"
+    cp Shaders/*.metal "$APP/Contents/Resources/Shaders/"
+  fi
+fi
+
+# 2. 编译 Swift 源码（纯 AppKit + Metal，零重型框架）
+SWIFT_FILES=(Sources/**/*.swift)
+FRAMEWORKS=(
+  -framework AppKit
+  -framework Metal
+  -framework QuartzCore
+  -framework CoreGraphics
+  -framework CoreAudio
+  -framework AVFoundation
+  -framework Carbon
+)
+
+compile_arch() {
+  local arch="$1"
+  echo "正在编译 Swift (${arch})..."
+  swiftc -swift-version 5 -O -wmo \
+    -target "${arch}-apple-macos14.0" \
+    "${FRAMEWORKS[@]}" \
+    -o "build/CatCursor-${arch}" \
+    "${SWIFT_FILES[@]}"
+}
+
+if (( UNIVERSAL == 1 )); then
+  compile_arch arm64 & pid1=$!
+  compile_arch x86_64 & pid2=$!
+  wait "$pid1" "$pid2"
+  lipo -create build/CatCursor-arm64 build/CatCursor-x86_64 -output "$APP/Contents/MacOS/CatCursor"
+else
+  HOST_ARCH="$(uname -m)"
+  compile_arch "$HOST_ARCH"
+  cp "build/CatCursor-${HOST_ARCH}" "$APP/Contents/MacOS/CatCursor"
+fi
+
+# 3. 拷贝资源与 Info.plist
+cp Resources/Info.plist "$APP/Contents/Info.plist"
+if [[ -d Resources/Sounds ]]; then
+  mkdir -p "$APP/Contents/Resources/Sounds"
+  for f in Resources/Sounds/*.m4a(N) Resources/Sounds/manifest.json(N); do
+    cp "$f" "$APP/Contents/Resources/Sounds/"
+  done
+fi
+
+# 4. 本地 ad-hoc 签名
+codesign --force --deep --sign - -r='designated => identifier "local.catcursor"' "$APP"
+echo "构建完成: $APP"
+
+if (( INSTALL == 1 )); then
+  mkdir -p ~/Applications
+  pkill -x CatCursor 2>/dev/null || true
+  rm -rf ~/Applications/"Cat Cursor.app"
+  cp -R "$APP" ~/Applications/
+  echo "已安装到: ~/Applications/Cat Cursor.app"
+fi
