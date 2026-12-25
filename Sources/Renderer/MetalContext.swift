@@ -11,6 +11,7 @@ final class MetalContext {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
 
+    let psoPrecomputeSupports: MTLComputePipelineState
     let psoBuildParts: MTLComputePipelineState
     let psoBlur3x3: MTLComputePipelineState
     let psoMergeTail: MTLComputePipelineState
@@ -69,6 +70,7 @@ final class MetalContext {
             }
         }
 
+        self.psoPrecomputeSupports = makeCompute("sdf_precompute_supports")
         self.psoBuildParts = makeCompute("sdf_build_parts")
         self.psoBlur3x3 = makeCompute("sdf_blur_3x3")
         self.psoMergeTail = makeCompute("sdf_merge_tail")

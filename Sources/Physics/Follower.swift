@@ -5,146 +5,6 @@ enum PawSide {
     case left, right, both
 }
 
-/// 摇晃识别器（1:1 移植 app.js `Wq`，通过点积 < -0.78 折返链区分轻摇 purr 与重摇 spinFall）
-final class ShakeDetector {
-    enum Kind { case none, soft, hard }
-
-    private struct Stroke {
-        var len: Float
-        var dur: Float
-        var path: Float
-        var ux: Float
-        var uy: Float
-        var t0: Double
-        var t1: Double
-        var mx: Float
-        var my: Float
-    }
-
-    private var strokes: [Stroke] = []
-    private var lastX: Float = 0, lastY: Float = 0, hasLast = false
-    private var px: Float = 0, py: Float = 0, pt: Double = 0
-    private var ex: Float = 0, ey: Float = 0, et: Double = 0
-    private var path: Float = 0, pathE: Float = 0
-
-    func reset() {
-        strokes.removeAll(keepingCapacity: true)
-        hasLast = false
-    }
-
-    func add(x: Float, y: Float, timeMs: Double) -> Bool {
-        if !hasLast {
-            hasLast = true
-            lastX = x; lastY = y
-            px = x; py = y; pt = timeMs
-            ex = x; ey = y; et = timeMs
-            path = 0; pathE = 0
-            return false
-        }
-        let stepDist = hypot(x - lastX, y - lastY)
-        if stepDist < 2.5 {
-            if hypot(ex - px, ey - py) < 4 { pt = timeMs }
-            return false
-        }
-        lastX = x; lastY = y
-        path += stepDist
-
-        let dx = ex - px, dy = ey - py
-        let segLen = hypot(dx, dy)
-        if segLen < 4 {
-            ex = x; ey = y; et = timeMs; pathE = path
-            return false
-        }
-        let proj = ((x - ex) * dx + (y - ey) * dy) / segLen
-        if proj >= 0 {
-            ex = x; ey = y; et = timeMs; pathE = path
-            return false
-        }
-        if -proj < max(5.0, 0.1 * segLen) {
-            return false
-        }
-        let dur = max(0.004, Float((et - pt) / 1000.0))
-        strokes.append(Stroke(
-            len: segLen, dur: dur, path: pathE,
-            ux: dx / segLen, uy: dy / segLen,
-            t0: pt, t1: et,
-            mx: (ex + px) * 0.5, my: (ey + py) * 0.5
-        ))
-        if strokes.count > 24 { strokes.removeFirst() }
-        px = ex; py = ey; pt = et
-        ex = x; ey = y; et = timeMs
-        let d = hypot(x - ex, y - ey)
-        path = d; pathE = d
-        return true
-    }
-
-    private func chain(minLen: Float, maxDur: Float) -> [Stroke] {
-        var out: [Stroke] = []
-        for s in strokes.reversed() {
-            if s.len < minLen || s.dur > maxDur { break }
-            if s.path / s.len > 1.27 + (s.len < 32 ? 4.5 : 1.5) / s.len { break }
-            if let prev = out.last {
-                if s.ux * prev.ux + s.uy * prev.uy > -0.78 { break }
-                if prev.t0 - s.t1 > 60 { break }
-            }
-            out.append(s)
-        }
-        return out
-    }
-
-    func read(nowMs: Double) -> Kind {
-        let c = chain(minLen: 7, maxDur: 0.6)
-        guard let first = c.first, nowMs - first.t1 < 420 else { return .none }
-
-        func evenness(_ list: ArraySlice<Stroke>) -> Float {
-            guard let mn = list.map(\.len).min(), let mx = list.map(\.len).max(), mx > 0 else { return 0 }
-            return mn / mx
-        }
-
-        // 重摇 hard: 4 次折返, within 1.0s, 单段 >= 55px, 总速 >= 1100px/s, 单段 >= 420px/s, even >= 0.25
-        if c.count >= 4 {
-            let sub = c.prefix(4)
-            let sumLen = sub.reduce(0) { $0 + $1.len }
-            let sumDur = sub.reduce(0) { $0 + $1.dur }
-            if sumDur <= 1.0,
-               sumLen / 4.0 >= 55.0,
-               sumLen / max(sumDur, 0.001) >= 1100.0,
-               sub.allSatisfy({ $0.len / max($0.dur, 0.001) >= 420.0 }),
-               evenness(sub) >= 0.25 {
-                return .hard
-            }
-        }
-
-        // 轻摇 soft: 3 次折返, 0.45..2.6s, len 7..200, dur 0.06..0.36, 速度 40..1100px/s, even >= 0.3
-        var soft: [Stroke] = []
-        for s in c {
-            if nowMs - s.t0 < 2600 && s.len <= 200 && s.dur >= 0.06 {
-                soft.append(s)
-            } else {
-                break
-            }
-        }
-        if soft.count >= 3 {
-            let sumLen = soft.reduce(0) { $0 + $1.len }
-            let sumDur = soft.reduce(0) { $0 + $1.dur }
-            let avgSpeed = sumLen / max(sumDur, 0.001)
-            let firstTwo = soft.prefix(2)
-            let twoSpeed = firstTwo.reduce(0) { $0 + $1.len } / max(firstTwo.reduce(0) { $0 + $1.dur }, 0.001)
-            let spanSec = (nowMs - soft.last!.t0) / 1000.0
-            let drift = hypot(soft[0].mx - soft[2].mx, soft[0].my - soft[2].my)
-            if spanSec >= 0.45,
-               sumDur / Float(soft.count) <= 0.36,
-               avgSpeed >= 40.0 && avgSpeed < 1100.0,
-               twoSpeed < 1100.0,
-               evenness(soft.prefix(3)) >= 0.3,
-               drift < 1.1 * (sumLen / Float(soft.count)) {
-                return .soft
-            }
-        }
-        return .none
-    }
-}
-
 /// 完整 16 动作追踪物理与交互状态机（对应 app.js `CatController` + `wA` 全部阈值）
 final class Follower {
     // 核心阈值（严格对齐 docs/ASSET_SPEC.md 第 4.1 节；walkOn/walkOff 适度下调以兼容极慢拖行）
@@ -596,8 +456,11 @@ final class Follower {
                 let excess = dist - Self.reach
                 let advance: Float
                 if var dash = catchupDash {
-                    // 仅在最后 50pt 才启动柔和收脚刹车；此前全程零限速持续二次加速越来越快
+                    // 仅在最后 50pt 才启动柔和收脚刹车；若刹车中鼠标再次被甩远(>1.4×刹车区)，立刻解除锁存恢复二次加速
                     let brakeZone: Float = 50.0 / effScale
+                    if dash.brakeEntryV != nil && excess > brakeZone * 1.4 {
+                        dash.brakeEntryV = nil
+                    }
                     if excess > brakeZone && dash.brakeEntryV == nil {
                         dash.elapsed += sdt
                         dash.maxSpeed = CatMath.clamp(max(dash.maxSpeed, excess * 3.8), 1800.0, 4200.0)
@@ -840,15 +703,24 @@ final class Follower {
         pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
         currentPose = pose
 
-        // 更新点击扩散环（转换到猫脚底局部逻辑坐标）
+        // 更新点击扩散环（原地倒序更新，无环时零数组分配）
         hitRings.removeAll(keepingCapacity: true)
-        hitRingWorld = hitRingWorld.compactMap { item in
-            let nextAge = item.age + dtF
-            guard nextAge < 0.5 else { return nil }
-            let dxL = Float(item.pos.x - catPos.x) / max(effScale, 0.2)
-            let dyL = Float(catPos.y - item.pos.y) / max(effScale, 0.2)
-            hitRings.append(HitRingEffect(localPos: V2(dxL, dyL), progress: nextAge / 0.5, radiusScale: 1.0))
-            return (item.pos, nextAge)
+        if !hitRingWorld.isEmpty {
+            let invEff = 1.0 / max(effScale, 0.2)
+            var idx = hitRingWorld.count - 1
+            while idx >= 0 {
+                let nextAge = hitRingWorld[idx].age + dtF
+                if nextAge >= 0.5 {
+                    hitRingWorld.remove(at: idx)
+                } else {
+                    hitRingWorld[idx].age = nextAge
+                    let pos = hitRingWorld[idx].pos
+                    let dxL = Float(pos.x - catPos.x) * invEff
+                    let dyL = Float(catPos.y - pos.y) * invEff
+                    hitRings.append(HitRingEffect(localPos: V2(dxL, dyL), progress: nextAge / 0.5, radiusScale: 1.0))
+                }
+                idx -= 1
+            }
         }
     }
 }

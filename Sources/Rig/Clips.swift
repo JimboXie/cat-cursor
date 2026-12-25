@@ -192,7 +192,7 @@ enum CatClips {
             ]
         }
 
-        static func pack(_ arr: [Float]) -> CatPose {
+        static func pack(_ arr: UnsafeBufferPointer<Float>) -> CatPose {
             var p = CatPose.rest()
             p.root = .init(x: arr[0], y: arr[1], z: arr[2], yaw: arr[3], pitch: arr[4], roll: arr[5], pivotY: arr[6], squash: arr[7])
             p.pelvis = .init(x: arr[8], y: arr[9], z: arr[10], roll: arr[11])
@@ -256,22 +256,23 @@ enum CatClips {
 
         func eval(_ q: Float) -> CatPose {
             let n = times.count
-            var out = [Float](repeating: 0, count: Self.channelCount)
-            for c in 0..<Self.channelCount {
-                let lag = lagByChannel[c]
-                let tRaw = lag > 0 ? clamp(q - lag * smooth(0, 3 * lag, q) * (1 - smooth(1 - 3 * lag, 1, q)), 0, 1) : clamp(q, 0, 1)
-                var seg = 0
-                while seg < n - 2 && tRaw >= times[seg + 1] { seg += 1 }
-                let dt = max(1e-5, times[seg + 1] - times[seg])
-                let u = clamp((tRaw - times[seg]) / dt, 0, 1)
-                let u2 = u * u, u3 = u2 * u
-                let tr = tracks[c]
-                out[c] = (2 * u3 - 3 * u2 + 1) * tr.v[seg]
-                    + (u3 - 2 * u2 + u) * dt * tr.mo[seg]
-                    + (3 * u2 - 2 * u3) * tr.v[seg + 1]
-                    + (u3 - u2) * dt * tr.mi[seg + 1]
+            return withUnsafeTemporaryAllocation(of: Float.self, capacity: Self.channelCount) { out in
+                for c in 0..<Self.channelCount {
+                    let lag = lagByChannel[c]
+                    let tRaw = lag > 0 ? clamp(q - lag * smooth(0, 3 * lag, q) * (1 - smooth(1 - 3 * lag, 1, q)), 0, 1) : clamp(q, 0, 1)
+                    var seg = 0
+                    while seg < n - 2 && tRaw >= times[seg + 1] { seg += 1 }
+                    let dt = max(1e-5, times[seg + 1] - times[seg])
+                    let u = clamp((tRaw - times[seg]) / dt, 0, 1)
+                    let u2 = u * u, u3 = u2 * u
+                    let tr = tracks[c]
+                    out[c] = (2 * u3 - 3 * u2 + 1) * tr.v[seg]
+                        + (u3 - 2 * u2 + u) * dt * tr.mo[seg]
+                        + (3 * u2 - 2 * u3) * tr.v[seg + 1]
+                        + (u3 - u2) * dt * tr.mi[seg + 1]
+                }
+                return Self.pack(UnsafeBufferPointer(out))
             }
-            return Self.pack(out)
         }
     }
 

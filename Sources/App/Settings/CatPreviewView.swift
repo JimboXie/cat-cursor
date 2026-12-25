@@ -167,7 +167,7 @@ final class CatPreviewMetalView: NSView {
     let metalLayer = CAMetalLayer()
     let sequencer = PreviewActionSequencer(initialClip: .purr360)
 
-    var coat: CoatId = Preferences.shared.coat {
+    var coat: CoatId {
         didSet {
             if isRunning { renderNow() }
         }
@@ -185,7 +185,8 @@ final class CatPreviewMetalView: NSView {
     private var lastPose: CatPose = CatClips.idle(0)
     private var lastRings: [HitRingEffect] = []
 
-    override init(frame: NSRect) {
+    init(frame: NSRect, initialCoat: CoatId = .black) {
+        self.coat = initialCoat
         super.init(frame: frame)
         metalLayer.device = MetalContext.shared.device
         metalLayer.pixelFormat = .bgra8Unorm
@@ -193,8 +194,8 @@ final class CatPreviewMetalView: NSView {
         metalLayer.framebufferOnly = true
         metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = false
-        // 关键 P0 修复：严禁阻塞主线程等待 nextDrawable，防止遮挡/GPU 繁忙拖垮桌面猫
-        metalLayer.allowsNextDrawableTimeout = false
+        // Apple 官方文档：true 为最多等 1s 超时返回 nil，false 为无限死等
+        metalLayer.allowsNextDrawableTimeout = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
         wantsLayer = true

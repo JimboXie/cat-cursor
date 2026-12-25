@@ -18,6 +18,7 @@ final class OverlayCoordinator: NSObject {
     private var panelsByDisplay: [CGDirectDisplayID: CatPanel] = [:]
     private var cachedScreens: [NSScreen] = []
     private var cachedVisibleFrames: [CGRect] = []
+    private var otherScreensByDisplay: [CGDirectDisplayID: [(frame: CGRect, scale: CGFloat)]] = [:]
     private var activeDisplayID: CGDirectDisplayID = 0
     private var displayLinkDisplayID: CGDirectDisplayID = 0
     private var displayLinkRebindWork: DispatchWorkItem?
@@ -165,6 +166,12 @@ final class OverlayCoordinator: NSObject {
         cachedVisibleFrames = cachedScreens.map(\.visibleFrame)
         let sz = targetWindowSize()
         var aliveIDs = Set<CGDirectDisplayID>()
+        var nextOthers: [CGDirectDisplayID: [(frame: CGRect, scale: CGFloat)]] = [:]
+        for scr in cachedScreens {
+            let id = Self.displayID(of: scr)
+            nextOthers[id] = cachedScreens.filter { $0 !== scr }.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
+        }
+        otherScreensByDisplay = nextOthers
 
         for scr in cachedScreens {
             let id = Self.displayID(of: scr)
@@ -454,7 +461,9 @@ final class OverlayCoordinator: NSObject {
         guard running && !screenLocked && !pausedForFullscreen else { return }
         boostFrameRate()
         let now = CACurrentMediaTime()
-        if isClick || (now - lastTime) > 0.020 {
+        let elapsed = now - lastTime
+        // 点击插帧加 4ms 合并节流，防止游戏/连点器高频点击风暴拉高主线程 CPU
+        if (isClick && elapsed >= 0.004) || elapsed > 0.020 {
             stepAndRender(now: now)
         }
     }
@@ -465,7 +474,7 @@ final class OverlayCoordinator: NSObject {
             clampedShiftPt = .zero
             return
         }
-        let others = cachedScreens.filter { $0 !== scr }.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
+        let others = otherScreensByDisplay[Self.displayID(of: scr)] ?? []
         let effScale = preferences.scale * follower.shrinkFactor
         let res = Self.clampedWindowOrigin(
             catPos: follower.catPos,

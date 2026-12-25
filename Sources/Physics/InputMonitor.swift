@@ -52,6 +52,108 @@ enum SystemVolumeReader {
     }
 }
 
+/// CoreAudio 事件驱动默认输出音量监听器（平时 0 次轮询 RPC，音量变化 <10ms 即时回调）
+final class SystemVolumeWatcher {
+    private var listenQueue: DispatchQueue?
+    private var onChange: ((Float) -> Void)?
+    private var watchedDevice: AudioDeviceID = 0
+    private var deviceListBlock: AudioObjectPropertyListenerBlock?
+    private var volumeBlock: AudioObjectPropertyListenerBlock?
+    private(set) var isWatching = false
+
+    private static let defaultDeviceAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private static let volumeAddr = AudioObjectPropertyAddress(
+        mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private static let muteAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+
+    deinit {
+        stop()
+    }
+
+    @discardableResult
+    func start(queue: DispatchQueue, onChange: @escaping (Float) -> Void) -> Bool {
+        stop()
+        self.listenQueue = queue
+        self.onChange = onChange
+
+        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.rebindDefaultDevice()
+        }
+        var addr = Self.defaultDeviceAddr
+        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, devBlock)
+        guard status == noErr else {
+            self.listenQueue = nil
+            self.onChange = nil
+            return false
+        }
+        self.deviceListBlock = devBlock
+        self.volumeBlock = { [weak self] _, _ in
+            guard let self, let v = SystemVolumeReader.read() else { return }
+            self.onChange?(v)
+        }
+        self.isWatching = rebindDefaultDevice()
+        return self.isWatching
+    }
+
+    @discardableResult
+    private func rebindDefaultDevice() -> Bool {
+        detachVolumeListeners()
+        guard let queue = listenQueue, let vBlock = volumeBlock else { return false }
+        var dev = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = Self.defaultDeviceAddr
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
+              dev != 0 else {
+            return false
+        }
+        var vAddr = Self.volumeAddr
+        let vStatus = AudioObjectAddPropertyListenerBlock(dev, &vAddr, queue, vBlock)
+        var mAddr = Self.muteAddr
+        let mStatus = AudioObjectAddPropertyListenerBlock(dev, &mAddr, queue, vBlock)
+        if vStatus == noErr || mStatus == noErr {
+            watchedDevice = dev
+            return true
+        }
+        return false
+    }
+
+    private func detachVolumeListeners() {
+        guard watchedDevice != 0, let queue = listenQueue, let vBlock = volumeBlock else {
+            watchedDevice = 0
+            return
+        }
+        var vAddr = Self.volumeAddr
+        AudioObjectRemovePropertyListenerBlock(watchedDevice, &vAddr, queue, vBlock)
+        var mAddr = Self.muteAddr
+        AudioObjectRemovePropertyListenerBlock(watchedDevice, &mAddr, queue, vBlock)
+        watchedDevice = 0
+    }
+
+    func stop() {
+        detachVolumeListeners()
+        if let queue = listenQueue, let devBlock = deviceListBlock {
+            var addr = Self.defaultDeviceAddr
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, devBlock)
+        }
+        deviceListBlock = nil
+        volumeBlock = nil
+        onChange = nil
+        listenQueue = nil
+        isWatching = false
+    }
+}
+
 /// 零权限全局输入监控（事件即时唤醒 + Counter 兜底去重 + 后台 IPC 轮询，主线程零阻塞）
 final class InputMonitor {
     /// 当收到鼠标点击/移动/滚轮等即时输入时在主线程回调，立刻唤醒高帧率并推帧
@@ -91,6 +193,7 @@ final class InputMonitor {
     private var observers: [NSObjectProtocol] = []
 
     private let pollQueue = DispatchQueue(label: "catcursor.slowpoll", qos: .utility)
+    private let volumeWatcher = SystemVolumeWatcher()
     private var pollTimer: DispatchSourceTimer?
     private var stateLock = os_unfair_lock()
     private var sharedLastVolume: Float?
@@ -138,10 +241,22 @@ final class InputMonitor {
         pendingScroll = 0
 
         os_unfair_lock_lock(&stateLock)
+        sharedLastVolume = SystemVolumeReader.read()
         sharedPendingVolume = nil
         sharedMenuOpen = false
         sharedFullscreenActive = false
         os_unfair_lock_unlock(&stateLock)
+
+        // 优先启用 CoreAudio 事件监听（0 次轮询 RPC，调节音量 <10ms 即时触发喵叫）
+        volumeWatcher.start(queue: pollQueue) { [weak self] newVol in
+            guard let self else { return }
+            os_unfair_lock_lock(&self.stateLock)
+            if let old = self.sharedLastVolume, abs(old - newVol) > 0.004 {
+                self.sharedPendingVolume = newVol
+            }
+            self.sharedLastVolume = newVol
+            os_unfair_lock_unlock(&self.stateLock)
+        }
 
         let timer = DispatchSource.makeTimerSource(queue: pollQueue)
         // 降频至 0.75s，降低多窗口场景下 CGWindowListCopyWindowInfo 对 WindowServer 的锁竞争
@@ -241,6 +356,7 @@ final class InputMonitor {
         guard started else { return }
         started = false
         hasGlobalClickMonitor = false
+        volumeWatcher.stop()
         pollTimer?.cancel()
         pollTimer = nil
         for m in monitors { NSEvent.removeMonitor(m) }
@@ -259,7 +375,8 @@ final class InputMonitor {
 
     private func backgroundSlowPoll() {
         autoreleasepool {
-            let vol = SystemVolumeReader.read()
+            // 仅当 CoreAudio 事件监听未就绪时才回退轮询音量
+            let vol: Float? = volumeWatcher.isWatching ? nil : SystemVolumeReader.read()
             var isMenu = false
             var isFullscreen = false
             os_unfair_lock_lock(&stateLock)

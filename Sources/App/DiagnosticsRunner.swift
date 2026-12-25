@@ -554,15 +554,82 @@ enum DiagnosticsRunner {
         bigFrame.shrinkToBaseline()
         let shrinkOk = bigFrame.stripeVertices.capacity <= 2048
 
-        let preview = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 200, height: 150))
-        preview.stop()
-        let previewOk = !preview.metalLayer.allowsNextDrawableTimeout && preview.metalLayer.drawableSize.width <= 1.0 && !preview.isRunning
+        var previewOk = false
+        autoreleasepool {
+            let preview = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 200, height: 150))
+            preview.start()
+            preview.stop()
+            previewOk = preview.metalLayer.allowsNextDrawableTimeout && preview.metalLayer.drawableSize.width <= 1.0 && !preview.isRunning
+        }
 
         let filterOk = InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: 0)
             && InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: 3)
             && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: 2001)
             && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: nil)
         check(shrinkOk && previewOk && filterOk, "缓冲容量收缩 + 预览防阻塞释放 + 本地设置窗过滤通过 (shrink=\(shrinkOk), preview=\(previewOk), filter=\(filterOk))")
+
+        // 29. SkeletonSolver.depthAt 9 部位 AABB 剪枝与暴力全扫描等价性校验（16 动作多点 + 多种 skipMask）
+        var depthEquivOk = true
+        var maxDepthErr: Float = 0
+        let sampleMasks = [0, 1 << SkeletonSolver.partSkull, 1 << SkeletonSolver.partTail, (1 << SkeletonSolver.partEarL) | (1 << SkeletonSolver.partEarR)]
+        for id in ClipId.allCases {
+            let p = CatClips.sample(id, t: 0.45, heading: -30 * CatMath.deg)
+            vSolver.solve(pose: p, coat: CoatId.orange.config, renderScale: 1.16, highDetail: false, gridRes: CatRenderer.liveGridRes, viewScale: V4(112, 112, 0, -42), out: vFrame)
+            for gx in stride(from: -60, through: 60, by: 20) {
+                for gy in stride(from: -90, through: 30, by: 20) {
+                    for mask in sampleMasks {
+                        let dFast = vSolver.depthAt(Float(gx), Float(gy), skipMask: mask)
+                        let dRef = vSolver.bruteForceDepthAtForTest(Float(gx), Float(gy), skipMask: mask)
+                        let err = abs(dFast - dRef)
+                        if err > maxDepthErr { maxDepthErr = err }
+                        if err > 1e-4 { depthEquivOk = false; break }
+                    }
+                    if !depthEquivOk { break }
+                }
+                if !depthEquivOk { break }
+            }
+            if !depthEquivOk { break }
+        }
+        check(depthEquivOk, "depthAt 9 部位 AABB 剪枝与暴力全扫描 100% 等价 (maxErr=\(maxDepthErr))")
+
+        // 30. 眩晕追回进入最后 50pt 刹车区后再次猛甩鼠标 600pt，解除锁存重新提速追到新位置
+        let fReDash = Follower()
+        fReDash.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fReDash.triggerDemo(.spinFall, duration: 3.6)
+        var targetX: CGFloat = 1000
+        for _ in 0..<440 { // 完成 spinFall
+            fReDash.step(dt: dt120, sample: MouseSample(position: CGPoint(x: targetX, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        // 等到进入最后 50pt 刹车区（距鼠标 55..95pt）立刻再次把鼠标拉远 600pt
+        var enteredBrake = false
+        for _ in 0..<240 {
+            fReDash.step(dt: dt120, sample: MouseSample(position: CGPoint(x: targetX, y: 400)), scale: 1.16, hideTyping: false)
+            let d = abs(targetX - fReDash.catPos.x)
+            if d < 88.0 && d > 58.0 {
+                enteredBrake = true
+                targetX += 600.0
+                break
+            }
+        }
+        var maxReDashSpd: Double = 0
+        var prevX = fReDash.catPos.x
+        for _ in 0..<220 {
+            fReDash.step(dt: dt120, sample: MouseSample(position: CGPoint(x: targetX, y: 400)), scale: 1.16, hideTyping: false)
+            let spd = Double(abs(fReDash.catPos.x - prevX)) / dt120
+            if spd > maxReDashSpd { maxReDashSpd = spd }
+            prevX = fReDash.catPos.x
+        }
+        let reDashFinalDist = abs(targetX - fReDash.catPos.x)
+        check(enteredBrake && maxReDashSpd > 1000.0 && reDashFinalDist < 65.0, "刹车区再甩鼠标解除锁存重新提速追回 (entered=\(enteredBrake), maxSpd=\(Int(maxReDashSpd))pt/s, final=\(String(format: "%.1f", reDashFinalDist))pt)")
+
+        // 31. maxUnifiedVerts 收紧为 8192 容量校验 + CoreAudio SystemVolumeWatcher 启停生命周期校验
+        let watcherQ = DispatchQueue(label: "catcursor.test.vol")
+        let watcher = SystemVolumeWatcher()
+        _ = watcher.start(queue: watcherQ) { _ in }
+        watcher.stop()
+        _ = watcher.start(queue: watcherQ) { _ in }
+        watcher.stop()
+        check(CatRenderer.maxUnifiedVerts == 8192 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=8192 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
 
         SoundEngine.shared.stopAll()
         return failed ? 1 : 0

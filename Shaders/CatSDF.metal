@@ -70,15 +70,32 @@ inline float ellipseSupport(const thread EllipsoidGPU &e, float ca, float sa) {
     return e.centerDepthY.x * ca + e.centerDepthY.y * sa + r;
 }
 
-/// 2D 椭球连段凸包近似有符号距离（数学等价于原网页 `bA()` 的 24 方向支撑包络）
-inline float capsuleSupportDist(float2 p, const thread EllipsoidGPU &ea, const thread EllipsoidGPU &eb, float insetG) {
+/// 2D 椭球连段预计算支撑距离（每帧每线段 24 方向仅计算一次，像素循环 0 次 sqrt）
+kernel void sdf_precompute_supports(
+    constant SDFUniforms &u [[buffer(0)]],
+    constant EllipsoidGPU *ellipsoids [[buffer(1)]],
+    constant SegmentGPU *segments [[buffer(2)]],
+    device float *segSupports [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int segIdx = int(gid.x);
+    int dirIdx = int(gid.y);
+    if (segIdx >= u.counts.y || dirIdx >= 24) return;
+    SegmentGPU seg = segments[segIdx];
+    EllipsoidGPU ea = ellipsoids[seg.meta.x];
+    EllipsoidGPU eb = ellipsoids[seg.meta.y];
+    float2 dvec = DIRS_24[dirIdx];
+    float saVal = ellipseSupport(ea, dvec.x, dvec.y);
+    float sbVal = ellipseSupport(eb, dvec.x, dvec.y);
+    segSupports[segIdx * 24 + dirIdx] = max(saVal, sbVal) - seg.params.y;
+}
+
+/// 零 sqrt 查表版 2D 椭球连段凸包有符号距离
+inline float capsuleSupportDistFast(float2 p, constant float *sup24) {
     float best = -1e9f;
     for (int i = 0; i < 24; ++i) {
         float2 dvec = DIRS_24[i];
-        float saVal = ellipseSupport(ea, dvec.x, dvec.y);
-        float sbVal = ellipseSupport(eb, dvec.x, dvec.y);
-        float sup = max(saVal, sbVal) - insetG;
-        best = max(best, dot(p, dvec) - sup);
+        best = max(best, dot(p, dvec) - sup24[i]);
     }
     return best;
 }
@@ -109,6 +126,7 @@ kernel void sdf_build_parts(
     constant SDFUniforms &u [[buffer(0)]],
     constant EllipsoidGPU *ellipsoids [[buffer(1)]],
     constant SegmentGPU *segments [[buffer(2)]],
+    constant float *segSupports [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int gridW = u.counts.z;
@@ -136,11 +154,9 @@ kernel void sdf_build_parts(
                 continue;
             }
             int part = seg.meta.z;
-            EllipsoidGPU ea = ellipsoids[seg.meta.x];
-            EllipsoidGPU eb = ellipsoids[seg.meta.y];
             float cur = partD[part];
             if (cur < -7.0f) continue;
-            float d = capsuleSupportDist(p, ea, eb, seg.params.y);
+            float d = capsuleSupportDistFast(p, segSupports + s * 24);
             partD[part] = sminPoly(cur, d, seg.params.x);
         }
 

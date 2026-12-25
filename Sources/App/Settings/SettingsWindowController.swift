@@ -13,6 +13,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private let preferences: Preferences
     private let soundEngine: SoundEngine
+    private let renderer: CatRenderer
 
     private var tabButtons: [HeaderTabButton] = []
     private var tabViews: [NSView] = []
@@ -43,9 +44,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var previewButtons: [SoundPreviewKind: NSButton] = [:]
     private var playingPreviewKind: SoundPreviewKind?
 
-    init(preferences: Preferences = .shared, soundEngine: SoundEngine = .shared) {
+    init(
+        preferences: Preferences = .shared,
+        soundEngine: SoundEngine = .shared,
+        renderer: CatRenderer = .shared
+    ) {
         self.preferences = preferences
         self.soundEngine = soundEngine
+        self.renderer = renderer
 
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 500, height: 650),
@@ -260,7 +266,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stage.wantsLayer = true
         stage.layer?.backgroundColor = SettingsTheme.stageBgColor.cgColor
 
-        let pv = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 452, height: 192))
+        let pv = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 452, height: 192), initialCoat: preferences.coat)
         pv.translatesAutoresizingMaskIntoConstraints = false
         pv.onClipChanged = { [weak self] clip, cn, trigger in
             self?.previewBadgeLabel?.stringValue = "\(cn) · \(clip.displayName)"
@@ -546,13 +552,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         iconImgView.translatesAutoresizingMaskIntoConstraints = false
         iconImgView.widthAnchor.constraint(equalToConstant: 88).isActive = true
         iconImgView.heightAnchor.constraint(equalToConstant: 88).isActive = true
-        autoreleasepool {
-            let s = SkeletonSolver()
-            let f = SolvedCatFrame()
-            s.solve(pose: CatClips.sit(0), coat: preferences.coat.config, renderScale: 1.0, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(46, 46, 0, -48), out: f)
-            if let cg = CatRenderer.shared.renderToCGImage(f, pixelSize: 176, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
-                iconImgView.image = NSImage(cgImage: cg, size: NSSize(width: 88, height: 88))
-            }
+        if let cg = renderer.renderAvatarIcon(coat: preferences.coat, pixelSize: 176, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
+            iconImgView.image = NSImage(cgImage: cg, size: NSSize(width: 88, height: 88))
         }
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")
         nameLbl.font = .systemFont(ofSize: 22, weight: .bold)
@@ -568,10 +569,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(SettingsUI.wrapPadding(hero, inset: NSEdgeInsets(top: 22, left: 0, bottom: 8, right: 0)))
 
         let infoCard = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(title: "渲染架构", subtitle: "纯 Swift + AppKit + Metal 5-Pass GPU SDF（零 SwiftUI/WebKit）", right: NSView()).view,
+            SettingsUI.makeRow(title: "渲染架构", subtitle: "纯 Swift + AppKit + Metal GPU SDF（零 SwiftUI/WebKit）", right: NSView()).view,
             SettingsUI.makeRow(title: "隐私与权限", subtitle: "完全离线零网络请求，无需辅助功能或输入监控权限", right: NSView()).view,
             SettingsUI.makeRow(title: "全局快捷键", subtitle: "⌃⌥⌘C 快速暂停或启用猫咪", right: NSView()).view,
-            SettingsUI.makeRow(title: "视觉与音频基准", subtitle: "cat-cursor-xi.vercel.app（参考 brocketdesign/cat-cursor）", right: NSView()).view,
+            SettingsUI.makeRow(title: "核心特性", subtitle: "多屏无缝切换、16 种动作、毛线球互动与 14 段动态音效", right: NSView()).view,
         ])
         stack.addArrangedSubview(infoCard)
         infoCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

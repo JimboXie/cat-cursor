@@ -15,7 +15,8 @@ final class CatMetalView: NSView {
         // 双缓冲 + 关闭 displaySyncEnabled，由 CADisplayLink 统一节拍（较三缓冲立省 33% 帧缓冲显存）
         metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = false
-        metalLayer.allowsNextDrawableTimeout = false
+        // Apple 官方文档：true 为最多等 1s 超时返回 nil，false 为无限死等
+        metalLayer.allowsNextDrawableTimeout = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.actions = [
             "bounds": NSNull(),

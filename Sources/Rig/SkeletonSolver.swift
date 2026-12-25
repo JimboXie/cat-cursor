@@ -186,6 +186,16 @@ final class SkeletonSolver {
     private var allEllipsoidMaxX: Float = 0
     private var allEllipsoidMinY: Float = 0
     private var allEllipsoidMaxY: Float = 0
+    // 9 部位 AABB 与索引桶（复用避免堆分配，覆盖分散的耳根桥接椭球）
+    private var partMinX = [Float](repeating: 1e9, count: 9)
+    private var partMaxX = [Float](repeating: -1e9, count: 9)
+    private var partMinY = [Float](repeating: 1e9, count: 9)
+    private var partMaxY = [Float](repeating: -1e9, count: 9)
+    private var partIndices: [[Int]] = (0..<9).map { _ in
+        var a: [Int] = []
+        a.reserveCapacity(32)
+        return a
+    }
     private var lastLiveSpan: Float = 152.0
 
     init() {
@@ -647,7 +657,14 @@ final class SkeletonSolver {
             else { earTips.z = tipP.x; earTips.w = tipP.y }
         }
 
-        // 7. 填入 GPU Ellipsoid 数组并计算整帧紧致 SDF 网格包围盒与阴影 pG 空间包围盒
+        // 7. 填入 GPU Ellipsoid 数组并计算整帧紧致 SDF 网格包围盒、9 部位剪枝桶与阴影 pG 空间包围盒
+        for p in 0..<9 {
+            partIndices[p].removeAll(keepingCapacity: true)
+            partMinX[p] = 1e9
+            partMaxX[p] = -1e9
+            partMinY[p] = 1e9
+            partMaxY[p] = -1e9
+        }
         var minX: Float = 1e9, minY: Float = 1e9, maxX: Float = -1e9, maxY: Float = -1e9
         var shMinX: Float = 1e9, shMinZ: Float = 1e9, shMaxX: Float = -1e9, shMaxZ: Float = -1e9
         let shScale = pose.shadow.scale
@@ -656,10 +673,23 @@ final class SkeletonSolver {
         for (idx, e) in rawEllipsoids.enumerated() {
             let rx = sqrt(max(0.0, e.bq))
             let ry = sqrt(max(0.0, e.xq))
-            minX = min(minX, e.cx - rx)
-            maxX = max(maxX, e.cx + rx)
-            minY = min(minY, e.cy - ry)
-            maxY = max(maxY, e.cy + ry)
+            let pMinX = e.cx - rx
+            let pMaxX = e.cx + rx
+            let pMinY = e.cy - ry
+            let pMaxY = e.cy + ry
+            minX = min(minX, pMinX)
+            maxX = max(maxX, pMaxX)
+            minY = min(minY, pMinY)
+            maxY = max(maxY, pMaxY)
+
+            let pt = e.part
+            if pt >= 0 && pt < 9 {
+                partIndices[pt].append(idx)
+                partMinX[pt] = min(partMinX[pt], pMinX - 0.5)
+                partMaxX[pt] = max(partMaxX[pt], pMaxX + 0.5)
+                partMinY[pt] = min(partMinY[pt], pMinY - 0.5)
+                partMaxY[pt] = max(partMaxY[pt], pMaxY + 0.5)
+            }
 
             if idx & 1 == 0 {
                 let scx = rootX + (e.shX - rootX) * shScale
@@ -839,12 +869,34 @@ final class SkeletonSolver {
         )
     }
 
-    // MARK: - 3D 深度查询（整猫粗包围盒 O(1) 早退，对应 app.js `hq`）
+    // MARK: - 3D 深度查询（整猫 + 9 部位 AABB 双级剪枝，对应 app.js `hq`）
 
     func depthAt(_ x: Float, _ y: Float, skipMask: Int) -> Float {
         if x < allEllipsoidMinX || x > allEllipsoidMaxX || y < allEllipsoidMinY || y > allEllipsoidMaxY {
             return -1e9
         }
+        var best: Float = -1e9
+        for part in 0..<9 {
+            if (skipMask >> part) & 1 != 0 { continue }
+            if x < partMinX[part] || x > partMaxX[part] || y < partMinY[part] || y > partMaxY[part] {
+                continue
+            }
+            for idx in partIndices[part] {
+                let e = rawEllipsoids[idx]
+                let dx = x - e.cx
+                let dy = y - e.cy
+                if dx * dx + dy * dy > e.maxBoundSq { continue }
+                let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
+                if a <= 0 { continue }
+                let d = e.cz + e.mV * dx + e.mY * dy + sqrt(a * e.dz2)
+                if d > best { best = d }
+            }
+        }
+        return best
+    }
+
+    /// 供回归测试校验 9 部位 AABB 剪枝与暴力全扫描 100% 数学等价
+    func bruteForceDepthAtForTest(_ x: Float, _ y: Float, skipMask: Int) -> Float {
         var best: Float = -1e9
         for e in rawEllipsoids {
             if (skipMask >> e.part) & 1 != 0 { continue }

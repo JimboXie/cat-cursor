@@ -64,19 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoreleasepool {
             guard let btn = statusItem.button else { return }
             let coat = preferences.coat
-            let pose = CatClips.sit(0)
-            let iconSolver = SkeletonSolver()
-            let iconFrame = SolvedCatFrame()
-            iconSolver.solve(
-                pose: pose,
-                coat: coat.config,
-                renderScale: 1.0,
-                highDetail: false,
-                gridRes: CatRenderer.liveGridRes,
-                viewScale: V4(42, 42, 0, -48),
-                out: iconFrame
-            )
-            if let cg = renderer.renderToCGImage(iconFrame, pixelSize: 44, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+            if let cg = renderer.renderAvatarIcon(coat: coat, pixelSize: 44, highDetail: false, viewScale: V4(42, 42, 0, -48)) {
                 let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
                 img.isTemplate = false
                 btn.image = img
@@ -149,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
-        let sc = SettingsWindowController(preferences: preferences, soundEngine: soundEngine)
+        let sc = SettingsWindowController(preferences: preferences, soundEngine: soundEngine, renderer: renderer)
         sc.onClose = { [weak self] in
             self?.settingsController = nil
         }

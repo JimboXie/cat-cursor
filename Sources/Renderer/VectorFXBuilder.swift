@@ -161,9 +161,9 @@ enum VectorFXBuilder {
                         let p0 = V2(anchor.x + su * e, (anchor.z + cu * e) * CatMath.sinElev - anchors.rootY * CatMath.cosElev)
                         let p1 = V2(anchor.x + su * (e + sLen * k), (anchor.z + cu * (e + sLen * k)) * CatMath.sinElev - anchors.rootY * CatMath.cosElev)
                         if forwardFront {
-                            emitPolyline([p0, p1], closed: false, width: lw, color: col, out: &frontOut)
+                            emitSegment(p0, p1, width: lw, color: col, out: &frontOut)
                         } else {
-                            emitPolyline([p0, p1], closed: false, width: lw, color: col, out: &backOut)
+                            emitSegment(p0, p1, width: lw, color: col, out: &backOut)
                         }
                     }
                 }
@@ -184,10 +184,19 @@ enum VectorFXBuilder {
                 func xform(_ lx: Float, _ ly: Float) -> V2 {
                     V2(cx + lx * cr - ly * sr, cy + lx * sr + ly * cr)
                 }
-                let pts = [xform(-sz * 0.8, -sz), xform(sz * 0.8, -sz), xform(-sz * 0.8, sz), xform(sz * 0.8, sz)]
+                let p0 = xform(-sz * 0.8, -sz)
+                let p1 = xform(sz * 0.8, -sz)
+                let p2 = xform(-sz * 0.8, sz)
+                let p3 = xform(sz * 0.8, sz)
                 let lw = CatMath.lerp(1.5, 2.2, q)
-                emitPolyline(pts, closed: false, width: lw + 2.6, color: V4(sticker.x, sticker.y, sticker.z, a), out: &frontOut)
-                emitPolyline(pts, closed: false, width: lw, color: V4(zzzCol.x, zzzCol.y, zzzCol.z, a), out: &frontOut)
+                let rimCol = V4(sticker.x, sticker.y, sticker.z, a)
+                let fgCol = V4(zzzCol.x, zzzCol.y, zzzCol.z, a)
+                emitSegment(p0, p1, width: lw + 2.6, color: rimCol, out: &frontOut)
+                emitSegment(p1, p2, width: lw + 2.6, color: rimCol, out: &frontOut)
+                emitSegment(p2, p3, width: lw + 2.6, color: rimCol, out: &frontOut)
+                emitSegment(p0, p1, width: lw, color: fgCol, out: &frontOut)
+                emitSegment(p1, p2, width: lw, color: fgCol, out: &frontOut)
+                emitSegment(p2, p3, width: lw, color: fgCol, out: &frontOut)
             }
         }
 
@@ -386,24 +395,55 @@ enum VectorFXBuilder {
         }
     }
 
-    private static func emitEllipseStroke(center: V2, rx: Float, ry: Float, width: Float, segments: Int, color: V4, out: inout [VectorVertex]) {
-        var pts: [V2] = []
-        pts.reserveCapacity(segments)
-        for i in 0..<segments {
-            let a = Float(i) / Float(segments) * CatMath.tau
-            pts.append(center + V2(cos(a) * rx, sin(a) * ry))
+    private static func emitSegment(_ a: V2, _ b: V2, width: Float, color: V4, out: inout [VectorVertex]) {
+        let hw = width * 0.5
+        let d = b - a
+        let l = simd_length(d)
+        if l < 1e-4 {
+            emitDisc(center: a, radius: hw, segments: 6, color: color, out: &out)
+            return
         }
-        emitPolyline(pts, closed: true, width: width, color: color, out: &out)
+        let off = V2(-d.y / l * hw, d.x / l * hw)
+        emitQuad(a + off, b + off, b - off, a - off, color: color, out: &out)
+        emitDisc(center: a, radius: hw, segments: 6, color: color, out: &out)
+        emitDisc(center: b, radius: hw, segments: 6, color: color, out: &out)
+    }
+
+    private static func emitEllipseStroke(center: V2, rx: Float, ry: Float, width: Float, segments: Int, color: V4, out: inout [VectorVertex]) {
+        guard segments >= 3 else { return }
+        let hw = width * 0.5
+        var prev = center + V2(rx, 0)
+        for i in 1...segments {
+            let a = Float(i % segments) / Float(segments) * CatMath.tau
+            let cur = center + V2(cos(a) * rx, sin(a) * ry)
+            let d = cur - prev
+            let l = simd_length(d)
+            if l >= 1e-4 {
+                let off = V2(-d.y / l * hw, d.x / l * hw)
+                emitQuad(prev + off, cur + off, cur - off, prev - off, color: color, out: &out)
+                emitDisc(center: cur, radius: hw, segments: 6, color: color, out: &out)
+            }
+            prev = cur
+        }
     }
 
     private static func emitArcStroke(center: V2, radius: Float, startAngle: Float, endAngle: Float, width: Float, segments: Int, color: V4, out: inout [VectorVertex]) {
-        var pts: [V2] = []
-        pts.reserveCapacity(segments + 1)
-        for i in 0...segments {
+        guard segments >= 1 else { return }
+        let hw = width * 0.5
+        var prev = center + V2(cos(startAngle), sin(startAngle)) * radius
+        emitDisc(center: prev, radius: hw, segments: 6, color: color, out: &out)
+        for i in 1...segments {
             let a = CatMath.lerp(startAngle, endAngle, Float(i) / Float(segments))
-            pts.append(center + V2(cos(a), sin(a)) * radius)
+            let cur = center + V2(cos(a), sin(a)) * radius
+            let d = cur - prev
+            let l = simd_length(d)
+            if l >= 1e-4 {
+                let off = V2(-d.y / l * hw, d.x / l * hw)
+                emitQuad(prev + off, cur + off, cur - off, prev - off, color: color, out: &out)
+                emitDisc(center: cur, radius: hw, segments: 6, color: color, out: &out)
+            }
+            prev = cur
         }
-        emitPolyline(pts, closed: false, width: width, color: color, out: &out)
     }
 
     private static func emitPolyline(_ pts: [V2], closed: Bool, width: Float, color: V4, out: inout [VectorVertex]) {

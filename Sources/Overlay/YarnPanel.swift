@@ -95,6 +95,12 @@ final class YarnPanel {
 private final class YarnView: NSView {
     weak var owner: YarnPanel?
 
+    // 静态缓存配色与路径容器，消除每次重绘的 NSColor 与 tail.map 堆分配
+    private static let stickerCol = NSColor(red: 0xF6 / 255.0, green: 0xF6 / 255.0, blue: 0xF3 / 255.0, alpha: 1).cgColor
+    private static let yarnGold = NSColor(red: 0xE9 / 255.0, green: 0xB5 / 255.0, blue: 0x3A / 255.0, alpha: 1).cgColor
+    private static let yarnDark = NSColor(red: 0xB9 / 255.0, green: 0x87 / 255.0, blue: 0x17 / 255.0, alpha: 1).cgColor
+    private static let shadowCol = NSColor(white: 0, alpha: 0.03).cgColor
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -122,49 +128,47 @@ private final class YarnView: NSView {
         let cx = bounds.midX
         let cy = bounds.midY + CGFloat(ph.height) * 0.35
 
-        let stickerCol = NSColor(red: 0xF6 / 255.0, green: 0xF6 / 255.0, blue: 0xF3 / 255.0, alpha: 1).cgColor
-        let yarnGold = NSColor(red: 0xE9 / 255.0, green: 0xB5 / 255.0, blue: 0x3A / 255.0, alpha: 1).cgColor
-        let yarnDark = NSColor(red: 0xB9 / 255.0, green: 0x87 / 255.0, blue: 0x17 / 255.0, alpha: 1).cgColor
-
         // 1. 6 层叠加柔和椭圆地面投影
         let shadowScale = max(0.55, 1.0 - CGFloat(ph.height) / 160.0)
+        ctx.setFillColor(Self.shadowCol)
         for i in 0..<6 {
             let spread = CGFloat(i) * 2.2
             let w = (r * 2.0 + spread) * shadowScale
             let h = (r * 0.65 + spread * 0.4) * shadowScale
-            ctx.setFillColor(NSColor(white: 0, alpha: 0.03).cgColor)
             ctx.fillEllipse(in: CGRect(x: cx - w * 0.5 + 2, y: bounds.midY - r - h * 0.35, width: w, height: h))
         }
 
-        // 2. 15 节拖尾毛线（白粗底 + 黄线）
-        if ph.tail.count >= 2 {
+        // 2. 15 节拖尾毛线（直接遍历坐标写入路径，零临时数组分配）
+        let tCount = ph.tail.count
+        if tCount >= 2 {
             let tailPath = CGMutablePath()
             let ox = cx - ph.center.x
             let oy = bounds.midY - ph.center.y
-            let pts = ph.tail.map { CGPoint(x: $0.x + ox, y: $0.y + oy) }
-            tailPath.move(to: pts[0])
-            for i in 1..<(pts.count - 1) {
-                let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
-                tailPath.addQuadCurve(to: mid, control: pts[i])
+            tailPath.move(to: CGPoint(x: ph.tail[0].x + ox, y: ph.tail[0].y + oy))
+            for i in 1..<(tCount - 1) {
+                let p1x = ph.tail[i].x + ox, p1y = ph.tail[i].y + oy
+                let p2x = ph.tail[i + 1].x + ox, p2y = ph.tail[i + 1].y + oy
+                tailPath.addQuadCurve(to: CGPoint(x: (p1x + p2x) * 0.5, y: (p1y + p2y) * 0.5), control: CGPoint(x: p1x, y: p1y))
             }
-            if let last = pts.last { tailPath.addLine(to: last) }
+            let last = ph.tail[tCount - 1]
+            tailPath.addLine(to: CGPoint(x: last.x + ox, y: last.y + oy))
 
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             ctx.addPath(tailPath)
-            ctx.setStrokeColor(stickerCol)
+            ctx.setStrokeColor(Self.stickerCol)
             ctx.setLineWidth(7.0)
             ctx.strokePath()
 
             ctx.addPath(tailPath)
-            ctx.setStrokeColor(yarnGold)
+            ctx.setStrokeColor(Self.yarnGold)
             ctx.setLineWidth(2.2)
             ctx.strokePath()
         }
 
         // 3. 贴纸白底球体 + 金黄毛线球 + 3D 缠绕纹
         let whiteR = r + 3.4
-        ctx.setFillColor(stickerCol)
+        ctx.setFillColor(Self.stickerCol)
         ctx.fillEllipse(in: CGRect(x: cx - whiteR, y: cy - whiteR, width: whiteR * 2, height: whiteR * 2))
 
         ctx.saveGState()
@@ -172,10 +176,10 @@ private final class YarnView: NSView {
         ctx.rotate(by: CGFloat(ph.spin))
         ctx.addEllipse(in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
         ctx.clip()
-        ctx.setFillColor(yarnGold)
+        ctx.setFillColor(Self.yarnGold)
         ctx.fill(CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
 
-        ctx.setStrokeColor(yarnDark)
+        ctx.setStrokeColor(Self.yarnDark)
         ctx.setLineWidth(1.2)
         for (ang, count) in [(0.5, 5), (-1.0, 4), (2.2, 4)] as [(CGFloat, Int)] {
             ctx.saveGState()
