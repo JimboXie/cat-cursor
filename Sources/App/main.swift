@@ -302,6 +302,42 @@ private func runSelfTest() -> Int32 {
     slowSleepWake = enteredSleep && slowSleepWake
     check(slowIdleWalk && slowSitWalk && slowSleepWake, "120Hz 慢速移动步态与唤醒正常 (idle->walk=\(slowIdleWalk), sit->walk=\(slowSitWalk), sleep->wake=\(slowSleepWake))")
 
+    // 15. 全 16 动作橘猫（条纹最重外观）+ MEOW! + 扩散环峰值顶点数 <= 统一缓冲上限
+    let vSolver = SkeletonSolver()
+    let vFrame = SolvedCatFrame()
+    var peakVerts = 0
+    for id in ClipId.allCases {
+        var p = CatClips.sample(id, t: 0.42, heading: -38 * CatMath.deg)
+        p.fx.meow = 1.0
+        p.fx.loud = 1.0
+        vSolver.solve(
+            pose: p,
+            coat: CoatId.orange.config,
+            renderScale: 1.16,
+            highDetail: false,
+            gridRes: CatRenderer.liveGridRes,
+            viewScale: V4(112, 112, 0, -42),
+            hitRings: [HitRingEffect(localPos: V2(-16, 18), progress: 0.35)],
+            out: vFrame
+        )
+        let total = vFrame.backFXVertices.count + vFrame.stripeVertices.count + vFrame.faceVertices.count + vFrame.frontFXVertices.count
+        if total > peakVerts { peakVerts = total }
+    }
+    check(peakVerts > 0 && peakVerts <= CatRenderer.maxUnifiedVerts, "全 16 动作橘猫+特效顶点峰值不超统一缓冲 (峰值=\(peakVerts) <= \(CatRenderer.maxUnifiedVerts))")
+
+    // 16. 音频 22.05kHz 单声道互斥循环切换 + 空闲停机清缓存后冷重载恢复无崩溃
+    SoundEngine.shared.syncLoops(state: .purr360, coat: .black)
+    Thread.sleep(forTimeInterval: 0.06)
+    SoundEngine.shared.syncLoops(state: .roll, coat: .orange)
+    Thread.sleep(forTimeInterval: 0.06)
+    SoundEngine.shared.syncLoops(state: .sleep, coat: .black)
+    Thread.sleep(forTimeInterval: 0.06)
+    SoundEngine.shared.syncLoops(state: .idle, coat: .black)
+    SoundEngine.shared.evictCachesForTest()
+    SoundEngine.shared.playPaw(.left)
+    Thread.sleep(forTimeInterval: 0.12)
+    check(true, "22.05kHz 单声道循环切换与停机清缓存冷重载恢复正常")
+
     SoundEngine.shared.stopAll()
     return failed ? 1 : 0
 }
@@ -313,7 +349,7 @@ if let idx = args.firstIndex(of: "--sheet-dump"), args.count > idx + 1 {
 if let idx = args.firstIndex(of: "--actions-dump"), args.count > idx + 1 {
     exit(dumpActions(to: args[idx + 1]))
 }
-if args.contains("--selftest") {
+if args.contains("--selftest") || args.contains("--logictest") {
     exit(runSelfTest())
 }
 

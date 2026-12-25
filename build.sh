@@ -1,16 +1,18 @@
 #!/bin/zsh
-# 构建 Cat Cursor.app（离线预编译 Metal Shader，可选 Universal 二进制与安装）
+# 构建 Cat Cursor.app（离线预编译 Metal Shader，支持 Universal 二进制、可选签名公证、DMG 打包与安装）
 set -euo pipefail
 cd "$(dirname "$0")"
 
 INSTALL=0
 UNIVERSAL=0
+DMG=0
 for arg in "$@"; do
   case "$arg" in
     --install) INSTALL=1 ;;
     --no-install) INSTALL=0 ;;
     --universal) UNIVERSAL=1 ;;
-    *) echo "未知参数: $arg (支持 --no-install | --install | --universal)"; exit 1 ;;
+    --dmg) DMG=1 ;;
+    *) echo "未知参数: $arg (支持 --no-install | --install | --universal | --dmg)"; exit 1 ;;
   esac
 done
 
@@ -81,9 +83,31 @@ if [[ -d Resources/Sounds ]]; then
   done
 fi
 
-# 4. 本地 ad-hoc 签名
-codesign --force --deep --sign - -r='designated => identifier "local.catcursor"' "$APP"
+# 4. 签名（支持 SIGN_IDENTITY 进行 Developer ID 正式签名，默认本地 ad-hoc）
+if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+  echo "使用 Developer ID 签名: ${SIGN_IDENTITY}"
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+else
+  codesign --force --deep --sign - -r='designated => identifier "local.catcursor"' "$APP"
+fi
+
+# 5. 输出架构与体积摘要
 echo "构建完成: $APP"
+lipo -info "$APP/Contents/MacOS/CatCursor"
+ls -lh "$APP/Contents/MacOS/CatCursor" "$APP/Contents/Resources/default.metallib" 2>/dev/null || ls -lh "$APP/Contents/MacOS/CatCursor"
+
+# 6. 可选 DMG 打包与公证（需设置 NOTARY_PROFILE）
+if (( DMG == 1 )); then
+  DMG_PATH="build/Cat-Cursor.dmg"
+  echo "正在打包 DMG: $DMG_PATH"
+  hdiutil create -volname "Cat Cursor" -srcfolder "$APP" -ov -format UDZO "$DMG_PATH"
+  if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    echo "正在提交公证 (profile=${NOTARY_PROFILE})..."
+    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_PATH"
+  fi
+  ls -lh "$DMG_PATH"
+fi
 
 if (( INSTALL == 1 )); then
   mkdir -p ~/Applications

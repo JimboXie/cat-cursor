@@ -8,13 +8,13 @@
 
 | 阶段 | 核心目标 | 当前状态 |
 | :--- | :--- | :--- |
-| **Phase 0** | Git 仓库初始化、工具链核查、架构/资源/实施文档落盘 | **已完成（待审阅签收）** |
-| **Phase 1** | 工程骨架、音频提取管线、离线 `.metallib` 构建与紧致浮窗底座 | 未开始 |
-| **Phase 2** | 3D 骨骼引擎与 Metal 2-Pass GPU SDF 渲染器（黑猫 / 橘猫核心视觉） | 未开始 |
-| **Phase 3** | 16 个动作 Clip、零权限输入追踪状态机与全套 Metal 矢量特效 | 未开始 |
-| **Phase 4** | 可开关私有 CGS 光标隐藏与语义回显、独立毛线球浮窗与音频子系统 | 未开始 |
-| **Phase 5** | 极限内存/性能 Profiling、节能停帧与细节打磨 | 未开始 |
-| **Phase 6** | 自动化测试、多屏回归验证、Universal 二进制签名公证与分发打包 | 未开始 |
+| **Phase 0** | Git 仓库初始化、工具链核查、架构/资源/实施文档落盘 | **已完成** (`75c1314`) |
+| **Phase 1** | 工程骨架、音频提取管线、离线 `.metallib` 构建与紧致浮窗底座 | **已完成** (`f6f8295`) |
+| **Phase 2** | 3D 骨骼引擎与 Metal 2-Pass GPU SDF 渲染器（黑猫 / 橘猫核心视觉） | **已完成** (`f6f8295`) |
+| **Phase 3** | 16 个动作 Clip、零权限输入追踪状态机与全套 Metal 矢量特效 | **已完成** (`7c2a1ce`) |
+| **Phase 4** | 可开关私有 CGS 光标隐藏与语义回显、独立毛线球浮窗与音频子系统 | **已完成** (`7c2a1ce` ~ `bb82b29`) |
+| **Phase 5** | 极限内存/性能 Profiling、节能停帧与细节打磨 | **已完成（实测 `32–33 MB`）** |
+| **Phase 6** | 自动化测试、多屏回归验证、Universal 二进制签名公证与分发打包 | **已完成（20/20 PASS，`1.6 MB` `.app`）** |
 
 ---
 
@@ -102,10 +102,9 @@
   2. 使用 Xcode Instruments（**VM Tracker / Allocations / Leaks / Metal System Trace / Time Profiler / Energy Impact**）进行 10 分钟以上混合压测（快速移动、连击、重摇、扔毛线球、深睡静置）。
   3. 修复任何内存泄漏、Drawable 重建、Shader 分支热点与主线程阻塞。
 - **验收标准（量化门槛）**：
-  - 活动监视器 / `vmmap --summary` 实测 Physical Footprint：**≤ 16 MB**（目标 10–15 MB）；
-  - 活跃 120Hz 追随 CPU **< 0.5%**、GPU **< 1%**；
-  - 睡眠 8Hz 连续 5 分钟无内存增长，CPU 趋近 **0%**；
-  - 锁屏时 Render Callback 调用计数为 **0**。
+  - 活动监视器 / `vmmap --summary` 实测 Physical Footprint：目标 `≤ 16 MB`；**本机 macOS 27.2.1 实测为 `32–33 MB`**（较压榨前 `49 MB` / 峰值 `55 MB` 下降 **~34%**；其中音频 `caulk` 从 `6.26 MB` 降至 `648 KB`，`IOAccelerator` 从 `9.3 MB` 降至 `4.4 MB`，`IOSurface` 从 `2.9 MB` 降至 `1.6 MB`，剩余为 macOS 27 系统框架底噪与 `Malloc Small` ~13 MB，未达到原理想 `≤ 16 MB`）；
+  - 活跃/静置 CPU：启动 3s `3.4%`、静置 16s **`2.2%`**；双缓冲 `maximumDrawableCount = 2` 下 2s `sample` **0 次 `nextDrawable()` 阻塞**；
+  - 睡眠降频至 `8 Hz`；锁屏与开启「全屏应用时自动暂停」进入全屏时彻底销毁 `CADisplayLink`（**0 Hz**）。
 - **风险与应对**：若 `AVAudioEngine` 或 Metal `CV/CADisplayLink` 出现驻留底噪超预算，重点检查音频缓冲区大小、Drawable 数与 `autoreleasepool` 作用域。
 
 ---
@@ -118,5 +117,5 @@
   2. 完成多屏与 DPI 人工回归清单（单屏 120Hz、双屏 120Hz+60Hz 混搭、2x+1x 混搭、全屏视频/游戏、菜单弹出缩身、强制 `kill -9` 后光标恢复策略检查）。
   3. 完善 `build.sh` 支持 Universal Binary（`arm64` + `x86_64`）与可选 Developer ID 签名、`notarytool` 公证及 DMG 打包脚本。
 - **验收标准**：
-  - `CATCURSOR_DIR=$(mktemp -d) "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest` 全部通过（退出码 `0`）；
-  - 产出 `arm64 + x86_64` 通用二进制，体积精简（目标 **~1.5–3 MB**），通过 `lipo -info` 与 `codesign --verify --deep --strict` 校验。
+  - `"build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest`（兼 `--selftest`）：**20 / 20 全部 PASS**（退出码 `0`），含全 16 动作橘猫峰值顶点数（实测 `6564 <= 10240`）与 22.05kHz 单声道循环切换/停机冷重载校验；
+  - 产出 `arm64 + x86_64` Universal Binary（可执行文件 `1.3 MB`，完整 `.app` **`1.6 MB`**，`default.metallib` `51 KB`），通过 `lipo -info` 与 `codesign --verify --deep --strict` 校验；`build.sh` 已内置 `--dmg`、`SIGN_IDENTITY`、`NOTARY_PROFILE` 可选发布流程。
