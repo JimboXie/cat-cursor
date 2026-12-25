@@ -44,6 +44,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var previewButtons: [SoundPreviewKind: NSButton] = [:]
     private var playingPreviewKind: SoundPreviewKind?
 
+    // 关于 tab 控件
+    private weak var aboutIconView: NSImageView?
+
     init(
         preferences: Preferences = .shared,
         soundEngine: SoundEngine = .shared,
@@ -552,6 +555,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         iconImgView.translatesAutoresizingMaskIntoConstraints = false
         iconImgView.widthAnchor.constraint(equalToConstant: 88).isActive = true
         iconImgView.heightAnchor.constraint(equalToConstant: 88).isActive = true
+        aboutIconView = iconImgView
         if let cg = renderer.renderAvatarIcon(coat: preferences.coat, pixelSize: 176, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
             iconImgView.image = NSImage(cgImage: cg, size: NSSize(width: 88, height: 88))
         }
@@ -682,6 +686,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         blackCard?.setSelected(coat == .black)
         orangeCard?.setSelected(coat == .orange)
         previewView?.coat = coat
+        if let iv = aboutIconView,
+           let cg = renderer.renderAvatarIcon(coat: coat, pixelSize: 176, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
+            iv.image = NSImage(cgImage: cg, size: NSSize(width: 88, height: 88))
+        }
         onCoatChanged?()
     }
 

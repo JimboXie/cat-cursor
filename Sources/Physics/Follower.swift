@@ -244,7 +244,11 @@ final class Follower {
 
         // 菜单栏弹出时缩身至 0.58（传给 Shader 内部缩放，绝不重建窗口纹理）
         let targetShrink: Float = s.menuOpen ? 0.58 : 1.0
-        shrinkFactor += (targetShrink - shrinkFactor) * (1.0 - exp(-12.0 * dtF))
+        if abs(targetShrink - shrinkFactor) < 1e-4 {
+            shrinkFactor = targetShrink
+        } else {
+            shrinkFactor += (targetShrink - shrinkFactor) * (1.0 - exp(-12.0 * dtF))
+        }
 
         let effScale = k * shrinkFactor
         let prevM = lastMousePos ?? s.position
@@ -294,7 +298,12 @@ final class Follower {
         if pointerActive || s.leftClicks > 0 || s.rightClicks > 0 || s.otherClicks > 0 || abs(s.scrollDelta) > 0.5 {
             typingHidden = false
         }
-        typingAlpha += ((typingHidden ? 0.0 : 1.0) - typingAlpha) * (1.0 - exp(-10.0 * dtF))
+        let targetTypingAlpha: Float = typingHidden ? 0.0 : 1.0
+        if abs(targetTypingAlpha - typingAlpha) < 1e-4 {
+            typingAlpha = targetTypingAlpha
+        } else {
+            typingAlpha += (targetTypingAlpha - typingAlpha) * (1.0 - exp(-10.0 * dtF))
+        }
 
         // 滚轮滚动检测
         if abs(s.scrollDelta) > 0.5 {
@@ -509,9 +518,11 @@ final class Follower {
             }
         }
 
-        // 地面坐标写回 Cocoa 屏幕坐标（sy = -gz * effScale * sinE）
-        catPos.x = CGFloat(catGx * effScale)
-        catPos.y = CGFloat(-catGz * effScale * sinE)
+        // 地面坐标写回 Cocoa 屏幕坐标（静止态跳过写回，彻底消除 Float/Double 往返漂移）
+        if totalMoveGround > 0 {
+            catPos.x = CGFloat(catGx * effScale)
+            catPos.y = CGFloat(-catGz * effScale * sinE)
+        }
 
         // 静止转正产生的微位移不计入步态速度；鼠标停稳且靠近目标时迅速刹停，彻底消灭原地踏步抽搐
         let activelyMoving = (pointerActive || dashTimer > 0 || catchupDash != nil || s.leftHeld)

@@ -493,8 +493,8 @@ final class OverlayCoordinator: NSObject {
         let dl = screenInfo?.screen.displayLink(target: self, selector: #selector(onFrame(_:)))
             ?? activePanel.displayLink(target: self, selector: #selector(onFrame(_:)))
         let maxHz = screenInfo?.maxHz ?? 60
-        currentHz = min(120, max(60, maxHz))
-        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: currentHz, preferred: currentHz)
+        currentHz = min(120, max(50, maxHz))
+        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 5, maximum: currentHz, preferred: currentHz)
         dl.add(to: .main, forMode: .common)
         displayLink = dl
         displayLinkDisplayID = screenInfo?.id ?? 0
@@ -516,10 +516,10 @@ final class OverlayCoordinator: NSObject {
     private func boostFrameRate() {
         guard let dl = displayLink else { return }
         let maxHz = activeScreenInfo?.maxHz ?? 60
-        let targetHz = min(120, max(60, maxHz))
+        let targetHz = min(120, max(50, maxHz))
         if abs(targetHz - currentHz) > 0.5 {
             currentHz = targetHz
-            dl.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: targetHz, preferred: targetHz)
+            dl.preferredFrameRateRange = CAFrameRateRange(minimum: 5, maximum: targetHz, preferred: targetHz)
         }
     }
 
@@ -621,15 +621,17 @@ final class OverlayCoordinator: NSObject {
                 typingHidden: follower.typingHidden
             )
 
-            yarnPanel.step(
-                dt: dt,
-                pointer: sample.position,
-                leftHeld: sample.leftHeld,
-                scale: prefs.scale,
-                catPos: follower.catPos,
-                catWindowNumber: curPanel.windowNumber,
-                visibleScreenFrames: cachedVisibleFrames
-            )
+            if yarnPanel.isPresent {
+                yarnPanel.step(
+                    dt: dt,
+                    pointer: sample.position,
+                    leftHeld: sample.leftHeld,
+                    scale: prefs.scale,
+                    catPos: follower.catPos,
+                    catWindowNumber: curPanel.windowNumber,
+                    visibleScreenFrames: cachedVisibleFrames
+                )
+            }
 
             // 仅在状态、外观或睡眠 14s 呼吸边界变化时通知音频队列（120Hz → 0Hz 无效派发）
             let sleepWithin14s = (follower.state == .sleep) && ((CACurrentMediaTime() - sleepEnteredAt) < 14.0)
@@ -641,20 +643,21 @@ final class OverlayCoordinator: NSObject {
             }
 
             updateWindowOrigin(panel: curPanel, screen: activeScreenInfo)
-            curPanel.metalView.syncBackingScale(explicitScale: screenScale)
 
             let maxHz = activeScreenInfo?.maxHz ?? 60
             let active = follower.activePaw != nil || yarnPanel.isMoving || follower.state == .walk || follower.state == .run || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll || follower.idleDuration < 1.2
             let targetHz: Float
             if active {
-                targetHz = min(120, max(60, maxHz))
+                targetHz = min(120, max(50, maxHz))
             } else if follower.state == .sleep {
+                // 5Hz 与 10Hz 精确整除 50 / 60 / 100 / 120Hz 全部显示器刷新率
                 let sleepAge = CACurrentMediaTime() - sleepEnteredAt
-                targetHz = sleepAge > 30.0 ? 8.0 : 10.0
+                targetHz = sleepAge > 30.0 ? 5.0 : 10.0
             } else {
                 targetHz = 20.0
             }
 
+            let movedMeaningfully = abs(follower.catPos.x - prevCatPos.x) > 0.05 || abs(follower.catPos.y - prevCatPos.y) > 0.05
             let needImmediateRender = (switchedScreen != nil)
                 || sample.leftClicks > 0 || sample.rightClicks > 0 || sample.otherClicks > 0
                 || abs(sample.scrollDelta) > 0.01
@@ -662,10 +665,14 @@ final class OverlayCoordinator: NSObject {
                 || follower.activePaw != nil
                 || yarnPanel.isMoving
                 || follower.state != prevFollowerState
-                || follower.catPos != prevCatPos
+                || movedMeaningfully
                 || abs(follower.typingAlpha - prevTypingAlpha) > 0.002
 
+            if switchedScreen != nil || needImmediateRender {
+                curPanel.metalView.syncBackingScale(explicitScale: screenScale)
+            }
             if follower.typingAlpha > 0.01 && Self.shouldRenderFrame(now: now, lastRender: lastRenderTimestamp, targetHz: targetHz, immediate: needImmediateRender) {
+                curPanel.metalView.syncBackingScale(explicitScale: screenScale)
                 renderCurrentFrame(into: curPanel, prefs: prefs)
                 lastRenderTimestamp = now
             }
@@ -685,7 +692,7 @@ final class OverlayCoordinator: NSObject {
 
             if let dl = displayLink, abs(targetHz - currentHz) > 0.5 {
                 currentHz = targetHz
-                dl.preferredFrameRateRange = CAFrameRateRange(minimum: min(8, targetHz), maximum: targetHz, preferred: targetHz)
+                dl.preferredFrameRateRange = CAFrameRateRange(minimum: min(5, targetHz), maximum: targetHz, preferred: targetHz)
             }
         }
     }

@@ -11,7 +11,7 @@ struct AudioSettingsSnapshot: Equatable {
 final class Preferences {
     static let shared = Preferences()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private var lock = os_unfair_lock()
 
     private enum Key {
@@ -159,7 +159,8 @@ final class Preferences {
         return AudioSettingsSnapshot(soundEnabled: _soundEnabled, volume: _volume)
     }
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         _enabled = defaults.object(forKey: Key.enabled) as? Bool ?? true
         if let raw = defaults.string(forKey: Key.coat), let c = CoatId(rawValue: raw) {
             _coat = c

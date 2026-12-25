@@ -10,7 +10,7 @@ private enum StripeTables {
     static let tailTipUs: [Float] = [10.9, 11.4, 12.0]
 }
 
-/// 橘猫虎斑条纹丝带生成器（复用 `scratchBandRun` / `scratchBandArcLen` 与静态参数表实现热路径零堆分配）
+/// 橘猫虎斑条纹丝带生成器（复数旋转递推 + 背面/遮挡跳过切线计算 + 全程零堆分配）
 extension SkeletonSolver {
     func buildStripes(
         color: V4,
@@ -26,66 +26,83 @@ extension SkeletonSolver {
         let limbSteps = highDetail ? 10 : 7
         let headSteps = highDetail ? 12 : 8
 
-        func emitBand(_ eval: (Float) -> (p: V3, n: V3, t: V3), halfW: Float, steps: Int, depthBias: Float, taper: Bool) {
-            func sampleAt(_ k: Float) -> StripeSample {
-                let s = eval(k)
-                let pr = CatMath.project22(s.p)
-                let back = s.n.y * se + s.n.z * ce < -0.12
+        func flushBand(halfW: Float, taper: Bool, cutStart: Bool, cutEnd: Bool) {
+            defer { scratchBandRun.removeAll(keepingCapacity: true) }
+            let count = scratchBandRun.count
+            guard count >= 2 else { return }
+            scratchBandArcLen.removeAll(keepingCapacity: true)
+            scratchBandArcLen.append(0)
+            for i in 1..<count {
+                let d = hypot(scratchBandRun[i].qx - scratchBandRun[i - 1].qx, scratchBandRun[i].qy - scratchBandRun[i - 1].qy)
+                scratchBandArcLen.append(scratchBandArcLen[i - 1] + d)
+            }
+            let totalLen = scratchBandArcLen[count - 1]
+            let visW = CatMath.smoothstep(halfW * 1.4, halfW * 4.0, totalLen)
+            guard visW > 0.05 else { return }
+            let bLen = halfW * 4.0
+            scratchLeft.removeAll(keepingCapacity: true)
+            scratchRight.removeAll(keepingCapacity: true)
+            for i in 0..<count {
+                let sp = scratchBandRun[i]
+                var w = halfW * visW * (taper ? pow(max(0.0, 1.0 - sp.k * sp.k), 0.6) : 1.0)
+                if taper && cutStart { w *= sqrt(min(1.0, scratchBandArcLen[i] / bLen)) }
+                if taper && cutEnd { w *= sqrt(min(1.0, (totalLen - scratchBandArcLen[i]) / bLen)) }
+                let pL = CatMath.project22(sp.p + sp.t * w)
+                let pR = CatMath.project22(sp.p - sp.t * w)
+                scratchLeft.append(V2(pL.x, pL.y))
+                scratchRight.append(V2(pR.x, pR.y))
+            }
+            for i in 0..<(count - 1) {
+                emitQuad(scratchLeft[i], scratchLeft[i + 1], scratchRight[i + 1], scratchRight[i], color: color, clipToBody: 1.0, out: &out)
+            }
+        }
+
+        func emitRingBand(
+            center: V3, tang: V3, upRef: V3, rad: Float, arc: Float,
+            halfW: Float, steps: Int, depthBias: Float, taper: Bool
+        ) {
+            let v = CatMath.nrm(upRef + tang * (-simd_dot(upRef, tang)), fallback: V3(0, 1, 0))
+            let b = simd_cross(tang, v)
+
+            @inline(__always)
+            func makeSample(_ k: Float, _ ca: Float, _ sa: Float) -> StripeSample {
+                let n = v * ca + b * sa
+                let p = center + n * rad
+                let pr = CatMath.project22(p)
                 let no: Int
-                if back { no = 1 }
+                if n.y * se + n.z * ce < -0.12 { no = 1 }
                 else if isOccluded(pr.x, pr.y, threshold: pr.depth + depthBias, skipMask: 0) { no = 2 }
                 else { no = 0 }
-                return StripeSample(k: k, p: s.p, t: s.t, qx: pr.x, qy: pr.y, depth: pr.depth, no: no)
+                return StripeSample(k: k, p: p, t: tang, qx: pr.x, qy: pr.y, depth: pr.depth, no: no)
             }
+
             func refineEdge(_ vis: StripeSample, _ hid: StripeSample) -> (StripeSample, Bool) {
                 var r = vis, i = hid
                 for _ in 0..<4 {
-                    let m = sampleAt((r.k + i.k) * 0.5)
+                    let mk = (r.k + i.k) * 0.5
+                    let a = mk * arc
+                    let m = makeSample(mk, cos(a), sin(a))
                     if m.no != 0 { i = m } else { r = m }
                 }
                 return (r, i.no == 2)
             }
+
+            let invSteps = 1.0 / Float(steps)
+            let da = 2.0 * arc * invSteps
+            let cStep = cos(da), sStep = sin(da)
+            var ca = cos(-arc), sa = sin(-arc)
+
             scratchBandRun.removeAll(keepingCapacity: true)
             var cutStart = false
-            func flush(_ cutEnd: Bool) {
-                defer { scratchBandRun.removeAll(keepingCapacity: true) }
-                let count = scratchBandRun.count
-                guard count >= 2 else { return }
-                scratchBandArcLen.removeAll(keepingCapacity: true)
-                scratchBandArcLen.append(0)
-                for i in 1..<count {
-                    let d = hypot(scratchBandRun[i].qx - scratchBandRun[i - 1].qx, scratchBandRun[i].qy - scratchBandRun[i - 1].qy)
-                    scratchBandArcLen.append(scratchBandArcLen[i - 1] + d)
-                }
-                let totalLen = scratchBandArcLen[count - 1]
-                let visW = CatMath.smoothstep(halfW * 1.4, halfW * 4.0, totalLen)
-                guard visW > 0.05 else { return }
-                let bLen = halfW * 4.0
-                scratchLeft.removeAll(keepingCapacity: true)
-                scratchRight.removeAll(keepingCapacity: true)
-                for i in 0..<count {
-                    let sp = scratchBandRun[i]
-                    var w = halfW * visW * (taper ? pow(max(0.0, 1.0 - sp.k * sp.k), 0.6) : 1.0)
-                    if taper && cutStart { w *= sqrt(min(1.0, scratchBandArcLen[i] / bLen)) }
-                    if taper && cutEnd { w *= sqrt(min(1.0, (totalLen - scratchBandArcLen[i]) / bLen)) }
-                    let pL = CatMath.project22(sp.p + sp.t * w)
-                    let pR = CatMath.project22(sp.p - sp.t * w)
-                    scratchLeft.append(V2(pL.x, pL.y))
-                    scratchRight.append(V2(pR.x, pR.y))
-                }
-                for i in 0..<(count - 1) {
-                    emitQuad(scratchLeft[i], scratchLeft[i + 1], scratchRight[i + 1], scratchRight[i], color: color, clipToBody: 1.0, out: &out)
-                }
-            }
-
             var prev: StripeSample? = nil
             for i in 0...steps {
-                let s = sampleAt(Float(i) / Float(steps) * 2.0 - 1.0)
+                let k = Float(i) * invSteps * 2.0 - 1.0
+                let s = makeSample(k, ca, sa)
                 if s.no != 0 {
                     if let p = prev, p.no == 0 {
                         let (edge, cut) = refineEdge(p, s)
                         if edge.k != p.k { scratchBandRun.append(edge) }
-                        flush(cut)
+                        flushBand(halfW: halfW, taper: taper, cutStart: cutStart, cutEnd: cut)
                     }
                 } else {
                     if let p = prev, p.no != 0 {
@@ -98,18 +115,11 @@ extension SkeletonSolver {
                     scratchBandRun.append(s)
                 }
                 prev = s
+                let nca = ca * cStep - sa * sStep
+                sa = sa * cStep + ca * sStep
+                ca = nca
             }
-            flush(false)
-        }
-
-        func ring(_ center: V3, _ tang: V3, _ upRef: V3, _ rad: Float, _ arc: Float) -> (Float) -> (p: V3, n: V3, t: V3) {
-            let v = CatMath.nrm(upRef + tang * (-simd_dot(upRef, tang)), fallback: V3(0, 1, 0))
-            let b = simd_cross(tang, v)
-            return { u in
-                let a = u * arc
-                let n = v * cos(a) + b * sin(a)
-                return (center + n * rad, n, tang)
-            }
+            flushBand(halfW: halfW, taper: taper, cutStart: cutStart, cutEnd: false)
         }
 
         func bezTang(_ p0: V3, _ p1: V3, _ p2: V3, _ t: Float) -> V3 {
@@ -127,7 +137,7 @@ extension SkeletonSolver {
             let center = CatMath.bez2(pelvisW, midW, chestW, m)
             let rad = (1 - m) * (1 - m) * hR + 2 * m * (1 - m) * mR + m * m * chR
             let tang = bezTang(pelvisW, midW, chestW, CatMath.clamp(m, 0, 1))
-            emitBand(ring(center, tang, backDir, rad, arc), halfW: w, steps: samples, depthBias: 4.0, taper: true)
+            emitRingBand(center: center, tang: tang, upRef: backDir, rad: rad, arc: arc, halfW: w, steps: samples, depthBias: 4.0, taper: true)
         }
 
         // 四肢各 2 道
@@ -139,7 +149,7 @@ extension SkeletonSolver {
             let v1 = leg.front ? bodyR.front.1 : CatMath.lerp(bodyR.backMid.0, bodyR.backMid.1, upAmount)
             for u in StripeTables.legUs {
                 let rad = (1 - u) * (1 - u) * v0 + 2 * u * (1 - u) * v1 + u * u * bodyR.paw
-                emitBand(ring(CatMath.bez2(rootW, ctlW, leg.paw, u), bezTang(rootW, ctlW, leg.paw, u), outDir, rad, 1.35), halfW: 1.35, steps: limbSteps, depthBias: 2.5, taper: true)
+                emitRingBand(center: CatMath.bez2(rootW, ctlW, leg.paw, u), tang: bezTang(rootW, ctlW, leg.paw, u), upRef: outDir, rad: rad, arc: 1.35, halfW: 1.35, steps: limbSteps, depthBias: 2.5, taper: true)
             }
         }
 
@@ -150,7 +160,7 @@ extension SkeletonSolver {
             let idx = Int(floor(m))
             let p = CatMath.lerpV(tailPts[idx], tailPts[idx + 1], m - Float(idx))
             let tang = CatMath.nrm(tailPts[idx + 1] - tailPts[idx], fallback: V3(0, 1, 0))
-            emitBand(ring(p, tang, tailUp, tailRadius(m), 1.75), halfW: 1.25, steps: limbSteps, depthBias: 2.0, taper: false)
+            emitRingBand(center: p, tang: tang, upRef: tailUp, rad: tailRadius(m), arc: 1.75, halfW: 1.25, steps: limbSteps, depthBias: 2.0, taper: false)
         }
         let tipP = CatMath.project22(tailPts[tailN])
         if !isOccluded(tipP.x, tipP.y, threshold: tipP.depth + 1.0, skipMask: 1 << Self.partTail) {
@@ -161,7 +171,7 @@ extension SkeletonSolver {
             }
         }
 
-        // 头面条纹（解析偏导切向量：每个采样点 sin/cos 减半且消除有限差分偏差）
+        // 头面条纹（复数旋转递推消除循环内 sin/cos + 背面/遮挡点彻底跳过切线计算）
         let hx = CatMath.nrm(headAxisX), hy = CatMath.nrm(headAxisY), hz = CatMath.nrm(headAxisZ)
         let invSX2 = 1.0 / (skull.x * skull.x)
         let invSY2 = 1.0 / (skull.y * skull.y)
@@ -169,23 +179,80 @@ extension SkeletonSolver {
         func headStripe(_ az0: Float, _ el0: Float, _ az1: Float, _ el1: Float, _ w: Float, _ st: Int) {
             let dAz = az1 - az0
             let dEl = el1 - el0
-            emitBand({ k in
-                let t = (k + 1.0) * 0.5
-                let az = az0 + dAz * t
-                let el = el0 + dEl * t
-                let sAz = sin(az), cAz = cos(az)
-                let sEl = sin(el), cEl = cos(el)
+
+            @inline(__always)
+            func makeHeadSample(_ k: Float, _ sAz: Float, _ cAz: Float, _ sEl: Float, _ cEl: Float) -> StripeSample {
                 let u = skull.x * sAz * cEl
                 let ky = skull.y * cAz * sEl
                 let f = skull.z * cAz * cEl
                 let p = headPos + headAxisX * u + headAxisY * ky + headAxisZ * f
                 let n = CatMath.nrm(hx * (u * invSX2) + hy * (ky * invSY2) + hz * (f * invSZ2))
+                let pr = CatMath.project22(p)
+                if n.y * se + n.z * ce < -0.12 {
+                    return StripeSample(k: k, p: p, t: .zero, qx: pr.x, qy: pr.y, depth: pr.depth, no: 1)
+                }
+                if isOccluded(pr.x, pr.y, threshold: pr.depth + 1.2, skipMask: 0) {
+                    return StripeSample(k: k, p: p, t: .zero, qx: pr.x, qy: pr.y, depth: pr.depth, no: 2)
+                }
                 let du = skull.x * (cAz * cEl * dAz - sAz * sEl * dEl)
                 let dk = skull.y * (-sAz * sEl * dAz + cAz * cEl * dEl)
                 let df = skull.z * (-sAz * cEl * dAz - cAz * sEl * dEl)
                 let dp = headAxisX * du + headAxisY * dk + headAxisZ * df
-                return (p, n, CatMath.nrm(simd_cross(dp, n)))
-            }, halfW: w, steps: st, depthBias: 1.2, taper: true)
+                return StripeSample(k: k, p: p, t: CatMath.nrm(simd_cross(dp, n)), qx: pr.x, qy: pr.y, depth: pr.depth, no: 0)
+            }
+
+            func refineHeadEdge(_ vis: StripeSample, _ hid: StripeSample) -> (StripeSample, Bool) {
+                var r = vis, i = hid
+                for _ in 0..<4 {
+                    let mk = (r.k + i.k) * 0.5
+                    let t = (mk + 1.0) * 0.5
+                    let az = az0 + dAz * t
+                    let el = el0 + dEl * t
+                    let m = makeHeadSample(mk, sin(az), cos(az), sin(el), cos(el))
+                    if m.no != 0 { i = m } else { r = m }
+                }
+                return (r, i.no == 2)
+            }
+
+            let invSt = 1.0 / Float(st)
+            let stepAz = dAz * invSt
+            let stepEl = dEl * invSt
+            let cStepAz = cos(stepAz), sStepAz = sin(stepAz)
+            let cStepEl = cos(stepEl), sStepEl = sin(stepEl)
+            var cAz = cos(az0), sAz = sin(az0)
+            var cEl = cos(el0), sEl = sin(el0)
+
+            scratchBandRun.removeAll(keepingCapacity: true)
+            var cutStart = false
+            var prev: StripeSample? = nil
+            for i in 0...st {
+                let k = Float(i) * invSt * 2.0 - 1.0
+                let s = makeHeadSample(k, sAz, cAz, sEl, cEl)
+                if s.no != 0 {
+                    if let p = prev, p.no == 0 {
+                        let (edge, cut) = refineHeadEdge(p, s)
+                        if edge.k != p.k { scratchBandRun.append(edge) }
+                        flushBand(halfW: w, taper: true, cutStart: cutStart, cutEnd: cut)
+                    }
+                } else {
+                    if let p = prev, p.no != 0 {
+                        let (edge, cut) = refineHeadEdge(s, p)
+                        cutStart = cut
+                        if edge.k != s.k { scratchBandRun.append(edge) }
+                    } else if prev == nil {
+                        cutStart = false
+                    }
+                    scratchBandRun.append(s)
+                }
+                prev = s
+                let ncAz = cAz * cStepAz - sAz * sStepAz
+                sAz = sAz * cStepAz + cAz * sStepAz
+                cAz = ncAz
+                let ncEl = cEl * cStepEl - sEl * sStepEl
+                sEl = sEl * cStepEl + cEl * sStepEl
+                cEl = ncEl
+            }
+            flushBand(halfW: w, taper: true, cutStart: cutStart, cutEnd: false)
         }
         let subHeadSteps = highDetail ? 8 : 6
         let mainHeadSteps = highDetail ? 10 : 7

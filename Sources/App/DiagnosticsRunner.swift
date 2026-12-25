@@ -586,12 +586,11 @@ enum DiagnosticsRunner {
         let triggerOk = ClipId.allCases.allSatisfy { !PreviewActionSequencer.triggerDescription(for: $0).isEmpty }
         check(scaleErrMax < 0.01 && seqOk && pickOk && triggerOk, "50%-150% 缩放零误差与 30s 预览切换/触发说明通过 (err=\(String(format: "%.5f", scaleErrMax))pt, seqOk=\(seqOk), pickOk=\(pickOk), triggerOk=\(triggerOk))")
 
-        // 20. 线程安全并发压测：Preferences 多线程并发读写 2000 次无崩溃且值域有效（跑完恢复原偏好）
-        let prefs = Preferences.shared
-        let savedSound = prefs.soundEnabled
-        let savedVol = prefs.volume
-        let savedCoat = prefs.coat
-        let savedScale = prefs.scale
+        // 20. 线程安全并发压测：使用独立隔离 suiteName 的 Preferences 并发读写 2000 次（绝不污染用户真实偏好）
+        let testSuiteName = "local.catcursor.logictest"
+        let isolatedDefaults = UserDefaults(suiteName: testSuiteName)!
+        isolatedDefaults.removePersistentDomain(forName: testSuiteName)
+        let testPrefs = Preferences(defaults: isolatedDefaults)
         let prefGroup = DispatchGroup()
         let q1 = DispatchQueue(label: "catcursor.test.pref1", attributes: .concurrent)
         for worker in 0..<4 {
@@ -599,29 +598,26 @@ enum DiagnosticsRunner {
             q1.async {
                 for i in 0..<500 {
                     if worker % 2 == 0 {
-                        prefs.soundEnabled = (i % 2 == 0)
-                        prefs.volume = Float(i % 101) / 100.0
-                        prefs.coat = (i % 3 == 0) ? .orange : .black
-                        prefs.scale = 0.5 + Float(i % 101) / 100.0
+                        testPrefs.soundEnabled = (i % 2 == 0)
+                        testPrefs.volume = Float(i % 101) / 100.0
+                        testPrefs.coat = (i % 3 == 0) ? .orange : .black
+                        testPrefs.scale = 0.5 + Float(i % 101) / 100.0
                     } else {
-                        _ = prefs.audioSnapshot
-                        _ = prefs.coat
-                        _ = prefs.scale
+                        _ = testPrefs.audioSnapshot
+                        _ = testPrefs.coat
+                        _ = testPrefs.scale
                     }
                 }
                 prefGroup.leave()
             }
         }
         prefGroup.wait()
-        let snapAfter = prefs.audioSnapshot
-        let scaleAfter = prefs.scale
-        prefs.soundEnabled = savedSound
-        prefs.volume = savedVol
-        prefs.coat = savedCoat
-        prefs.scale = savedScale
-        SoundEngine.shared.applyConfig(enabled: savedSound, volume: savedVol)
+        let snapAfter = testPrefs.audioSnapshot
+        let scaleAfter = testPrefs.scale
+        isolatedDefaults.removePersistentDomain(forName: testSuiteName)
         let prefRaceOk = snapAfter.volume >= 0.0 && snapAfter.volume <= 1.0 && scaleAfter >= 0.5 && scaleAfter <= 1.5
-        check(prefRaceOk, "Preferences 2000 次多线程并发读写无崩溃且值域有效")
+        check(prefRaceOk, "Preferences 2000 次多线程并发读写无崩溃且值域有效（隔离套件）")
+        let prefs = Preferences.shared
 
         // 21. SoundEngine 0Hz 空闲挂起与冷启动自动恢复验证
         SoundEngine.shared.evictCachesForTest()
@@ -913,14 +909,14 @@ enum DiagnosticsRunner {
         }
         check(occEquivOk, "isOccluded 零 sqrt 早退与暴力 depthAt > threshold 100% 等价")
 
-        // 36. 软件帧率节拍门控 + CatPanel.constrainFrameRect 越顶栏不回弹校验
-        let paceSkip = !OverlayCoordinator.shouldRenderFrame(now: 10.05, lastRender: 10.0, targetHz: 8.0, immediate: false)
-        let pacePass = OverlayCoordinator.shouldRenderFrame(now: 10.125, lastRender: 10.0, targetHz: 8.0, immediate: false)
-        let paceImm = OverlayCoordinator.shouldRenderFrame(now: 10.005, lastRender: 10.0, targetHz: 8.0, immediate: true)
+        // 36. 软件帧率节拍门控(5Hz 全刷新率公约数) + CatPanel.constrainFrameRect 越顶栏不回弹校验
+        let paceSkip = !OverlayCoordinator.shouldRenderFrame(now: 10.10, lastRender: 10.0, targetHz: 5.0, immediate: false)
+        let pacePass = OverlayCoordinator.shouldRenderFrame(now: 10.20, lastRender: 10.0, targetHz: 5.0, immediate: false)
+        let paceImm = OverlayCoordinator.shouldRenderFrame(now: 10.005, lastRender: 10.0, targetHz: 5.0, immediate: true)
         let testPanel = CatPanel(size: CGSize(width: 220, height: 220))
         let topRect = NSRect(x: 100, y: 2000, width: 220, height: 220)
         let constrainOk = testPanel.constrainFrameRect(topRect, to: NSScreen.main) == topRect
-        check(paceSkip && pacePass && paceImm && constrainOk, "软件帧率门控(8Hz)与 CatPanel 无约束顶栏放行通过")
+        check(paceSkip && pacePass && paceImm && constrainOk, "软件帧率门控(5Hz公约数)与 CatPanel 无约束顶栏放行通过")
 
         // 37. InputMonitor 闲置零 WindowServer 轮询门控校验
         let qIdleNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 0)
@@ -930,6 +926,42 @@ enum DiagnosticsRunner {
         let qIdleFS1 = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 1)
         let qIdleFS3 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 3)
         check(qIdleNoFS && qActiveNoFS && qMenuOpen && qIdleFS0 && qIdleFS1 && qIdleFS3, "InputMonitor 闲置零 WindowServer 轮询门控校验通过")
+
+        // 38. 睡眠静止零浮点漂移收敛 + 复数旋转递推版橘猫条纹全 16 动作有限性与容量校验
+        let fDrift = Follower()
+        let driftPtr = CGPoint(x: 640, y: 360)
+        fDrift.reset(at: driftPtr, scale: 1.16)
+        for _ in 0..<400 {
+            fDrift.step(dt: 1.0 / 60.0, sample: MouseSample(position: driftPtr), scale: 1.16, hideTyping: false)
+        }
+        let posBeforeSleep = fDrift.catPos
+        for _ in 0..<30 {
+            fDrift.step(dt: 1.0 / 60.0, sample: MouseSample(position: driftPtr), scale: 1.16, hideTyping: false)
+        }
+        let zeroDriftOk = (fDrift.catPos == posBeforeSleep) && (fDrift.shrinkFactor == 1.0) && (fDrift.typingAlpha == 1.0)
+
+        var stripeRotOk = true
+        var stripePeak = 0
+        var nonEmptyClips = 0
+        for id in ClipId.allCases {
+            let p = CatClips.sample(id, t: 0.45, heading: -30 * CatMath.deg)
+            vSolver.solve(pose: p, coat: CoatId.orange.config, renderScale: 1.16, highDetail: false, gridRes: CatRenderer.liveGridRes, viewScale: V4(112, 112, 0, -42), out: vFrame)
+            let cnt = vFrame.stripeVertices.count
+            if cnt > stripePeak { stripePeak = cnt }
+            if cnt > 0 { nonEmptyClips += 1 }
+            if cnt > CatRenderer.maxUnifiedVerts {
+                stripeRotOk = false
+                break
+            }
+            for v in vFrame.stripeVertices {
+                if !v.pos.x.isFinite || !v.pos.y.isFinite || !v.color.w.isFinite {
+                    stripeRotOk = false
+                    break
+                }
+            }
+            if !stripeRotOk { break }
+        }
+        check(zeroDriftOk && stripeRotOk && stripePeak >= 400 && nonEmptyClips >= 14, "睡眠静止零浮点漂移收敛且复数旋转条纹全 16 动作有效 (zeroDrift=\(zeroDriftOk), stripePeak=\(stripePeak), nonEmpty=\(nonEmptyClips)/16)")
 
         SoundEngine.shared.stopAll()
         return failed ? 1 : 0
