@@ -3,7 +3,7 @@
 **Cat Cursor** 是一款基于 **Swift 5 + 纯 AppKit + Metal GPU SDF + AVAudioEngine** 构建的 macOS 原生桌面伴随应用。它在你的鼠标指针旁饲养一只实时 3D 骨骼解算、带纯白贴纸描边与柔和地面投影的桌面猫咪，能够随你的点击、移动、摇晃、滚轮、拖拽、打字与系统音量变化做出自然生动的反馈，同时保持极低的 CPU、GPU 与内存占用。
 
 - **平台支持**：macOS 14.0+（Apple Silicon `arm64` / Intel `x86_64` Universal Binary）
-- **版本**：`0.2.0`
+- **版本**：`0.1.0`
 - **零重型框架**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit 或 Electron
 - **零权限与纯离线**：无需辅助功能或输入监控权限，完全本地运行，零网络请求
 
