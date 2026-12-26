@@ -1,61 +1,54 @@
-import AppKit
 import CoreGraphics
 import Metal
+import os
 import QuartzCore
 
-/// 受 os_unfair_lock 保护的精确空闲槽位池（无 DispatchSemaphore 析构崩溃风险，支持 O(1) 非阻塞查询）
+/// 受 OSAllocatedUnfairLock 保护的精确空闲槽位池（无地址偏移 UB、支持 O(1) 非阻塞查询）
 final class RenderSlotPool {
-    private var lock = os_unfair_lock()
     private let totalCount: Int
-    private var freeSlots: [Int]
+    private let state: OSAllocatedUnfairLock<[Int]>
 
     init(count: Int) {
         let n = max(1, count)
         self.totalCount = n
-        self.freeSlots = Array((0..<n).reversed())
+        self.state = OSAllocatedUnfairLock(initialState: Array((0..<n).reversed()))
     }
 
     var hasAvailableSlot: Bool {
-        os_unfair_lock_lock(&lock)
-        let ok = !freeSlots.isEmpty
-        os_unfair_lock_unlock(&lock)
-        return ok
+        state.withLock { !$0.isEmpty }
     }
 
     var isAllFree: Bool {
-        os_unfair_lock_lock(&lock)
-        let allFree = freeSlots.count == totalCount
-        os_unfair_lock_unlock(&lock)
-        return allFree
+        state.withLock { $0.count == totalCount }
     }
 
     func tryAcquire() -> Int? {
-        os_unfair_lock_lock(&lock)
-        let slot = freeSlots.popLast()
-        os_unfair_lock_unlock(&lock)
-        return slot
+        state.withLock { $0.popLast() }
     }
 
-    func release(_ slot: Int) {
-        os_unfair_lock_lock(&lock)
-        freeSlots.append(slot)
-        os_unfair_lock_unlock(&lock)
+    /// 归还槽位并返回当前是否已全部空闲
+    @discardableResult
+    func release(_ slot: Int) -> Bool {
+        state.withLock { slots in
+            slots.append(slot)
+            return slots.count == totalCount
+        }
     }
 }
 
 /// Metal 3-Compute-Pass GPU SDF + 紧致 AABB Quad 矢量 FX 渲染器
-/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（2 槽 CPU/共享缓冲），设置预览持有独立 1 槽实例
-/// - GPU-private 纹理与支撑表按 Metal 队列 FIFO 顺序单槽化，`texOut` 使用 `rg16Float`、`texRim` 使用 `r8Unorm`
-/// - 暂停/隐藏时可将 GPU-private 资源标为 `.volatile` 供系统按需回收显存
+/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（2 槽共享上传缓冲），预览持有独立 1 槽实例
+/// - 暂停/隐藏时将私有纹理与共享上传缓冲全部标为 `.empty` 退页；恢复时按严格顺序切回 `.nonVolatile`
+/// - `renderToCGImage` 为纯静态无状态方法，暂停启动菜单栏头像绝不拉起 `CatRenderer.shared`
 final class CatRenderer {
     static let shared = CatRenderer(inflightCount: 2)
 
-    private let ctx = MetalContext.shared
-    /// 常驻 SDF 纹理固定 160×160
     static let liveGridRes = 160
-    /// 统一矢量顶点环形缓冲单槽上限（16B/顶点 -> 128 KB/槽）
     static let maxUnifiedVerts = 8192
+    static let maxEllipsoids = SkeletonSolver.maxEllipsoids
+    static let maxSegments = 200
 
+    private let ctx = MetalContext.shared
     private let gridRes = liveGridRes
     private let inflightCount: Int
     private let slotPool: RenderSlotPool
@@ -71,24 +64,24 @@ final class CatRenderer {
         var frontOffset: Int, frontCount: Int
     }
 
-    // 单槽 GPU-private 离屏 SDF 与支撑表（同队列 FIFO 串行提交，Metal 自动插入跨 CB 读写屏障）
     private let texA: MTLTexture
     private let texOut: MTLTexture
     private let texRim: MTLTexture
     private let bufSegSupports: MTLBuffer
 
-    // 多槽共享上传环形缓冲（防 CPU 覆写在飞帧数据）
-    private let maxEllipsoids = SkeletonSolver.maxEllipsoids
-    private let maxSegments = 200
     private let bufEllipsoids: [MTLBuffer]
     private let bufSegments: [MTLBuffer]
     private let bufVertices: [MTLBuffer]
-
-    // 仅在 renderQueue 串行实时 `draw` 路径复用
     private let renderPassDesc: MTLRenderPassDescriptor
-    private var purgeLock = os_unfair_lock()
-    private var wantVolatile = false
-    private var isPurgeableVolatile = false
+
+    private struct PurgeState {
+        /// 仅由外部 `setPurgeable(empty:)` 修改，绝不在在飞旧帧内被覆写
+        var wantPurged = false
+        var privatePurged = false
+        var sharedPurged = false
+    }
+
+    private let purgeState = OSAllocatedUnfairLock(initialState: PurgeState())
 
     var hasAvailableSlot: Bool { slotPool.hasAvailableSlot }
 
@@ -99,13 +92,18 @@ final class CatRenderer {
 
         let dev = MetalContext.shared.device
         let res = gridRes
-        let mEl = maxEllipsoids
-        let mSeg = maxSegments
+        let mEl = Self.maxEllipsoids
+        let mSeg = Self.maxSegments
         let mVerts = Self.maxUnifiedVerts
 
-        self.texA = Self.makeSDFTexture(device: dev, format: .rgba16Float, res: res)
-        self.texOut = Self.makeSDFTexture(device: dev, format: .rg16Float, res: res)
-        self.texRim = Self.makeSDFTexture(device: dev, format: .r8Unorm, res: res)
+        guard let tA = Self.makeSDFTexture(device: dev, format: .rgba16Float, res: res),
+              let tOut = Self.makeSDFTexture(device: dev, format: .rg16Float, res: res),
+              let tRim = Self.makeSDFTexture(device: dev, format: .r8Unorm, res: res) else {
+            fatalError("无法创建 SDF 离屏纹理")
+        }
+        self.texA = tA
+        self.texOut = tOut
+        self.texRim = tRim
 
         let supBytes = max(256, mSeg * 24 * MemoryLayout<Float>.stride)
         guard let supBuf = dev.makeBuffer(length: supBytes, options: .storageModePrivate) else {
@@ -132,70 +130,117 @@ final class CatRenderer {
         self.renderPassDesc = rpd
     }
 
-    private static func makeSDFTexture(device: MTLDevice, format: MTLPixelFormat, res: Int) -> MTLTexture {
+    deinit {
+        _ = texA.setPurgeableState(.empty)
+        _ = texOut.setPurgeableState(.empty)
+        _ = texRim.setPurgeableState(.empty)
+        _ = bufSegSupports.setPurgeableState(.empty)
+        for b in bufEllipsoids { _ = b.setPurgeableState(.empty) }
+        for b in bufSegments { _ = b.setPurgeableState(.empty) }
+        for b in bufVertices { _ = b.setPurgeableState(.empty) }
+    }
+
+    private static func makeSDFTexture(device: MTLDevice, format: MTLPixelFormat, res: Int) -> MTLTexture? {
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: res, height: res, mipmapped: false)
         td.usage = [.shaderRead, .shaderWrite]
         td.storageMode = .private
-        guard let t = device.makeTexture(descriptor: td) else {
-            fatalError("无法创建 SDF 离屏纹理")
-        }
-        return t
+        return device.makeTexture(descriptor: td)
     }
 
-    /// 暂停/隐藏时请求将 GPU-private 资源标为可回收（仅当全部在飞 CB 完成释放后才真正标 `.volatile`）
+    /// 暂停/隐藏时请求将全部私有纹理与共享缓冲标为 `.empty` 退页；恢复时立即解除 `wantPurged`
     func setPurgeable(empty: Bool) {
-        os_unfair_lock_lock(&purgeLock)
-        wantVolatile = empty
-        os_unfair_lock_unlock(&purgeLock)
+        purgeState.withLock { st in
+            st.wantPurged = empty
+        }
+        if !empty {
+            ensureSharedNonVolatile()
+        }
         renderQueue.async {
-            self.applyPurgeableIfIdleOnRenderQueue()
+            self.applyPurgeIfIdleOnRenderQueue()
         }
     }
 
-    private func applyPurgeableIfIdleOnRenderQueue() {
-        os_unfair_lock_lock(&purgeLock)
-        let targetVolatile = wantVolatile
-        let currentVolatile = isPurgeableVolatile
-        if !targetVolatile {
-            guard currentVolatile else {
-                os_unfair_lock_unlock(&purgeLock)
-                return
-            }
-            isPurgeableVolatile = false
-            os_unfair_lock_unlock(&purgeLock)
+    /// 主线程写 `buf*.contents()` 前确保共享缓冲非 `.empty`
+    @discardableResult
+    private func ensureSharedNonVolatile() -> Bool {
+        let needRestore: Bool = purgeState.withLock { st in
+            if st.wantPurged { return false }
+            let wasPurged = st.sharedPurged
+            st.sharedPurged = false
+            return wasPurged
+        }
+        guard needRestore else {
+            return purgeState.withLock { !$0.wantPurged }
+        }
+        for b in bufEllipsoids { _ = b.setPurgeableState(.nonVolatile) }
+        for b in bufSegments { _ = b.setPurgeableState(.nonVolatile) }
+        for b in bufVertices { _ = b.setPurgeableState(.nonVolatile) }
+        return true
+    }
+
+    private func ensurePrivateNonVolatileOnRenderQueue() -> Bool {
+        let (abort, needRestore): (Bool, Bool) = purgeState.withLock { st in
+            if st.wantPurged { return (true, false) }
+            let wasPurged = st.privatePurged
+            st.privatePurged = false
+            return (false, wasPurged)
+        }
+        if abort { return false }
+        if needRestore {
             _ = texA.setPurgeableState(.nonVolatile)
             _ = texOut.setPurgeableState(.nonVolatile)
             _ = texRim.setPurgeableState(.nonVolatile)
             _ = bufSegSupports.setPurgeableState(.nonVolatile)
-            return
         }
-        guard !currentVolatile, slotPool.isAllFree else {
-            os_unfair_lock_unlock(&purgeLock)
-            return
-        }
-        isPurgeableVolatile = true
-        os_unfair_lock_unlock(&purgeLock)
-        _ = texA.setPurgeableState(.volatile)
-        _ = texOut.setPurgeableState(.volatile)
-        _ = texRim.setPurgeableState(.volatile)
-        _ = bufSegSupports.setPurgeableState(.volatile)
+        return true
     }
 
-    private func ensureNonVolatileOnRenderQueue() {
-        os_unfair_lock_lock(&purgeLock)
-        wantVolatile = false
-        let wasVolatile = isPurgeableVolatile
-        isPurgeableVolatile = false
-        os_unfair_lock_unlock(&purgeLock)
-        guard wasVolatile else { return }
-        _ = texA.setPurgeableState(.nonVolatile)
-        _ = texOut.setPurgeableState(.nonVolatile)
-        _ = texRim.setPurgeableState(.nonVolatile)
-        _ = bufSegSupports.setPurgeableState(.nonVolatile)
+    private func applyPurgeIfIdleOnRenderQueue() {
+        let action: Int = purgeState.withLock { st in
+            if !st.wantPurged {
+                if st.privatePurged {
+                    st.privatePurged = false
+                    return 1 // restore private
+                }
+                return 0
+            }
+            guard slotPool.isAllFree else { return 0 }
+            let doPriv = !st.privatePurged
+            let doShared = !st.sharedPurged
+            if !doPriv && !doShared { return 0 }
+            st.privatePurged = true
+            st.sharedPurged = true
+            return 2 // purge all to .empty
+        }
+        if action == 1 {
+            _ = texA.setPurgeableState(.nonVolatile)
+            _ = texOut.setPurgeableState(.nonVolatile)
+            _ = texRim.setPurgeableState(.nonVolatile)
+            _ = bufSegSupports.setPurgeableState(.nonVolatile)
+        } else if action == 2 {
+            _ = texA.setPurgeableState(.empty)
+            _ = texOut.setPurgeableState(.empty)
+            _ = texRim.setPurgeableState(.empty)
+            _ = bufSegSupports.setPurgeableState(.empty)
+            for b in bufEllipsoids { _ = b.setPurgeableState(.empty) }
+            for b in bufSegments { _ = b.setPurgeableState(.empty) }
+            for b in bufVertices { _ = b.setPurgeableState(.empty) }
+        }
     }
 
-    private func packFrame(
+    private func releaseSlotAndPurgeIfNeededOnRenderQueue(_ slot: Int) {
+        let allFree = slotPool.release(slot)
+        if allFree {
+            let needPurge = purgeState.withLock { $0.wantPurged && (!$0.privatePurged || !$0.sharedPurged) }
+            if needPurge {
+                applyPurgeIfIdleOnRenderQueue()
+            }
+        }
+    }
+
+    private static func packFrame(
         _ frame: SolvedCatFrame,
+        gridRes: Int,
         elBuf: MTLBuffer,
         segBuf: MTLBuffer,
         vBuf: MTLBuffer,
@@ -256,8 +301,10 @@ final class CatRenderer {
         )
     }
 
-    private func encodePacked(
+    private static func encodePacked(
         _ job: PackedDrawJob,
+        ctx: MetalContext,
+        gridRes: Int,
         to target: MTLTexture,
         clearColor: MTLClearColor,
         curTexA: MTLTexture,
@@ -273,11 +320,12 @@ final class CatRenderer {
         let res = gridRes
         guard let cb = ctx.commandQueue.makeCommandBuffer() else { return nil }
 
-        // 3-Pass Compute：precomputeSupports -> buildParts -> postprocessFused（输出 rg16Float 到 curTexOut）
+        // 3-Pass Compute：默认串行 encoder 自动维护缓冲与纹理依赖屏障
         if let ce = cb.makeComputeCommandEncoder() {
             let tg8 = MTLSize(width: 8, height: 8, depth: 1)
             let tg16 = MTLSize(width: 16, height: 16, depth: 1)
             let grid = MTLSize(width: res, height: res, depth: 1)
+            let tgCount16 = MTLSize(width: (res + 15) / 16, height: (res + 15) / 16, depth: 1)
 
             ce.setComputePipelineState(ctx.psoPrecomputeSupports)
             ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
@@ -285,7 +333,6 @@ final class CatRenderer {
             ce.setBuffer(segBuf, offset: 0, index: 2)
             ce.setBuffer(segSupBuf, offset: 0, index: 3)
             ce.dispatchThreads(MTLSize(width: job.segCount, height: 24, depth: 1), threadsPerThreadgroup: tg8)
-            ce.memoryBarrier(scope: .buffers)
 
             ce.setComputePipelineState(ctx.psoBuildParts)
             ce.setTexture(curTexA, index: 0)
@@ -296,11 +343,12 @@ final class CatRenderer {
             ce.setBuffer(segSupBuf, offset: 0, index: 3)
             ce.dispatchThreads(grid, threadsPerThreadgroup: tg8)
 
+            // 强制完整 16×16 线程组派发，避免非 16 倍数网格导致未初始化共享内存 UB
             ce.setComputePipelineState(ctx.psoPostprocessFused)
             ce.setTexture(curTexA, index: 0)
             ce.setTexture(curTexOut, index: 1)
             ce.setBytes(&uniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            ce.dispatchThreads(grid, threadsPerThreadgroup: tg16)
+            ce.dispatchThreadgroups(tgCount16, threadsPerThreadgroup: tg16)
 
             ce.endEncoding()
         }
@@ -311,14 +359,12 @@ final class CatRenderer {
         defer { rpd.colorAttachments[0].texture = nil }
 
         if let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
-            // (a) 柔和地面阴影 + 外晕（紧致 Quad + 预乘混合 + discard）
             re.setRenderPipelineState(ctx.psoShadow)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentTexture(curTexOut, index: 0)
             re.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // (b) 后景特效（无裁剪极简 PSO）
             if job.backCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFXPlain)
                 re.setVertexBuffer(vBuf, offset: job.backOffset, index: 0)
@@ -326,14 +372,12 @@ final class CatRenderer {
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.backCount)
             }
 
-            // (c) 纯白贴纸边 + 猫本体毛色（紧致 Quad + discard）
             re.setRenderPipelineState(ctx.psoBody)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentTexture(curTexOut, index: 0)
             re.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // (d) 橘猫条纹（受猫本体 SDF 裁剪）
             if job.stripeCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFX)
                 re.setVertexBuffer(vBuf, offset: job.stripeOffset, index: 0)
@@ -342,7 +386,6 @@ final class CatRenderer {
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.stripeCount)
             }
 
-            // (e) 眼睛、瞳孔、口腔与加载圈（无裁剪极简 PSO）
             if job.faceCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFXPlain)
                 re.setVertexBuffer(vBuf, offset: job.faceOffset, index: 0)
@@ -350,7 +393,6 @@ final class CatRenderer {
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.faceCount)
             }
 
-            // (f) 内轮廓边遮挡描边（紧致 Quad + 先采 r8Unorm rimTex 早退）
             re.setRenderPipelineState(ctx.psoRim)
             re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
             re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
@@ -358,7 +400,6 @@ final class CatRenderer {
             re.setFragmentTexture(curTexRim, index: 1)
             re.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // (g) 前景特效（无裁剪极简 PSO）
             if job.frontCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFXPlain)
                 re.setVertexBuffer(vBuf, offset: job.frontOffset, index: 0)
@@ -372,38 +413,42 @@ final class CatRenderer {
         return cb
     }
 
-    /// 主线程仅做非阻塞槽位获取与内存打包；`nextDrawable()`、编码与 `present` 均在串行 `renderQueue`
-    /// 若提供 `canRender` 回调，在 `renderQueue` 实际调 `nextDrawable()` 前再次校验窗口仍可渲染（避免拔屏/隐藏卡住 1s）
     func draw(_ frame: SolvedCatFrame, in layer: CAMetalLayer, canRender: (() -> Bool)? = nil) {
+        guard ensureSharedNonVolatile() else { return }
         guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return }
         guard let slot = slotPool.tryAcquire() else { return }
-        guard let job = packFrame(
+        guard let job = Self.packFrame(
             frame,
+            gridRes: gridRes,
             elBuf: bufEllipsoids[slot],
             segBuf: bufSegments[slot],
             vBuf: bufVertices[slot],
             vertCapacity: Self.maxUnifiedVerts
         ) else {
-            slotPool.release(slot)
+            let allFree = slotPool.release(slot)
+            if allFree && purgeState.withLock({ $0.wantPurged }) {
+                renderQueue.async { self.applyPurgeIfIdleOnRenderQueue() }
+            }
             return
         }
 
-        // 强捕获 self 与 layer，保证在飞 CB 安全完成
         renderQueue.async {
             autoreleasepool {
                 if let canRender, !canRender() {
-                    self.slotPool.release(slot)
+                    self.releaseSlotAndPurgeIfNeededOnRenderQueue(slot)
                     return
                 }
                 guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else {
-                    self.slotPool.release(slot)
+                    self.releaseSlotAndPurgeIfNeededOnRenderQueue(slot)
                     return
                 }
-                self.ensureNonVolatileOnRenderQueue()
-                guard let drawable = layer.nextDrawable(),
+                guard self.ensurePrivateNonVolatileOnRenderQueue(),
+                      let drawable = layer.nextDrawable(),
                       drawable.texture.width > 1, drawable.texture.height > 1,
-                      let cb = self.encodePacked(
+                      let cb = Self.encodePacked(
                           job,
+                          ctx: self.ctx,
+                          gridRes: self.gridRes,
                           to: drawable.texture,
                           clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
                           curTexA: self.texA,
@@ -415,14 +460,18 @@ final class CatRenderer {
                           segSupBuf: self.bufSegSupports,
                           rpd: self.renderPassDesc
                       ) else {
-                    self.slotPool.release(slot)
+                    self.releaseSlotAndPurgeIfNeededOnRenderQueue(slot)
                     return
                 }
                 cb.addCompletedHandler { _ in
-                    self.slotPool.release(slot)
-                    if self.slotPool.isAllFree {
-                        self.renderQueue.async {
-                            self.applyPurgeableIfIdleOnRenderQueue()
+                    let allFree = self.slotPool.release(slot)
+                    // 仅当确实存在待执行的 `.empty` 回收请求且全槽空闲时才唤醒 renderQueue（消 120Hz 每帧白派发）
+                    if allFree {
+                        let needPurge = self.purgeState.withLock { $0.wantPurged && (!$0.privatePurged || !$0.sharedPurged) }
+                        if needPurge {
+                            self.renderQueue.async {
+                                self.applyPurgeIfIdleOnRenderQueue()
+                            }
                         }
                     }
                 }
@@ -432,11 +481,17 @@ final class CatRenderer {
         }
     }
 
-    /// 线程安全的离屏导出（零二次拷贝，无 `fatalError`）
-    func renderToCGImage(_ frame: SolvedCatFrame, pixelSize: Int, background: MTLClearColor = MTLClearColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)) -> CGImage? {
+    /// 静态无状态离屏导出（暂停启动不触发 `CatRenderer.shared`，完成后全部临时资源显式标 `.empty` 防滞留 AGX 池）
+    static func renderToCGImage(
+        _ frame: SolvedCatFrame,
+        pixelSize: Int,
+        background: MTLClearColor = MTLClearColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
+    ) -> CGImage? {
         autoreleasepool {
             guard pixelSize > 0 else { return nil }
+            let ctx = MetalContext.shared
             let dev = ctx.device
+            let res = liveGridRes
             let elCount = min(frame.ellipsoids.count, maxEllipsoids)
             let segCount = min(frame.segments.count, maxSegments)
             guard elCount > 0, segCount > 0 else { return nil }
@@ -445,39 +500,61 @@ final class CatRenderer {
                 1,
                 frame.backFXVertices.count + frame.stripeVertices.count + frame.faceVertices.count + frame.frontFXVertices.count
             )
-            let tmpTexA = Self.makeSDFTexture(device: dev, format: .rgba16Float, res: gridRes)
-            let tmpTexOut = Self.makeSDFTexture(device: dev, format: .rg16Float, res: gridRes)
-            let tmpTexRim = Self.makeSDFTexture(device: dev, format: .r8Unorm, res: gridRes)
-            guard let tmpEl = dev.makeBuffer(length: max(256, elCount * MemoryLayout<EllipsoidGPU>.stride), options: .storageModeShared),
+            guard let tmpTexA = makeSDFTexture(device: dev, format: .rgba16Float, res: res),
+                  let tmpTexOut = makeSDFTexture(device: dev, format: .rg16Float, res: res),
+                  let tmpTexRim = makeSDFTexture(device: dev, format: .r8Unorm, res: res),
+                  let tmpEl = dev.makeBuffer(length: max(256, elCount * MemoryLayout<EllipsoidGPU>.stride), options: .storageModeShared),
                   let tmpSeg = dev.makeBuffer(length: max(256, segCount * MemoryLayout<SegmentGPU>.stride), options: .storageModeShared),
                   let tmpVerts = dev.makeBuffer(length: max(256, totalVerts * MemoryLayout<VectorVertex>.stride), options: .storageModeShared),
                   let tmpSegSup = dev.makeBuffer(length: max(256, segCount * 24 * MemoryLayout<Float>.stride), options: .storageModePrivate),
-                  let job = packFrame(frame, elBuf: tmpEl, segBuf: tmpSeg, vBuf: tmpVerts, vertCapacity: totalVerts) else {
+                  let job = packFrame(frame, gridRes: res, elBuf: tmpEl, segBuf: tmpSeg, vBuf: tmpVerts, vertCapacity: totalVerts) else {
                 return nil
             }
 
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: pixelSize, height: pixelSize, mipmapped: false)
             td.usage = [.renderTarget, .shaderRead]
             td.storageMode = dev.hasUnifiedMemory ? .shared : .managed
+            guard let tex = dev.makeTexture(descriptor: td) else {
+                _ = tmpTexA.setPurgeableState(.empty)
+                _ = tmpTexOut.setPurgeableState(.empty)
+                _ = tmpTexRim.setPurgeableState(.empty)
+                _ = tmpSegSup.setPurgeableState(.empty)
+                _ = tmpEl.setPurgeableState(.empty)
+                _ = tmpSeg.setPurgeableState(.empty)
+                _ = tmpVerts.setPurgeableState(.empty)
+                return nil
+            }
+
+            defer {
+                _ = tmpTexA.setPurgeableState(.empty)
+                _ = tmpTexOut.setPurgeableState(.empty)
+                _ = tmpTexRim.setPurgeableState(.empty)
+                _ = tmpSegSup.setPurgeableState(.empty)
+                _ = tmpEl.setPurgeableState(.empty)
+                _ = tmpSeg.setPurgeableState(.empty)
+                _ = tmpVerts.setPurgeableState(.empty)
+                _ = tex.setPurgeableState(.empty)
+            }
 
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].loadAction = .clear
             rpd.colorAttachments[0].storeAction = .store
 
-            guard let tex = dev.makeTexture(descriptor: td),
-                  let cb = encodePacked(
-                      job,
-                      to: tex,
-                      clearColor: background,
-                      curTexA: tmpTexA,
-                      curTexOut: tmpTexOut,
-                      curTexRim: tmpTexRim,
-                      elBuf: tmpEl,
-                      segBuf: tmpSeg,
-                      vBuf: tmpVerts,
-                      segSupBuf: tmpSegSup,
-                      rpd: rpd
-                  ) else { return nil }
+            guard let cb = encodePacked(
+                job,
+                ctx: ctx,
+                gridRes: res,
+                to: tex,
+                clearColor: background,
+                curTexA: tmpTexA,
+                curTexOut: tmpTexOut,
+                curTexRim: tmpTexRim,
+                elBuf: tmpEl,
+                segBuf: tmpSeg,
+                vBuf: tmpVerts,
+                segSupBuf: tmpSegSup,
+                rpd: rpd
+            ) else { return nil }
             if td.storageMode == .managed, let blit = cb.makeBlitCommandEncoder() {
                 blit.synchronize(resource: tex)
                 blit.endEncoding()
@@ -507,5 +584,14 @@ final class CatRenderer {
                 decode: nil, shouldInterpolate: true, intent: .defaultIntent
             )
         }
+    }
+
+    func renderToCGImage(_ frame: SolvedCatFrame, pixelSize: Int, background: MTLClearColor = MTLClearColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)) -> CGImage? {
+        Self.renderToCGImage(frame, pixelSize: pixelSize, background: background)
+    }
+
+    /// 供回归测试检查回收意图标志与已回收态
+    var purgeFlagsForTest: (wantPurged: Bool, privatePurged: Bool, sharedPurged: Bool) {
+        purgeState.withLock { ($0.wantPurged, $0.privatePurged, $0.sharedPurged) }
     }
 }

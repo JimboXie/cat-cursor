@@ -1,17 +1,10 @@
 import AppKit
 import CoreGraphics
 
-/// 阻止 AppKit 将毛线球推离菜单栏或边缘
-private final class UnconstrainedYarnPanel: NSPanel {
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
-    }
-}
-
-/// 按需创建的独立毛线球透明浮窗（与猫本体同层 2001，仅命中球体区域接管左键拖拽/右键收起，静止时 0 重绘）
+/// 按需创建的独立毛线球透明浮窗（继承 OverlayPanelBase，与猫同层 2001，收起即脱离视图树销毁）
 final class YarnPanel {
     let physics = YarnPhysics()
-    private var panel: NSPanel?
+    private var panel: OverlayPanelBase?
     private var view: YarnView?
     private let panelSize: CGFloat = 180.0
     private var lastOrderedAboveCat: Bool?
@@ -34,23 +27,7 @@ final class YarnPanel {
     func spawn(at pos: CGPoint, scale: Float, screenScale: CGFloat = 2.0) {
         if panel == nil {
             let sz = CGSize(width: panelSize, height: panelSize)
-            let w = UnconstrainedYarnPanel(
-                contentRect: CGRect(origin: .zero, size: sz),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            w.isOpaque = false
-            w.backgroundColor = .clear
-            w.hasShadow = false
-            w.ignoresMouseEvents = false
-            w.hidesOnDeactivate = false
-            w.isReleasedWhenClosed = false
-            w.animationBehavior = .none
-            w.sharingType = .none
-            w.level = OverlayWindowLevel.catAndYarnLevel
-            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-
+            let w = OverlayPanelBase(size: sz, level: OverlayWindowLevel.catAndYarnLevel, ignoresMouseEvents: false)
             let yv = YarnView(frame: CGRect(origin: .zero, size: sz))
             yv.wantsLayer = true
             yv.owner = self
@@ -75,6 +52,7 @@ final class YarnPanel {
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         physics.dismiss()
         panel?.orderOut(nil)
+        panel?.contentView = nil
         panel = nil
         view = nil
     }
@@ -95,7 +73,6 @@ final class YarnPanel {
             placeWindow(screenScale: bs)
             view.needsDisplay = true
         }
-        // 按 Y（地面深度）动态排序毛线球与猫的前后遮挡（同属 level 2001）
         let shouldBeAbove = physics.center.y < catPos.y
         if lastOrderedAboveCat != shouldBeAbove || lastRelativeWindowNumber != catWindowNumber {
             lastOrderedAboveCat = shouldBeAbove
@@ -119,7 +96,6 @@ final class YarnPanel {
 private final class YarnView: NSView {
     weak var owner: YarnPanel?
 
-    // 静态缓存配色与路径容器，消除每次重绘的 NSColor 与 tail.map 堆分配
     private static let stickerCol = NSColor(red: 0xF6 / 255.0, green: 0xF6 / 255.0, blue: 0xF3 / 255.0, alpha: 1).cgColor
     private static let yarnGold = NSColor(red: 0xE9 / 255.0, green: 0xB5 / 255.0, blue: 0x3A / 255.0, alpha: 1).cgColor
     private static let yarnDark = NSColor(red: 0xB9 / 255.0, green: 0x87 / 255.0, blue: 0x17 / 255.0, alpha: 1).cgColor
@@ -152,7 +128,6 @@ private final class YarnView: NSView {
         let cx = bounds.midX
         let cy = bounds.midY + CGFloat(ph.height) * 0.35
 
-        // 1. 6 层叠加柔和椭圆地面投影
         let shadowScale = max(0.55, 1.0 - CGFloat(ph.height) / 160.0)
         ctx.setFillColor(Self.shadowCol)
         for i in 0..<6 {
@@ -162,7 +137,6 @@ private final class YarnView: NSView {
             ctx.fillEllipse(in: CGRect(x: cx - w * 0.5 + 2, y: bounds.midY - r - h * 0.35, width: w, height: h))
         }
 
-        // 2. 15 节拖尾毛线（直接遍历坐标写入路径，零临时数组分配）
         let tCount = ph.tail.count
         if tCount >= 2 {
             let tailPath = CGMutablePath()
@@ -190,7 +164,6 @@ private final class YarnView: NSView {
             ctx.strokePath()
         }
 
-        // 3. 贴纸白底球体 + 金黄毛线球 + 3D 缠绕纹
         let whiteR = r + 3.4
         ctx.setFillColor(Self.stickerCol)
         ctx.fillEllipse(in: CGRect(x: cx - whiteR, y: cy - whiteR, width: whiteR * 2, height: whiteR * 2))

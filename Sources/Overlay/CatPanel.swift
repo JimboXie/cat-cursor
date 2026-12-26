@@ -1,8 +1,8 @@
 import AppKit
-import Metal
+import os
 import QuartzCore
 
-/// 紧致透明金属画布视图（重写 makeBackingLayer 直接返回 CAMetalLayer，消除多余父 backing layer 与跨屏 DPI 错位）
+/// 紧致透明金属画布视图（直接返回 CAMetalLayer，销毁/释放时清空 contents 并缩至 1×1）
 final class CatMetalView: NSView {
     let metalLayer = CAMetalLayer()
 
@@ -12,10 +12,9 @@ final class CatMetalView: NSView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.isOpaque = false
         metalLayer.framebufferOnly = true
-        // 双缓冲 + 关闭 displaySyncEnabled，由 CADisplayLink 统一节拍（较三缓冲立省 33% 帧缓冲显存）
         metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = false
-        // Apple 官方文档：true 为最多等 1s 超时返回 nil，false 为无限死等
+        // Apple 官方语义：true 为最多等 1s 返回 nil，false 为无限死等
         metalLayer.allowsNextDrawableTimeout = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.actions = [
@@ -30,10 +29,7 @@ final class CatMetalView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func makeBackingLayer() -> CALayer {
-        return metalLayer
-    }
-
+    override func makeBackingLayer() -> CALayer { metalLayer }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func syncBackingScale(explicitScale: CGFloat? = nil) {
@@ -50,63 +46,36 @@ final class CatMetalView: NSView {
         CATransaction.commit()
     }
 
-    /// 暂停/锁屏/全屏避让时缩回 1×1 释放 IOSurface 显存，恢复时由 syncBackingScale 自动还原
     func releaseDrawableMemory() {
-        let minSize = CGSize(width: 1, height: 1)
-        guard metalLayer.drawableSize != minSize else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.drawableSize = minSize
+        metalLayer.contents = nil
+        metalLayer.drawableSize = CGSize(width: 1, height: 1)
         CATransaction.commit()
     }
 }
 
-/// 紧致无边框透明穿透浮窗（重写 constrainFrameRect 阻止 AppKit 推离边缘，os_unfair_lock 保护 `isRenderable` 防拔屏/隐藏卡住 renderQueue）
-final class CatPanel: NSPanel {
+/// 紧致透明猫主浮窗（使用 OSAllocatedUnfairLock 保护 `isRenderable` 防拔屏/隐藏卡住 renderQueue）
+final class CatPanel: OverlayPanelBase {
     let metalView = CatMetalView(frame: .zero)
     private(set) var cachedSize: CGSize
     private var lastAppliedOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
-    private var renderLock = os_unfair_lock()
-    private var _isRenderable = true
+    private let renderState = OSAllocatedUnfairLock(initialState: true)
 
     var isRenderable: Bool {
-        os_unfair_lock_lock(&renderLock)
-        let ok = _isRenderable
-        os_unfair_lock_unlock(&renderLock)
-        return ok
+        renderState.withLock { $0 }
     }
 
     func setRenderable(_ flag: Bool) {
-        os_unfair_lock_lock(&renderLock)
-        _isRenderable = flag
-        os_unfair_lock_unlock(&renderLock)
+        renderState.withLock { $0 = flag }
     }
 
-    init(size: CGSize) {
+    init(size: CGSize, initialScale: CGFloat? = nil) {
         self.cachedSize = size
-        super.init(
-            contentRect: CGRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        ignoresMouseEvents = true
-        hidesOnDeactivate = false
-        isReleasedWhenClosed = false
-        animationBehavior = .none
-        sharingType = .none
-        level = OverlayWindowLevel.catAndYarnLevel
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        super.init(size: size, level: OverlayWindowLevel.catAndYarnLevel, ignoresMouseEvents: true)
         contentView = metalView
         metalView.frame = CGRect(origin: .zero, size: size)
-        metalView.syncBackingScale()
-    }
-
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
+        metalView.syncBackingScale(explicitScale: initialScale)
     }
 
     func applyContentSize(_ size: CGSize) {

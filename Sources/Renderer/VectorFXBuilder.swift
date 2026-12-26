@@ -1,26 +1,6 @@
 import Foundation
 import simd
 
-/// 点击热点扩散圆环（在猫脚底/光标处以逻辑坐标绘制）
-struct HitRingEffect {
-    var localPos: V2
-    /// 0..1 进度（0.5s 消散）
-    var progress: Float
-    var radiusScale: Float = 1.0
-}
-
-/// 供特效构建使用的骨骼锚点
-struct FXAnchors {
-    var rootY: Float
-    var headPos: V3
-    var headAxisZ: V3
-    var chestPos: V3
-    var pelvisPos: V3
-    var footFL: V3
-    var footFR: V3
-    var forwardDir: V3
-}
-
 /// 可复用特效临时数组容器（挂载在单个 `SkeletonSolver` 实例内，热路径零堆分配且线程安全）
 struct VectorFXScratch {
     var stars: [V3] = []
@@ -38,7 +18,7 @@ struct VectorFXScratch {
     }
 }
 
-/// 前后层矢量特效构建器（全部打包为 16B `VectorVertex` 并复用 scratch 与单位圆查表）
+/// 前后层矢量特效构建器（复用 Common `UnitCircleLUT` / `VectorPrimitives`）
 enum VectorFXBuilder {
     private static let ink = GlobalPalette.ink
     private static let sticker = GlobalPalette.sticker
@@ -86,7 +66,6 @@ enum VectorFXBuilder {
         let phase = fx.phase - floor(fx.phase)
         let headP = CatMath.project22(anchors.headPos)
 
-        // 0. 点击扩散圆环（使用 ring24 查表）
         for ring in hitRings {
             let p = CatMath.clamp(ring.progress, 0, 1)
             let ease = 1.0 - pow(1.0 - p, 2.2)
@@ -96,7 +75,7 @@ enum VectorFXBuilder {
             if a > 0.02 {
                 let fillPacked = VectorVertex.packColor(V4(0, 0, 0, 0.07 * a))
                 let strokePacked = VectorVertex.packColor(V4(sticker.x, sticker.y, sticker.z, 0.85 * a))
-                emitEllipse24(center: ring.localPos, rx: rX, ry: rY, packedColor: fillPacked, out: &backOut)
+                VectorPrimitives.emitEllipse24(center: ring.localPos, rx: rX, ry: rY, packedColor: fillPacked, out: &backOut)
                 emitEllipseStroke24(center: ring.localPos, rx: rX, ry: rY, width: 2.2 * (1.0 - 0.35 * p), packedColor: strokePacked, out: &backOut)
             }
         }
@@ -104,7 +83,6 @@ enum VectorFXBuilder {
         let hasAny = fx.zzz > 0.01 || fx.hearts > 0.01 || fx.stars > 0.01 || fx.impactL > 0.01 || fx.impactR > 0.01 || fx.purr > 0.01 || fx.meow > 0.01
         guard hasAny else { return }
 
-        // 1. 3D 环绕头顶黄星
         if fx.stars > 0.01 {
             let rad = 24.0 * (0.7 + 0.3 * fx.stars)
             let yH = anchors.headPos.y + 40.0
@@ -126,16 +104,15 @@ enum VectorFXBuilder {
                     scratch.polyA.append(V2(sp.x, sp.y) + starAngles[d] * k)
                 }
                 if st.z < anchors.headPos.z {
-                    emitPolyline(scratch.polyA, closed: true, width: 2.6, packedColor: rimCol, out: &backOut)
-                    emitStarFan(center: V2(sp.x, sp.y), pts: scratch.polyA, packedColor: fillCol, out: &backOut)
+                    VectorPrimitives.emitPolyline(scratch.polyA, closed: true, width: 2.6, packedColor: rimCol, out: &backOut)
+                    VectorPrimitives.emitStarFan(center: V2(sp.x, sp.y), pts: scratch.polyA, packedColor: fillCol, out: &backOut)
                 } else {
-                    emitPolyline(scratch.polyA, closed: true, width: 2.6, packedColor: rimCol, out: &frontOut)
-                    emitStarFan(center: V2(sp.x, sp.y), pts: scratch.polyA, packedColor: fillCol, out: &frontOut)
+                    VectorPrimitives.emitPolyline(scratch.polyA, closed: true, width: 2.6, packedColor: rimCol, out: &frontOut)
+                    VectorPrimitives.emitStarFan(center: V2(sp.x, sp.y), pts: scratch.polyA, packedColor: fillCol, out: &frontOut)
                 }
             }
         }
 
-        // 2. 呼噜波纹
         if fx.purr > 0.01 {
             let b = CatMath.project22(CatMath.lerpV(anchors.chestPos, anchors.headPos, 0.15))
             let leftX = min(anchors.pelvisPos.x - 17, anchors.chestPos.x - 18, headP.x - 24)
@@ -155,7 +132,6 @@ enum VectorFXBuilder {
             }
         }
 
-        // 3. 拍击放射冲击线
         let impL = fx.impactL
         let impR = fx.impactR
         let both = impL > 0.01 && impR > 0.01
@@ -179,9 +155,9 @@ enum VectorFXBuilder {
                         let p0 = V2(anchor.x + su * e, (anchor.z + cu * e) * CatMath.sinElev - anchors.rootY * CatMath.cosElev)
                         let p1 = V2(anchor.x + su * (e + sLen * k), (anchor.z + cu * (e + sLen * k)) * CatMath.sinElev - anchors.rootY * CatMath.cosElev)
                         if forwardFront {
-                            emitSegment(p0, p1, width: lw, packedColor: col, out: &frontOut)
+                            VectorPrimitives.emitSegment(p0, p1, width: lw, packedColor: col, out: &frontOut)
                         } else {
-                            emitSegment(p0, p1, width: lw, packedColor: col, out: &backOut)
+                            VectorPrimitives.emitSegment(p0, p1, width: lw, packedColor: col, out: &backOut)
                         }
                     }
                 }
@@ -194,7 +170,6 @@ enum VectorFXBuilder {
             }
         }
 
-        // 4. 手绘 Z z
         if fx.zzz > 0.01 {
             for b in 0..<3 {
                 let q = (phase + Float(b) / 3.0) - floor(phase + Float(b) / 3.0)
@@ -216,16 +191,15 @@ enum VectorFXBuilder {
                 let lw = CatMath.lerp(1.5, 2.2, q)
                 let rimCol = VectorVertex.packColor(V4(sticker.x, sticker.y, sticker.z, a))
                 let fgCol = VectorVertex.packColor(V4(zzzCol.x, zzzCol.y, zzzCol.z, a))
-                emitSegment(p0, p1, width: lw + 2.6, packedColor: rimCol, out: &frontOut)
-                emitSegment(p1, p2, width: lw + 2.6, packedColor: rimCol, out: &frontOut)
-                emitSegment(p2, p3, width: lw + 2.6, packedColor: rimCol, out: &frontOut)
-                emitSegment(p0, p1, width: lw, packedColor: fgCol, out: &frontOut)
-                emitSegment(p1, p2, width: lw, packedColor: fgCol, out: &frontOut)
-                emitSegment(p2, p3, width: lw, packedColor: fgCol, out: &frontOut)
+                VectorPrimitives.emitSegment(p0, p1, width: lw + 2.6, packedColor: rimCol, out: &frontOut)
+                VectorPrimitives.emitSegment(p1, p2, width: lw + 2.6, packedColor: rimCol, out: &frontOut)
+                VectorPrimitives.emitSegment(p2, p3, width: lw + 2.6, packedColor: rimCol, out: &frontOut)
+                VectorPrimitives.emitSegment(p0, p1, width: lw, packedColor: fgCol, out: &frontOut)
+                VectorPrimitives.emitSegment(p1, p2, width: lw, packedColor: fgCol, out: &frontOut)
+                VectorPrimitives.emitSegment(p2, p3, width: lw, packedColor: fgCol, out: &frontOut)
             }
         }
 
-        // 5. 黄色爱心（复用 scratch.polyA）
         if fx.hearts > 0.01 {
             for b in 0..<3 {
                 let q = (phase + Float(b) / 3.0) - floor(phase + Float(b) / 3.0)
@@ -254,12 +228,11 @@ enum VectorFXBuilder {
 
                 let rimCol = VectorVertex.packColor(V4(sticker.x, sticker.y, sticker.z, a))
                 let fillCol = VectorVertex.packColor(V4(amber.x, amber.y, amber.z, a))
-                emitPolyline(scratch.polyA, closed: true, width: 2.6, packedColor: rimCol, out: &frontOut)
-                emitStarFan(center: V2(cx, cy - 0.15 * sc), pts: scratch.polyA, packedColor: fillCol, out: &frontOut)
+                VectorPrimitives.emitPolyline(scratch.polyA, closed: true, width: 2.6, packedColor: rimCol, out: &frontOut)
+                VectorPrimitives.emitStarFan(center: V2(cx, cy - 0.15 * sc), pts: scratch.polyA, packedColor: fillCol, out: &frontOut)
             }
         }
 
-        // 6. 手绘抖动 MEOW! 对话气泡
         if fx.meow > 0.01 {
             buildMeowBubble(
                 fx: fx,
@@ -328,9 +301,9 @@ enum VectorFXBuilder {
                 scratch.polyA.append(samplePt(startA + Float(i) / Float(steps) * CatMath.tau))
             }
             if !isMain {
-                emitPolyline(scratch.polyA, closed: true, width: lineW + 3.0 * sc, packedColor: whiteCol, out: &out)
+                VectorPrimitives.emitPolyline(scratch.polyA, closed: true, width: lineW + 3.0 * sc, packedColor: whiteCol, out: &out)
             }
-            emitStarFan(center: V2(bx, by), pts: scratch.polyA, packedColor: whiteCol, out: &out)
+            VectorPrimitives.emitStarFan(center: V2(bx, by), pts: scratch.polyA, packedColor: whiteCol, out: &out)
 
             scratch.polyB.removeAll(keepingCapacity: true)
             for i in 0...steps {
@@ -372,62 +345,10 @@ enum VectorFXBuilder {
                     scratch.polyA.append(V2(midX + tx * ca - ty * sa, baseY + tx * sa + ty * ca))
                 }
                 let lw = (2.45 + 0.35 * noise(Float(uIdx * 3 + oIdx))) * sc
-                emitPolyline(scratch.polyA, closed: false, width: lw, packedColor: inkCol, out: &out)
+                VectorPrimitives.emitPolyline(scratch.polyA, closed: false, width: lw, packedColor: inkCol, out: &out)
             }
             cursorX += (g.width + spacing) * sc
         }
-    }
-
-    // MARK: - 16B 矢量图元生成工具
-
-    @inline(__always)
-    private static func emitTri(_ a: V2, _ b: V2, _ c: V2, packedColor: UInt32, out: inout [VectorVertex]) {
-        out.append(VectorVertex(pos: a, packedColor: packedColor, clipToBody: false))
-        out.append(VectorVertex(pos: b, packedColor: packedColor, clipToBody: false))
-        out.append(VectorVertex(pos: c, packedColor: packedColor, clipToBody: false))
-    }
-
-    @inline(__always)
-    private static func emitQuad(_ a: V2, _ b: V2, _ c: V2, _ d: V2, packedColor: UInt32, out: inout [VectorVertex]) {
-        emitTri(a, b, c, packedColor: packedColor, out: &out)
-        emitTri(a, c, d, packedColor: packedColor, out: &out)
-    }
-
-    private static func emitStarFan(center: V2, pts: [V2], packedColor: UInt32, out: inout [VectorVertex]) {
-        guard pts.count >= 3 else { return }
-        for i in 0..<pts.count {
-            emitTri(center, pts[i], pts[(i + 1) % pts.count], packedColor: packedColor, out: &out)
-        }
-    }
-
-    private static func emitDisc6(center: V2, radius: Float, packedColor: UInt32, out: inout [VectorVertex]) {
-        guard radius > 0.05 else { return }
-        let lut = UnitCircleLUT.ring6
-        for i in 0..<6 {
-            emitTri(center, center + lut[i] * radius, center + lut[(i + 1) % 6] * radius, packedColor: packedColor, out: &out)
-        }
-    }
-
-    private static func emitEllipse24(center: V2, rx: Float, ry: Float, packedColor: UInt32, out: inout [VectorVertex]) {
-        let lut = UnitCircleLUT.ring24
-        for i in 0..<24 {
-            let u0 = lut[i], u1 = lut[(i + 1) % 24]
-            emitTri(center, center + V2(u0.x * rx, u0.y * ry), center + V2(u1.x * rx, u1.y * ry), packedColor: packedColor, out: &out)
-        }
-    }
-
-    private static func emitSegment(_ a: V2, _ b: V2, width: Float, packedColor: UInt32, out: inout [VectorVertex]) {
-        let hw = width * 0.5
-        let d = b - a
-        let l = simd_length(d)
-        if l < 1e-4 {
-            emitDisc6(center: a, radius: hw, packedColor: packedColor, out: &out)
-            return
-        }
-        let off = V2(-d.y / l * hw, d.x / l * hw)
-        emitQuad(a + off, b + off, b - off, a - off, packedColor: packedColor, out: &out)
-        emitDisc6(center: a, radius: hw, packedColor: packedColor, out: &out)
-        emitDisc6(center: b, radius: hw, packedColor: packedColor, out: &out)
     }
 
     private static func emitEllipseStroke24(center: V2, rx: Float, ry: Float, width: Float, packedColor: UInt32, out: inout [VectorVertex]) {
@@ -441,8 +362,8 @@ enum VectorFXBuilder {
             let l = simd_length(d)
             if l >= 1e-4 {
                 let off = V2(-d.y / l * hw, d.x / l * hw)
-                emitQuad(prev + off, cur + off, cur - off, prev - off, packedColor: packedColor, out: &out)
-                emitDisc6(center: cur, radius: hw, packedColor: packedColor, out: &out)
+                VectorPrimitives.emitQuad(prev + off, cur + off, cur - off, prev - off, packedColor: packedColor, out: &out)
+                VectorPrimitives.emitDisc(center: cur, radius: hw, use12Segs: false, packedColor: packedColor, out: &out)
             }
             prev = cur
         }
@@ -452,7 +373,7 @@ enum VectorFXBuilder {
         guard segments >= 1 else { return }
         let hw = width * 0.5
         var prev = center + V2(cos(startAngle), sin(startAngle)) * radius
-        emitDisc6(center: prev, radius: hw, packedColor: packedColor, out: &out)
+        VectorPrimitives.emitDisc(center: prev, radius: hw, use12Segs: false, packedColor: packedColor, out: &out)
         for i in 1...segments {
             let a = CatMath.lerp(startAngle, endAngle, Float(i) / Float(segments))
             let cur = center + V2(cos(a), sin(a)) * radius
@@ -460,29 +381,10 @@ enum VectorFXBuilder {
             let l = simd_length(d)
             if l >= 1e-4 {
                 let off = V2(-d.y / l * hw, d.x / l * hw)
-                emitQuad(prev + off, cur + off, cur - off, prev - off, packedColor: packedColor, out: &out)
-                emitDisc6(center: cur, radius: hw, packedColor: packedColor, out: &out)
+                VectorPrimitives.emitQuad(prev + off, cur + off, cur - off, prev - off, packedColor: packedColor, out: &out)
+                VectorPrimitives.emitDisc(center: cur, radius: hw, use12Segs: false, packedColor: packedColor, out: &out)
             }
             prev = cur
-        }
-    }
-
-    private static func emitPolyline(_ pts: [V2], closed: Bool, width: Float, packedColor: UInt32, out: inout [VectorVertex]) {
-        let n = pts.count
-        guard n >= 2 else { return }
-        let hw = width * 0.5
-        let segs = closed ? n : n - 1
-        for i in 0..<segs {
-            let a = pts[i], b = pts[(i + 1) % n]
-            let d = b - a
-            let l = simd_length(d)
-            if l < 1e-4 { continue }
-            let off = V2(-d.y / l * hw, d.x / l * hw)
-            emitQuad(a + off, b + off, b - off, a - off, packedColor: packedColor, out: &out)
-            emitDisc6(center: b, radius: hw, packedColor: packedColor, out: &out)
-        }
-        if !closed {
-            emitDisc6(center: pts[0], radius: hw, packedColor: packedColor, out: &out)
         }
     }
 
@@ -502,9 +404,9 @@ enum VectorFXBuilder {
             scratch.right.append(pts[i] - off)
         }
         for i in 0..<(n - 1) {
-            emitQuad(scratch.left[i], scratch.left[i + 1], scratch.right[i + 1], scratch.right[i], packedColor: packedColor, out: &out)
+            VectorPrimitives.emitQuad(scratch.left[i], scratch.left[i + 1], scratch.right[i + 1], scratch.right[i], packedColor: packedColor, out: &out)
         }
-        emitDisc6(center: pts[0], radius: widthAt(0) * 0.5, packedColor: packedColor, out: &out)
-        emitDisc6(center: pts[n - 1], radius: widthAt(1) * 0.5, packedColor: packedColor, out: &out)
+        VectorPrimitives.emitDisc(center: pts[0], radius: widthAt(0) * 0.5, use12Segs: false, packedColor: packedColor, out: &out)
+        VectorPrimitives.emitDisc(center: pts[n - 1], radius: widthAt(1) * 0.5, use12Segs: false, packedColor: packedColor, out: &out)
     }
 }

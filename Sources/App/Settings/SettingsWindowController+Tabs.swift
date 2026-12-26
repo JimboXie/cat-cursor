@@ -1,5 +1,4 @@
 import AppKit
-import Metal
 import ServiceManagement
 
 /// 设置面板各 Tab 页面构建扩展（拆分视图构造，保持主控制器高内聚简洁）
@@ -307,8 +306,8 @@ extension SettingsWindowController {
 
         let iconImgView = NSImageView()
         iconImgView.translatesAutoresizingMaskIntoConstraints = false
-        iconImgView.widthAnchor.constraint(equalToConstant: 88).isActive = true
-        iconImgView.heightAnchor.constraint(equalToConstant: 88).isActive = true
+        iconImgView.widthAnchor.constraint(equalToConstant: Self.aboutAvatarSize).isActive = true
+        iconImgView.heightAnchor.constraint(equalToConstant: Self.aboutAvatarSize).isActive = true
         aboutIconView = iconImgView
 
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")

@@ -1,7 +1,7 @@
-import AppKit
 import CoreGraphics
+import Foundation
 
-/// 毛线球物理仿真（严格对齐 docs/ASSET_SPEC.md `oA` 全部参数）
+/// 毛线球物理仿真（含 15 节拖尾、地面阻尼、多屏弹性反弹与拍击冲量）
 final class YarnPhysics {
     static let tailCount = 15
     static let maxSpeed: Float = 1500.0

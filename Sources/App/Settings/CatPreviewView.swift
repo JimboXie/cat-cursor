@@ -1,5 +1,5 @@
 import AppKit
-import Metal
+import os
 import QuartzCore
 
 /// 外观预览舞台的随机动作洗牌调度器（覆盖全部 16 个动作，每个固定演示 30s 且相邻不重复）
@@ -184,6 +184,7 @@ final class CatPreviewMetalView: NSView {
     private var lastCountdownSec: Int = -1
     private var lastPose: CatPose = CatClips.idle(0)
     private var lastRings: [HitRingEffect] = []
+    private let renderableFlag = OSAllocatedUnfairLock(initialState: false)
 
     init(frame: NSRect, initialCoat: CoatId = .black) {
         self.coat = initialCoat
@@ -209,6 +210,13 @@ final class CatPreviewMetalView: NSView {
     }
 
     override func makeBackingLayer() -> CALayer { metalLayer }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stop()
+        }
+    }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
@@ -239,6 +247,7 @@ final class CatPreviewMetalView: NSView {
     func start() {
         guard displayLink == nil else { return }
         syncDrawable()
+        renderableFlag.withLock { $0 = true }
         previewRenderer.setPurgeable(empty: false)
         lastTimestamp = 0
         lastCountdownSec = sequencer.remainingSeconds
@@ -252,14 +261,16 @@ final class CatPreviewMetalView: NSView {
     }
 
     func stop() {
+        renderableFlag.withLock { $0 = false }
         displayLink?.invalidate()
         displayLink = nil
         lastTimestamp = 0
-        // 立刻缩回 1×1 释放预览层 IOSurface 显存并收缩历史峰值顶点缓冲
+        // 立刻缩回 1×1 并清空 contents 释放预览层 IOSurface 显存与峰值顶点缓冲
         let minSize = CGSize(width: 1, height: 1)
-        if metalLayer.drawableSize != minSize {
+        if metalLayer.drawableSize != minSize || metalLayer.contents != nil {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            metalLayer.contents = nil
             metalLayer.drawableSize = minSize
             CATransaction.commit()
         }
@@ -318,7 +329,9 @@ final class CatPreviewMetalView: NSView {
                 hitRings: lastRings,
                 out: frameData
             )
-            previewRenderer.draw(frameData, in: metalLayer)
+            previewRenderer.draw(frameData, in: metalLayer) { [weak self] in
+                self?.renderableFlag.withLock { $0 } ?? false
+            }
         }
     }
 }

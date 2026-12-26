@@ -1,11 +1,34 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import ImageIO
 import Metal
+import os
 import UniformTypeIdentifiers
 
 /// 离线视觉验收导图与自动化回归测试执行器（与主启动入口解耦）
 enum DiagnosticsRunner {
+    private static func makeSRGBContext(data: UnsafeMutableRawPointer? = nil, width: Int, height: Int) -> (CGContext, CGColorSpace)? {
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let ctx = CGContext(
+            data: data,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: info.rawValue
+        ) else { return nil }
+        return (ctx, cs)
+    }
+
+    private static func makeIsolatedDefaults(_ suite: String) -> UserDefaults? {
+        guard let d = UserDefaults(suiteName: suite) else { return nil }
+        d.removePersistentDomain(forName: suite)
+        return d
+    }
+
     private static func savePNG(_ image: CGImage, to path: String) -> Bool {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -22,9 +45,7 @@ enum DiagnosticsRunner {
         let totalW = cell * cols, totalH = cell * rows
         let solver = SkeletonSolver()
         let frame = SolvedCatFrame()
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else { return 1 }
+        guard let (ctx, _) = makeSRGBContext(width: totalW, height: totalH) else { return 1 }
         ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
@@ -34,7 +55,7 @@ enum DiagnosticsRunner {
                 var pose = CatClips.walk(Float(colIdx) * 0.125)
                 pose.root.yaw = yaw
                 solver.solve(pose: pose, coat: coatId.config, renderScale: 1.6, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(78, 78, 0, -30), out: frame)
-                if let img = CatRenderer.shared.renderToCGImage(frame, pixelSize: cell) {
+                if let img = CatRenderer.renderToCGImage(frame, pixelSize: cell) {
                     ctx.draw(img, in: CGRect(x: colIdx * cell, y: (rows - 1 - rowIdx) * cell, width: cell, height: cell))
                 }
             }
@@ -50,9 +71,7 @@ enum DiagnosticsRunner {
         let totalW = cell * cols, totalH = cell * rows
         let solver = SkeletonSolver()
         let frame = SolvedCatFrame()
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: totalW * 4, space: cs, bitmapInfo: info.rawValue) else { return 1 }
+        guard let (ctx, _) = makeSRGBContext(width: totalW, height: totalH) else { return 1 }
         ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
@@ -77,7 +96,7 @@ enum DiagnosticsRunner {
                 highDetail: true, gridRes: CatRenderer.liveGridRes,
                 viewScale: V4(88, 88, 0, -40), hitRings: rings, out: frame
             )
-            if let img = CatRenderer.shared.renderToCGImage(frame, pixelSize: cell) {
+            if let img = CatRenderer.renderToCGImage(frame, pixelSize: cell) {
                 ctx.draw(img, in: CGRect(x: c * cell, y: (rows - 1 - r) * cell, width: cell, height: cell))
             }
         }
@@ -89,9 +108,7 @@ enum DiagnosticsRunner {
     /// 离线生成 1024×1024 macOS 标准圆角应用图标（奶白暖灰卡片 + 金黄眼瞳黑猫 + 角落金黄毛线球）
     static func dumpIcon(to path: String) -> Int32 {
         let size = 1024
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        guard let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: cs, bitmapInfo: info.rawValue) else {
+        guard let (ctx, cs) = makeSRGBContext(width: size, height: size) else {
             return 1
         }
         ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
@@ -142,7 +159,7 @@ enum DiagnosticsRunner {
             viewScale: V4(65, 65, 10.0, -41.0),
             out: frame
         )
-        if let catImg = CatRenderer.shared.renderToCGImage(frame, pixelSize: 920, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+        if let catImg = CatRenderer.renderToCGImage(frame, pixelSize: 920, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
             ctx.draw(catImg, in: CGRect(x: 52, y: 92, width: 920, height: 920))
         }
 
@@ -239,7 +256,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（含 19 组核心回归 + 5 组对抗性并发/节能/包围盒/显存收缩回归）
+    /// 自动化全链路自检（共 56 项断言：第 1~24 组含 28 项，#29~#56 各 1 项，覆盖核心状态机、并发锁、节能、WindowServer 解析、CoreAudio 与显存回收）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -588,8 +605,10 @@ enum DiagnosticsRunner {
 
         // 20. 线程安全并发压测：使用独立隔离 suiteName 的 Preferences 并发读写 2000 次（绝不污染用户真实偏好）
         let testSuiteName = "local.catcursor.logictest"
-        let isolatedDefaults = UserDefaults(suiteName: testSuiteName)!
-        isolatedDefaults.removePersistentDomain(forName: testSuiteName)
+        guard let isolatedDefaults = makeIsolatedDefaults(testSuiteName) else {
+            print("[FAIL] 无法创建隔离 UserDefaults suite")
+            return 1
+        }
         let testPrefs = Preferences(defaults: isolatedDefaults)
         let prefGroup = DispatchGroup()
         let q1 = DispatchQueue(label: "catcursor.test.pref1", attributes: .concurrent)
@@ -647,11 +666,9 @@ enum DiagnosticsRunner {
                     viewScale: V4(56, 56, 0, -42), out: rf
                 )
                 for _ in 0..<5 {
-                    if let cg = CatRenderer.shared.renderToCGImage(rf, pixelSize: 96, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+                    if let cg = CatRenderer.renderToCGImage(rf, pixelSize: 96, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
                         var px = [UInt8](repeating: 0, count: 96 * 96 * 4)
-                        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-                        let bi = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-                        if let c = CGContext(data: &px, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 96 * 4, space: cs, bitmapInfo: bi) {
+                        if let (c, _) = makeSRGBContext(data: &px, width: 96, height: 96) {
                             c.draw(cg, in: CGRect(x: 0, y: 0, width: 96, height: 96))
                             var hasOpaque = false
                             var i = 3
@@ -717,6 +734,7 @@ enum DiagnosticsRunner {
             && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: nil)
         check(shrinkOk && previewOk && filterOk, "缓冲容量收缩 + 预览防阻塞释放 + 本地设置窗过滤通过 (shrink=\(shrinkOk), preview=\(previewOk), filter=\(filterOk))")
 
+        // 注：上述 1~24 组共含 28 项 check 断言，以下按全局断言序号从 #29 顺排至 #56
         // 29. SkeletonSolver.depthAt 9 部位 AABB 剪枝与暴力全扫描等价性校验（16 动作多点 + 多种 skipMask）
         var depthEquivOk = true
         var maxDepthErr: Float = 0
@@ -797,9 +815,7 @@ enum DiagnosticsRunner {
             if let c = slot3 { detPool.release(c) }
         }
         let stressPool = RenderSlotPool(count: 2)
-        var inUse = Set<Int>()
-        var inUseLock = os_unfair_lock()
-        var poolRace = false
+        let poolState = OSAllocatedUnfairLock(initialState: (inUse: Set<Int>(), race: false))
         let pGroup = DispatchGroup()
         let pQueue = DispatchQueue(label: "catcursor.test.slotpool", attributes: .concurrent)
         for _ in 0..<4 {
@@ -807,15 +823,13 @@ enum DiagnosticsRunner {
             pQueue.async {
                 for _ in 0..<500 {
                     if let slot = stressPool.tryAcquire() {
-                        os_unfair_lock_lock(&inUseLock)
-                        if inUse.contains(slot) {
-                            poolRace = true
+                        poolState.withLock { st in
+                            if st.inUse.contains(slot) { st.race = true }
+                            st.inUse.insert(slot)
                         }
-                        inUse.insert(slot)
-                        os_unfair_lock_unlock(&inUseLock)
-                        os_unfair_lock_lock(&inUseLock)
-                        inUse.remove(slot)
-                        os_unfair_lock_unlock(&inUseLock)
+                        poolState.withLock { st in
+                            _ = st.inUse.remove(slot)
+                        }
                         stressPool.release(slot)
                     }
                 }
@@ -823,9 +837,11 @@ enum DiagnosticsRunner {
             }
         }
         pGroup.wait()
-        check(outOfOrderOk && !poolRace && inUse.isEmpty, "RenderSlotPool 乱序归还零踩踏且 4 线程 2,000 次压测零冲突")
+        let poolRes = poolState.withLock { (race: $0.race, empty: $0.inUse.isEmpty) }
+        check(outOfOrderOk && !poolRes.race && poolRes.empty, "RenderSlotPool 乱序归还零踩踏且 4 线程 2,000 次压测零冲突")
 
         // 33. SystemVolumeWatcher 多线程并发 start/stop/rebindForTest/isWatching 压测
+        let regBeforeRace = SystemVolumeWatcher.activeRegistryCountForTest
         let raceWatcher = SystemVolumeWatcher()
         let wQueue1 = DispatchQueue(label: "catcursor.test.vol.cb")
         let wGroup = DispatchGroup()
@@ -848,7 +864,9 @@ enum DiagnosticsRunner {
         }
         wGroup.wait()
         raceWatcher.stop()
-        check(!raceWatcher.isWatching, "SystemVolumeWatcher 并发启停与重绑 160 次无崩溃无死锁")
+        wQueue1.sync {}
+        let regAfterRace = SystemVolumeWatcher.activeRegistryCountForTest
+        check(!raceWatcher.isWatching && regAfterRace == regBeforeRace, "SystemVolumeWatcher 并发启停与重绑 160 次无崩溃无死锁且注册表零残留 (before=\(regBeforeRace), after=\(regAfterRace))")
 
         // 34. SoundEngine 禁用清理试听循环态 + 全 16 动作 GPU 阴影预计算字段校验
         let savedSE = prefs.soundEnabled
@@ -967,8 +985,10 @@ enum DiagnosticsRunner {
 
         // 39. AppTheme 偏好持久化 + DynamicSurfaceView 深浅色动态外观切换亮度与分层校验
         let themeSuite = "local.catcursor.themetest"
-        let themeDefaults = UserDefaults(suiteName: themeSuite)!
-        themeDefaults.removePersistentDomain(forName: themeSuite)
+        guard let themeDefaults = makeIsolatedDefaults(themeSuite) else {
+            print("[FAIL] 无法创建主题测试 UserDefaults suite")
+            return 1
+        }
         let themePrefs = Preferences(defaults: themeDefaults)
         let defaultThemeOk = (themePrefs.theme == .system && themePrefs.theme.nsAppearance == nil)
         themePrefs.theme = .dark
@@ -1027,8 +1047,10 @@ enum DiagnosticsRunner {
 
         // 41. 观察者零泄漏 + 全屏 × 锁屏/息屏状态机交错不假死
         let ocSuite = "local.catcursor.octest"
-        let ocDefaults = UserDefaults(suiteName: ocSuite)!
-        ocDefaults.removePersistentDomain(forName: ocSuite)
+        guard let ocDefaults = makeIsolatedDefaults(ocSuite) else {
+            print("[FAIL] 无法创建调度测试 UserDefaults suite")
+            return 1
+        }
         let ocPrefs = Preferences(defaults: ocDefaults)
         ocPrefs.pauseInFullscreen = true
         ocPrefs.hideNativeCursor = false
@@ -1067,12 +1089,14 @@ enum DiagnosticsRunner {
 
         // 43. 音频试听循环切短音立即停循环 + 10s 停机清理 engineNeedsStop + allowSleepLoop 一致性
         let sndSuite = "local.catcursor.sndtest"
-        let sndDefaults = UserDefaults(suiteName: sndSuite)!
-        sndDefaults.removePersistentDomain(forName: sndSuite)
+        guard let sndDefaults = makeIsolatedDefaults(sndSuite) else {
+            print("[FAIL] 无法创建音频测试 UserDefaults suite")
+            return 1
+        }
         let sndPrefs = Preferences(defaults: sndDefaults)
         sndPrefs.soundEnabled = true
         sndPrefs.volume = 0.0
-        let testSnd = SoundEngine(preferences: sndPrefs)
+        let testSnd = SoundEngine(initialConfig: sndPrefs.audioSnapshot)
         let lazyNotAlloc = !testSnd.isEngineAllocatedForTest
         var oldCbFired = false
         testSnd.previewSound(.purr, coat: .black) { oldCbFired = true }
@@ -1144,9 +1168,7 @@ enum DiagnosticsRunner {
         func hasNonTransparentCenter(_ coat: CoatId) -> Bool {
             guard let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: 96, highDetail: false, viewScale: V4(56, 56, 0, -42)) else { return false }
             var px = [UInt8](repeating: 0, count: 96 * 96 * 4)
-            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-            let bi = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-            guard let c = CGContext(data: &px, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 96 * 4, space: cs, bitmapInfo: bi) else { return false }
+            guard let (c, _) = makeSRGBContext(data: &px, width: 96, height: 96) else { return false }
             c.draw(cg, in: CGRect(x: 0, y: 0, width: 96, height: 96))
             var opaqueCount = 0
             var i = 3
@@ -1171,8 +1193,10 @@ enum DiagnosticsRunner {
 
         // 48. 设置页预览/关于头像按 Tab 懒加载销毁 + 关闭音效开关复位试听状态
         let uiSuite = "local.catcursor.uitest"
-        let uiDefaults = UserDefaults(suiteName: uiSuite)!
-        uiDefaults.removePersistentDomain(forName: uiSuite)
+        guard let uiDefaults = makeIsolatedDefaults(uiSuite) else {
+            print("[FAIL] 无法创建 UI 测试 UserDefaults suite")
+            return 1
+        }
         let uiPrefs = Preferences(defaults: uiDefaults)
         var uiLazyOk = false
         autoreleasepool {
@@ -1192,6 +1216,201 @@ enum DiagnosticsRunner {
         }
         uiDefaults.removePersistentDomain(forName: uiSuite)
         check(uiLazyOk, "设置页预览与关于头像按 Tab 懒加载释放且关音效复位试听态")
+
+        // 49. WindowStateProbe.parseWindowDict 真实解析 Int32 kCGWindowLayer（101 菜单 / 0 全屏）
+        let menuDict: [String: Any] = [
+            kCGWindowLayer as String: Int32(101),
+            kCGWindowOwnerPID as String: Int32(99999),
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowOwnerName as String: "Safari",
+            kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 300, "Height": 200]
+        ]
+        let fsDict: [String: Any] = [
+            kCGWindowLayer as String: Int32(0),
+            kCGWindowOwnerPID as String: Int32(99999),
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowOwnerName as String: "Safari",
+            kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
+        ]
+        let menuParsed = WindowStateProbe.parseWindowDict(menuDict as CFDictionary, myPID: 1, screenSizes: [CGSize(width: 1512, height: 982)], checkFullscreen: true)
+        let fsParsed = WindowStateProbe.parseWindowDict(fsDict as CFDictionary, myPID: 1, screenSizes: [CGSize(width: 1512, height: 982)], checkFullscreen: true)
+        let ignoredOwnerDict: [String: Any] = [
+            kCGWindowLayer as String: Int32(0),
+            kCGWindowOwnerPID as String: Int32(99999),
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowOwnerName as String: "Finder",
+            kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
+        ]
+        let finderIgnored = !WindowStateProbe.parseWindowDict(ignoredOwnerDict as CFDictionary, myPID: 1, screenSizes: [CGSize(width: 1512, height: 982)], checkFullscreen: true).isFullscreen
+        check(menuParsed.isMenu && !menuParsed.isFullscreen && !fsParsed.isMenu && fsParsed.isFullscreen && finderIgnored, "WindowStateProbe Int32 层级解析(101菜单/0全屏/忽略Finder)通过")
+
+        // 50. SystemVolumeWatcher C 函数指针监听器多次启停后全局注册表零残留
+        let regBase = SystemVolumeWatcher.activeRegistryCountForTest
+        let volQ = DispatchQueue(label: "catcursor.test.vol.reg")
+        let volW = SystemVolumeWatcher()
+        for _ in 0..<5 {
+            volW.start(queue: volQ) { _ in }
+            volQ.sync {}
+            volW.stop()
+            volQ.sync {}
+        }
+        let regAfter = SystemVolumeWatcher.activeRegistryCountForTest
+        check(regAfter == regBase && !volW.isWatching, "SystemVolumeWatcher 5 轮启停后弱引用注册表零残留 (base=\(regBase), after=\(regAfter))")
+
+        // 51. CatRenderer.setPurgeable(empty: true) 不被旧帧覆写且释放后标 .empty
+        let testRenderer = CatRenderer(inflightCount: 1)
+        let dummyLayer = CAMetalLayer()
+        dummyLayer.device = MetalContext.shared.device
+        dummyLayer.drawableSize = CGSize(width: 64, height: 64)
+        testRenderer.setPurgeable(empty: true)
+        testRenderer.draw(vFrame, in: dummyLayer)
+        Thread.sleep(forTimeInterval: 0.08)
+        let purgedFlags = testRenderer.purgeFlagsForTest
+        testRenderer.setPurgeable(empty: false)
+        Thread.sleep(forTimeInterval: 0.05)
+        let restoredFlags = testRenderer.purgeFlagsForTest
+        check(
+            purgedFlags.wantPurged && purgedFlags.privatePurged && purgedFlags.sharedPurged && !restoredFlags.wantPurged,
+            "CatRenderer setPurgeable 回收意图不被 draw() 覆写且状态转换准确 (purged=\(purgedFlags), restored=\(restoredFlags))"
+        )
+
+        // 52. SoundEngine 禁用/stopAll 立即 teardown 且 fall.m4a 时长不被 1.8s 截断
+        let tdSuite = "local.catcursor.tdtest"
+        guard let tdDefaults = makeIsolatedDefaults(tdSuite) else {
+            print("[FAIL] 无法创建 teardown 测试 UserDefaults suite")
+            return 1
+        }
+        let tdPrefs = Preferences(defaults: tdDefaults)
+        tdPrefs.soundEnabled = true
+        tdPrefs.volume = 0.0
+        let tdSnd = SoundEngine(initialConfig: tdPrefs.audioSnapshot)
+        tdSnd.playPaw(.left)
+        Thread.sleep(forTimeInterval: 0.08)
+        let allocatedBefore = tdSnd.isEngineAllocatedForTest
+        tdSnd.applyConfig(enabled: false, volume: 0.0)
+        Thread.sleep(forTimeInterval: 0.06)
+        let tornDownOnDisable = !tdSnd.isEngineAllocatedForTest
+        tdSnd.stopAll(wait: true)
+        var fallDurOk = false
+        var fallDurSec: Double = 0
+        if let fallURL = Bundle.main.url(forResource: "fall", withExtension: "m4a", subdirectory: "Sounds"),
+           let af = try? AVAudioFile(forReading: fallURL) {
+            fallDurSec = Double(af.length) / max(1.0, af.fileFormat.sampleRate)
+            fallDurOk = (fallDurSec > 1.8 && fallDurSec <= 3.5)
+        }
+        tdDefaults.removePersistentDomain(forName: tdSuite)
+        check(allocatedBefore && tornDownOnDisable && fallDurOk, "SoundEngine 禁用立即 teardown 且 fall.m4a(\(String(format: "%.2f", fallDurSec))s) 完整容纳于 3.5s 上限")
+
+        // 53. Clips.legCycle 精确 pow 曲线校验 + 扁平 KeyframeTrack 全 16 动作无 NaN
+        let walkPeakPhase: Float = 0.25 + 0.62 + 0.38 * 0.5 // w=0.5 处检验屈腿曲率
+        let walkSample = CatClips.walk(walkPeakPhase)
+        let exactY: Float = 10.5 * pow(max(0.0, sin(.pi * pow(0.5, 0.85))), 1.25)
+        let exactCurl: Float = 0.8 * pow(sin(.pi * pow(0.5, 0.7)), 2.0)
+        let legErrY = abs(walkSample.legFL.y - exactY)
+        let legErrCurl = abs(walkSample.legFL.curl - exactCurl)
+        var trackFiniteOk = true
+        for id in ClipId.allCases {
+            for k in 0...20 {
+                let p = CatClips.sample(id, t: Float(k) / 20.0)
+                if !p.root.y.isFinite || !p.head.y.isFinite || !p.legFL.y.isFinite || !p.legFL.curl.isFinite || !p.tail.lift.isFinite {
+                    trackFiniteOk = false
+                    break
+                }
+            }
+            if !trackFiniteOk { break }
+        }
+        check(legErrY < 1e-3 && legErrCurl < 1e-3 && trackFiniteOk, "Clips.legCycle 精确 pow 恢复且扁平 KeyframeTrack 全有限 (errY=\(legErrY), errCurl=\(legErrCurl))")
+
+        // 54. Follower hitRings 正序(旧→新) + spinFall 清 pawQueue + 5Hz animDt 呼吸推进 + 微抖不清 idleDuration
+        let fRings = Follower()
+        fRings.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fRings.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
+        for _ in 0..<8 {
+            fRings.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        fRings.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
+        let ringOrderOk = fRings.hitRings.count >= 2 && fRings.hitRings[0].progress >= fRings.hitRings[1].progress
+
+        let fSpinQ = Follower()
+        fSpinQ.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fSpinQ.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 3), scale: 1.16, hideTyping: false)
+        fSpinQ.triggerDemo(.spinFall, duration: 0.12)
+        for _ in 0..<10 {
+            fSpinQ.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let pawClearedOnSpin = (fSpinQ.effectiveState != .pawLeft && fSpinQ.effectiveState != .pawRight && fSpinQ.effectiveState != .pawBoth)
+
+        let f5a = Follower(), f5b = Follower()
+        f5a.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        f5b.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for _ in 0..<240 {
+            f5a.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+            f5b.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let baseClipA = f5a.clipTime, baseClipB = f5b.clipTime
+        let baseIdleA = f5a.idleDuration, baseIdleB = f5b.idleDuration
+        f5a.step(dt: 0.05, animDt: 0.20, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        f5b.step(dt: 0.05, animDt: 0.05, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        let dClipA = f5a.clipTime - baseClipA, dClipB = f5b.clipTime - baseClipB
+        let dIdleA = f5a.idleDuration - baseIdleA, dIdleB = f5b.idleDuration - baseIdleB
+        let animDtOk = (f5a.state == .sleep && dClipA > dClipB * 2.5 && dIdleA > dIdleB * 2.5)
+
+        let fJitter = Follower()
+        fJitter.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for _ in 0..<240 {
+            fJitter.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let idleBeforeJitter = fJitter.idleDuration
+        for k in 0..<10 {
+            let off: CGFloat = (k % 2 == 0) ? 1.5 : -1.5
+            fJitter.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400 + off, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let jitterKeptIdle = (fJitter.state == .sleep && fJitter.idleDuration >= idleBeforeJitter)
+        check(ringOrderOk && pawClearedOnSpin && animDtOk && jitterKeptIdle, "Follower 正序波纹/spin清队列/5Hz animDt/微抖保眠通过 (ring=\(ringOrderOk), spinQ=\(pawClearedOnSpin), animDt=\(animDtOk), jitter=\(jitterKeptIdle))")
+
+        // 55. ScreenPanelManager 暂停态不预热副屏且清理/刷新元数据正常
+        let spm = ScreenPanelManager(defaultSize: CGSize(width: 260, height: 260))
+        spm.syncPanels(targetSize: CGSize(width: 260, height: 260), isPaused: true)
+        let noPrewarmPaused = spm.panelsByDisplay.isEmpty && spm.fallbackPanel == nil
+        let activeMatchesLive = spm.activeScreenInfo.map { active in
+            spm.cachedScreens.contains(where: { $0.id == active.id && $0.frame == active.frame && $0.scale == active.scale })
+        } ?? true
+        spm.releasePausedResources(destroyPanels: true, clearScreenCache: true)
+        check(noPrewarmPaused && activeMatchesLive, "ScreenPanelManager 暂停态零面板预热且元数据同步一致")
+
+        // 56. Preferences 仅内存暂存防抖落盘 + SettingsWindowController 试听令牌防旧回调误复位
+        let dbSuite = "local.catcursor.dbtest"
+        guard let dbDefaults = makeIsolatedDefaults(dbSuite) else {
+            print("[FAIL] 无法创建防抖测试 UserDefaults suite")
+            return 1
+        }
+        let dbPrefs = Preferences(defaults: dbDefaults)
+        dbPrefs.setScale(1.16, persist: true)
+        dbPrefs.setVolume(0.5, persist: true)
+        dbPrefs.setScale(1.42, persist: false)
+        dbPrefs.setVolume(0.25, persist: false)
+        let memOnlyOk = abs(dbPrefs.scale - 1.42) < 1e-4 && abs(dbPrefs.volume - 0.25) < 1e-4
+            && abs((dbDefaults.object(forKey: "catcursor.scale") as? Float ?? 0) - 1.16) < 1e-4
+            && abs((dbDefaults.object(forKey: "catcursor.volume") as? Float ?? 0) - 0.5) < 1e-4
+        dbPrefs.setScale(1.42, persist: true)
+        dbPrefs.setVolume(0.25, persist: true)
+        let persistedOk = abs((dbDefaults.object(forKey: "catcursor.scale") as? Float ?? 0) - 1.42) < 1e-4
+            && abs((dbDefaults.object(forKey: "catcursor.volume") as? Float ?? 0) - 0.25) < 1e-4
+
+        var tokenGuardOk = false
+        autoreleasepool {
+            let sc = SettingsWindowController(preferences: dbPrefs, soundEngine: SoundEngine.shared)
+            let t1 = sc.beginPreviewSessionForTest(.purr)
+            let t2 = sc.beginPreviewSessionForTest(.purr)
+            sc.completePreviewSessionForTest(token: t1, kind: .purr)
+            let staleIgnored = (sc.playingPreviewKindForTest == .purr)
+            sc.completePreviewSessionForTest(token: t2, kind: .purr)
+            let currentAccepted = (sc.playingPreviewKindForTest == nil)
+            tokenGuardOk = (t2 != t1) && staleIgnored && currentAccepted
+            sc.close()
+        }
+        dbDefaults.removePersistentDomain(forName: dbSuite)
+        check(memOnlyOk && persistedOk && tokenGuardOk, "Preferences 仅内存暂存防抖落盘与试听会话令牌防护通过")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

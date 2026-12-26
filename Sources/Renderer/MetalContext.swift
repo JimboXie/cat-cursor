@@ -49,7 +49,9 @@ final class MetalContext {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = vFn
             desc.fragmentFunction = fFn
-            let att = desc.colorAttachments[0]!
+            guard let att = desc.colorAttachments[0] else {
+                fatalError("无法获取 RenderPipeline colorAttachment[0]")
+            }
             att.pixelFormat = .bgra8Unorm
             if blend {
                 // 预乘 Alpha 混合

@@ -1,13 +1,9 @@
 import Foundation
 import CoreGraphics
 
-enum PawSide {
-    case left, right, both
-}
-
 /// 完整 16 动作追踪物理与交互状态机
 final class Follower {
-    // 核心阈值（严格对齐 docs/ASSET_SPEC.md 第 4.1 节；walkOn/walkOff 适度下调以兼容极慢拖行）
+    // 核心阈值（walkOn/walkOff 适度下调以兼容极慢拖行）
     static let reach: Float = 41.8
     static let walkOn: Float = 12.0
     static let walkOff: Float = 6.0
@@ -51,6 +47,20 @@ final class Follower {
         }
         return state
     }
+
+    var isDeepIdleOrSleeping: Bool {
+        state == .sleep || state == .lieDown || state == .sit
+    }
+
+    var pointerSpeedPtPerSec: Float {
+        hypot(ptrVelGx, ptrVelGz * CatMath.sinElev) * lastEffectiveScale
+    }
+
+    func distanceFromRestAnchor(_ point: CGPoint) -> Float {
+        hypot(Float(point.x - restAnchorPos.x), Float(point.y - restAnchorPos.y))
+    }
+
+    private var lastEffectiveScale: Float = 1.16
 
     var onHit: ((PawSide, CGPoint) -> Void)?
     var onMeow: ((Float) -> Void)?
@@ -185,6 +195,11 @@ final class Follower {
         if next == .purr360 {
             purrFarSec = 0
         }
+        if next == .spinFall {
+            // 眩晕时同步清空残留点击队列，防止下次点击莫名接力补拍
+            activePaw = nil
+            pawQueue.removeAll(keepingCapacity: true)
+        }
         if (prevState == .spinFall || prevState == .purr360) && next != .spinFall && next != .purr360 {
             if prevState == .spinFall {
                 shake.reset()
@@ -244,10 +259,13 @@ final class Follower {
         }
     }
 
-    func step(dt rawDt: Double, sample s: MouseSample, scale: Float, hideTyping: Bool) {
+    func step(dt rawDt: Double, animDt rawAnimDt: Double? = nil, sample s: MouseSample, scale: Float, hideTyping: Bool) {
         let dt = min(0.05, max(0.0005, rawDt))
         let dtF = Float(dt)
-        clockSec += dt
+        // 解耦物理子步 dt (<=0.05s) 与动画/状态时钟 animDt (<=0.25s)，防止 5Hz 深睡呼吸周期被拖慢 4 倍
+        let animDt = min(0.25, max(dt, rawAnimDt ?? rawDt))
+        let animDtF = Float(animDt)
+        clockSec += animDt
         let k = max(0.5, scale)
 
         // 菜单栏弹出时缩身至 0.58（传给 Shader 内部缩放，绝不重建窗口纹理）
@@ -259,6 +277,7 @@ final class Follower {
         }
 
         let effScale = k * shrinkFactor
+        lastEffectiveScale = effScale
         let prevM = lastMousePos ?? s.position
         lastMousePos = s.position
         let mdx = Float(s.position.x - prevM.x)
@@ -365,12 +384,14 @@ final class Follower {
             }
         }
 
-        // 更新闲置时间
-        let hadInput = pointerActive || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || catchupDash != nil || clockSec < demoHoldUntil
+        // 休眠/静坐态仅当真正达到唤醒阈值才计为活跃，免疫 <wakePx 微抖误拉满 120Hz
+        let restingNow = (state == .sleep || state == .lieDown || state == .sit)
+        let significantMove = restingNow ? (wakeDist > (state == .sit ? 3.0 : Self.wakePx)) : pointerActive
+        let hadInput = significantMove || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || catchupDash != nil || clockSec < demoHoldUntil
         if hadInput {
             idleDuration = 0
         } else {
-            idleDuration += dt
+            idleDuration += animDt
         }
 
         // 瞬移冲刺与水平拉拽
@@ -574,19 +595,19 @@ final class Follower {
                 transition(to: .idle, blend: 0.14)
             }
         } else if state == .lieDown {
-            clipTime += dtF / info.duration
-            if wakeDist > Self.wakePx || anyClick {
+            clipTime += animDtF / info.duration
+            if wakeDist > Self.wakePx {
                 transition(to: .wake, blend: 0.14)
             } else if clipTime >= 1.0 {
                 transition(to: .sleep, blend: 0.08)
             }
         } else if state == .sleep {
-            clipTime += dtF / info.duration
-            if wakeDist > Self.wakePx || anyClick {
+            clipTime += animDtF / info.duration
+            if wakeDist > Self.wakePx {
                 transition(to: .wake, blend: 0.14)
             }
         } else if state == .sit {
-            clipTime += dtF / info.duration
+            clipTime += animDtF / info.duration
             if s.systemBusy {
                 transition(to: .loading, blend: 0.18)
             } else if wakeDist > 3.0 || anyClick || isDragging {
@@ -595,10 +616,9 @@ final class Follower {
                 transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt)
             }
         } else if state == .loading {
-            clipTime += dtF / info.duration
+            clipTime += animDtF / info.duration
             if !s.systemBusy && clockSec >= demoHoldUntil {
-                loadingIdleSec += dt
-                // 静止且系统不再繁忙时自动退出 loading，避免永久滞留转圈态
+                loadingIdleSec += animDt
                 if wakeDist > 3.0 || anyClick || loadingIdleSec >= 1.2 {
                     transition(to: .idle, blend: 0.18)
                 }
@@ -643,12 +663,11 @@ final class Follower {
 
         // 独立高响应拍爪叠加（加速 1.35x/连点 1.7x，边跑边拍不中断腿部步态）
         if var paw = activePaw {
-            let clipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
-            let pInfo = CatClips.clipInfo(for: clipId)
             let hasQueued = !pawQueue.isEmpty
             let baseMul: Float = hasQueued ? 1.7 : 1.35
             let rateMul: Float = paw.t < CatClips.pawHit ? baseMul : baseMul * 1.15
-            paw.t += (dtF / pInfo.duration) * rateMul
+            let preClipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
+            paw.t += (dtF / CatClips.clipInfo(for: preClipId).duration) * rateMul
 
             if !paw.hitFired && paw.t >= CatClips.pawHit {
                 paw.hitFired = true
@@ -663,8 +682,10 @@ final class Follower {
             if paw.t >= 1.0 || state == .spinFall {
                 activePaw = nil
             } else {
-                let uPose = CatClips.sample(clipId, t: paw.t, heading: heading)
-                let dPose = CatClips.sample(clipId, t: 0.0, heading: heading)
+                // 在接力替换 paw 之后重算 activeClipId，消除首帧姿态错位
+                let activeClipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
+                let uPose = CatClips.sample(activeClipId, t: paw.t, heading: heading)
+                let dPose = CatClips.sample(activeClipId, t: 0.0, heading: heading)
                 let movingTarget: Float = (state == .walk || state == .run) ? 1.0 : 0.0
                 paw.moveWeight += (movingTarget - paw.moveWeight) * (1.0 - exp(-dtF / 0.05))
                 let v = paw.moveWeight
@@ -728,23 +749,24 @@ final class Follower {
         pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
         currentPose = pose
 
-        // 更新点击扩散环（原地倒序更新，无环时零数组分配）
+        // 正序双指针原地压缩更新点击扩散环，保持旧->新渲染层级顺序且零堆分配
         hitRings.removeAll(keepingCapacity: true)
         if !hitRingWorld.isEmpty {
             let invEff = 1.0 / max(effScale, 0.2)
-            var idx = hitRingWorld.count - 1
-            while idx >= 0 {
-                let nextAge = hitRingWorld[idx].age + dtF
-                if nextAge >= 0.5 {
-                    hitRingWorld.remove(at: idx)
-                } else {
-                    hitRingWorld[idx].age = nextAge
-                    let pos = hitRingWorld[idx].pos
+            var writeIdx = 0
+            for readIdx in 0..<hitRingWorld.count {
+                let nextAge = hitRingWorld[readIdx].age + animDtF
+                if nextAge < 0.5 {
+                    let pos = hitRingWorld[readIdx].pos
+                    hitRingWorld[writeIdx] = (pos: pos, age: nextAge)
+                    writeIdx += 1
                     let dxL = Float(pos.x - catPos.x) * invEff
                     let dyL = Float(catPos.y - pos.y) * invEff
                     hitRings.append(HitRingEffect(localPos: V2(dxL, dyL), progress: nextAge / 0.5, radiusScale: 1.0))
                 }
-                idx -= 1
+            }
+            if writeIdx < hitRingWorld.count {
+                hitRingWorld.removeSubrange(writeIdx..<hitRingWorld.count)
             }
         }
     }

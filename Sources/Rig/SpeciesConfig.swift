@@ -81,8 +81,6 @@ struct CatBodyRadii {
 /// 猫物种描述
 struct CatSpecies {
     let id = "cat"
-    let bubbleWord = "MEOW"
-    let baseScale: Float = 1.0
     let headScale: Float = 0.8
     let headPull: Float = 0.85
     let earMelt: Float = 2.0
@@ -96,7 +94,6 @@ struct CatSpecies {
 enum GlobalPalette {
     static let ink = CatMath.colorFromHex("#050505")
     static let sticker = CatMath.colorFromHex("#F6F6F3")
-    static let rim = CatMath.colorFromHex("#414141")
     static let amber = CatMath.colorFromHex("#EAB73C")
     static let grey = CatMath.colorFromHex("#8D8D8D")
     static let white = CatMath.colorFromHex("#FFFFFF")

@@ -103,7 +103,7 @@
 ## 多显示器、原生光标与隐私设计
 
 - **多显示器与异构 DPI 无缝切换**：
-  - 按在线显示器预热独立紧致 `CatPanel` 槽位（`fallbackPanel` 按需懒加载），非活跃屏窗口透明且零渲染，切屏同帧完成交接，消除重影与残影；
+  - 按需懒创建当前活跃屏的紧致 `CatPanel` 槽位（不预热副屏），非活跃副屏闲置 `10s` 或进入暂停/全屏/锁屏后彻底销毁释放 IOSurface；
   - 针对异构 DPI 共享接缝自动钳制窗口边界，并由着色器 `viewScale` 精确反向补偿偏移，猫脚底世界坐标零脱离；
   - 切换显示器后 `60ms` 异步防抖重绑 `CADisplayLink`，适配不同屏幕的刷新率（最高 `120Hz` ProMotion）与缩放比例。
 - **原生光标智能隐藏与语义回显**：
@@ -123,13 +123,13 @@
 
 | 指标 | 实测值 | 机制说明 |
 | :--- | :--- | :--- |
-| 应用二进制体积 | `1.7 MB`（Universal `arm64 + x86_64`） | 离线预编译 `default.metallib` 仅 `48 KB`；单架构 `arm64` 约 `838 KB` |
-| 常驻物理内存（Footprint） | **`31.3 MB`**（峰值 `32.3 MB`） | 桌面双缓冲 `260×260 pt` 紧致浮窗，停帧/暂停缩回 `1×1` 释放 IOSurface 并收缩顶点峰值缓冲 |
-| 桌面活跃 CPU | **`1.5%`** | 120Hz 全热路径脏检查，消除静止期无谓 `setFrameOrigin`、`alphaValue`、`syncLoops` 与 `NSScreen.screens` 调用 |
-| GPU Compute 管线 | **`5 Pass`** | `160×160` 距离场 + `threadgroup` `18×18` 共享内存合并 `3×3` 平滑卷积 + 整猫与阴影 AABB 双重早退 |
-| 睡眠 / 锁屏 / 全屏能耗 | **`8 Hz / 0 Hz`** | 深度睡眠降至 `8Hz`；锁屏与全屏应用自动停帧并暂停输入轮询；`allowsNextDrawableTimeout = false` 防主线程卡顿 |
-| 音频内存与后台唤醒 | 空闲 **`0 Hz` 挂起** | `22.05kHz` 单声道懒加载 + 3 节点拓扑；空闲 `1.5s` `pause()`、`10s` `stop()` 回收大缓冲并挂起定时器 |
-| 自动化回归测试 | **`28 / 28 PASS`** | 覆盖 16 动作、14 音频、多线程并发、0Hz 挂起、离屏双线程零竞态、异构 DPI 接缝与追回加速曲线 |
+| 应用二进制体积 | **`2.3 MB`**（Universal `arm64 + x86_64`） | 离线预编译 `default.metallib` 仅 `62 KB`；纯 Swift + AppKit，零重型框架 |
+| 常驻物理内存（Footprint） | 运行态稳态 **`29 MB`**（`IOAccelerator 3.7 MB`、`IOSurface 2.3 MB`）；暂停态 **`17 MB`** | 桌面双缓冲 `260×260 pt` 按需浮窗，暂停/全屏/锁屏及闲置 10s 副屏彻底销毁释放 IOSurface；暂停态 `0.0% CPU`、`0 leaks` |
+| 桌面静置 / 深睡 CPU | 深睡 `5Hz` 稳态 **`0.6%`**；暂停态 **`0.0%`** | `3s sample` 业务热点全项趋零、`±14pt` 窗口滞回死区、活跃期关闭全局 `.mouseMoved` 监听 |
+| GPU Compute 管线 | **`3 Pass`** | `160×160` 预处理支撑表 + 距离场 + `16×16` 线程组融合平滑卷积（紧致 AABB Quad） |
+| 睡眠 / 锁屏 / 全屏能耗 | **`5 Hz / 0 Hz`** | 深度睡眠降至 `5Hz`（带 `0.3s` 降档滞回）；锁屏与全屏应用彻底停帧并摘除监听；`allowsNextDrawableTimeout = true` 防主线程无限等待 |
+| 音频内存与后台唤醒 | 空闲 **`0 Hz` 挂起 + `60s` teardown** | `22.05kHz` 单声道直连 `mainMixerNode` 懒加载；空闲 `1.5s` `pause()`、`10s` `stop()`、`60s` 彻底释放引擎（禁用/`stopAll` 立即 teardown） |
+| 自动化回归测试 | **`56 / 56 PASS`** | 覆盖 16 动作、14 音频、并发锁压测、`WindowStateProbe`、`SystemVolumeWatcher`、`CatRenderer` 回收、微抖/5Hz `animDt` 与试听令牌 |
 
 > 注：打开设置面板后，macOS 27 系统 AppKit 控件框架会动态加载界面渲染组件缓存；关闭设置面板会立即停帧并释放预览显存与顶点缓冲。
 
@@ -162,7 +162,7 @@ SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE="my-profile" ./buil
 ### 自动化测试与离线导出
 
 ```zsh
-# 运行全部 28 项核心逻辑、并发安全、能耗与物理回归测试
+# 运行全部 56 项核心逻辑、并发安全、能耗与物理回归测试
 "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
 
 # 导出 8 方向双猫轮廓与条纹视觉验收图（1920×480）
@@ -184,41 +184,50 @@ cat-cursor/
 │   ├── Info.plist                          # Bundle 元信息（LSUIElement=true, min macOS 14.0）
 │   └── Sounds/                             # 14 段 .m4a 音效与循环区间 manifest.json
 ├── Shaders/
-│   ├── CatSDF.metal                        # 5-Pass Compute SDF、AABB 早退、3×3 共享内存卷积与合成
+│   ├── CatSharedTypes.h                    # Swift/Metal 共享结构体唯一定义
+│   ├── CatSDF.metal                        # 3-Compute-Pass SDF 融合卷积与合成
 │   └── CatVectorFX.metal                   # 条纹裁剪、五官与前景/后景矢量特效着色器
 ├── Sources/
 │   ├── App/
 │   │   ├── main.swift                      # 极简启动与 CLI 诊断入口
-│   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与依赖注入
-│   │   ├── Preferences.swift               # os_unfair_lock 线程安全偏好存储与音频快照
-│   │   ├── DiagnosticsRunner.swift         # 离线导图与 28 项自动化回归测试
+│   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与防双开
+│   │   ├── CatAvatarRenderer.swift         # 无状态离屏头像渲染辅助
+│   │   ├── Preferences.swift               # OSAllocatedUnfairLock 偏好存储与防抖落盘接口
+│   │   ├── DiagnosticsRunner.swift         # 离线导图与 56 项自动化回归测试
 │   │   └── Settings/
-│   │       ├── SettingsWindowController.swift  # 4 Tab 卡片式设置面板与遮挡 0Hz 停帧调度
-│   │       ├── CatPreviewView.swift            # 独立 1 槽 Metal 预览画布与 30s 动作轮播器
-│   │       └── SettingsUIKit.swift             # 动态深浅色主题色表、滚轮滑块与卡片控件工厂
+│   │       ├── SettingsWindowController.swift      # 4 Tab 卡片式设置面板、按 Tab 懒加载与试听令牌
+│   │       ├── SettingsWindowController+Tabs.swift # 各标签页视图构造扩展
+│   │       ├── CatPreviewView.swift                # 独立 1 槽 Metal 预览画布与 30s 动作轮播器
+│   │       └── SettingsUIKit.swift                 # 动态深浅色主题色表、滚轮滑块与卡片控件工厂
 │   ├── Audio/
-│   │   └── SoundEngine.swift               # 22.05kHz 单声道懒加载引擎与 0Hz 空闲挂起定时器
+│   │   ├── SoundEngine.swift               # 22.05kHz 单声道懒加载引擎与三段式休眠/teardown
+│   │   └── SystemVolumeWatcher.swift       # CoreAudio C 函数指针监听器（异步启停零泄漏）
 │   ├── Common/
-│   │   └── MathTypes.swift                 # 向量/投影数学工具与 Swift/Metal 对齐结构体
+│   │   ├── MathTypes.swift                 # 向量/投影数学工具与 Swift/Metal 对齐结构体
+│   │   └── SharedTypes.swift               # 层级常量、音频快照、特效结构、单位圆 LUT 与弱代理
 │   ├── Overlay/
-│   │   ├── CatPanel.swift                  # 紧致透明金属画布浮窗与显存释放
-│   │   ├── OverlayCoordinator.swift        # 多屏槽位预热、60ms 防抖 DisplayLink 与帧调度
+│   │   ├── OverlayWindowLevel.swift        # 层级模块占位说明（常量见 Common/SharedTypes.swift）
+│   │   ├── OverlayPanelBase.swift          # 无边框穿透透明浮窗基类
+│   │   ├── CatPanel.swift                  # 紧致透明金属画布浮窗
+│   │   ├── YarnPanel.swift                 # 按需创建的毛线球浮窗与深度排序
+│   │   ├── ScreenPanelManager.swift        # 多屏元数据缓存与按需懒建/10s 闲置销毁
+│   │   ├── WindowStateProbe.swift          # 零桥接 WindowServer 探针（Int32 层级与刘海屏兼容）
 │   │   ├── PointerOverlay.swift            # 原生光标智能隐藏退避与语义光标回显窗
-│   │   └── YarnPanel.swift                 # 按需创建的毛线球浮窗与深度排序
+│   │   └── OverlayCoordinator.swift        # 多屏调度、±14pt 死区、0.3s 滞回与 5Hz 深睡
 │   ├── Physics/
 │   │   ├── Follower.swift                  # 16 动作状态机、摇晃识别、拍爪叠加层与渐进加速追回
-│   │   ├── InputMonitor.swift              # 零权限输入监听、eventNumber 去重与后台低频轮询
+│   │   ├── InputMonitor.swift              # 零权限按需输入监听与全屏暂停摘除
 │   │   └── YarnPhysics.swift               # 毛线球重力、弹性碰撞与 15 节拖尾物理
 │   ├── Renderer/
 │   │   ├── MetalContext.swift              # Metal 设备与 Compute/Render 管线加载
-│   │   ├── CatRenderer.swift               # 实例化双缓冲渲染器与线程安全离屏导出
+│   │   ├── CatRenderer.swift               # 实例化双缓冲渲染器、.empty 退页与静态离屏导出
 │   │   └── VectorFXBuilder.swift           # 星星、Z z、爱心、呼噜波纹、拍击线与 MEOW! 气泡构建
 │   └── Rig/
 │       ├── SpeciesConfig.swift             # 黑猫 / 橘猫配色与骨骼维度配置
 │       ├── Pose.swift                      # 骨骼姿态数据结构与插值
-│       ├── Clips.swift                     # 全部 16 个动作关键帧曲线采样
-│       ├── SkeletonSolver.swift            # 3D 骨骼 IK、尾巴递推、椭球投影与包围盒计算
-│       ├── SkeletonSolver+Stripes.swift    # 橘猫虎斑条纹丝带（热路径复用缓冲零堆分配）
+│       ├── Clips.swift                     # 16 个动作关键帧（扁平连续存储）与精确 legCycle
+│       ├── SkeletonSolver.swift            # 3D 骨骼 IK、尾巴递推、椭球投影与特征值阴影
+│       ├── SkeletonSolver+Stripes.swift    # 橘猫虎斑条纹丝带
 │       └── SkeletonSolver+Face.swift       # 颅骨投影五官、加载圈与矢量三角化
 └── docs/
     ├── ARCHITECTURE.md                     # 架构设计文档
@@ -230,18 +239,18 @@ cat-cursor/
 
 ## 技术架构要点
 
-1. **5-Pass Metal Compute + 矢量混合管线**：
-   - CPU 解算每帧 ≤ 150 个 3D 椭球及 2D 投影包围盒，写入共享环形 `MTLBuffer`；
-   - GPU Compute 依次执行 `sdf_build_parts` → `sdf_blur_3x3` ×2 → `sdf_merge_tail` → `sdf_blur_3x3`，最终平滑距离场写入 `texA`；
+1. **3-Compute-Pass Metal SDF + 矢量混合管线**：
+   - CPU 解算每帧 ≤ 150 个 3D 椭球与 ≤ 200 条线段包围盒，写入共享环形 `MTLBuffer`；
+   - GPU Compute 依次执行 `sdf_precompute_supports` → `sdf_build_parts` → `sdf_postprocess_fused`（`16×16` 线程组融合卷积与虚拟边界映射），最终距离场写入 `texOut`（`rg16Float`）与 `texRim`（`r8Unorm`）；
    - Render Pass 在同一命令缓冲区内按顺序合成：地面投影与外晕 → 后景特效 → 白边贴纸与毛色本体 → 裁剪后的橘猫条纹 → 眼睛/口腔/加载圈 → 内轮廓分界描边 → 前景特效。
 2. **线程安全与渲染实例隔离**：
-   - `Preferences` 全属性由 `os_unfair_lock` 保护，后台音频队列仅消费不可变快照与私有副本；
-   - 桌面 `CatRenderer.shared`（双缓冲）与设置预览画布（独立 1 槽实例）彻底隔离 `semaphore`，避免彼此抢锁掉帧；
-   - 离屏 `renderToCGImage`（菜单栏图标 / 关于页 / 导出验收图）使用一次性局部临时纹理与缓冲，杜绝与在飞桌面帧竞态。
-3. **全方位防卡顿保护**：
-   - 所有 `CAMetalLayer` 关闭 `allowsNextDrawableTimeout`，本机 GPU 满载时优雅跳帧而不阻塞主线程；
-   - 后台 `CGWindowListCopyWindowInfo` 降频至 `0.75s` 且未开启全屏暂停时提前中止遍历，降低 WindowServer 锁竞争；
-   - 锁屏时同步停止输入轮询并释放画布显存，本地事件监听自动过滤设置面板等普通窗口点击避免误触发拍爪。
+   - 全仓并发状态统一由 `OSAllocatedUnfairLock` 保护，后台音频队列仅消费不可变 `AudioSettingsSnapshot`；
+   - 桌面 `CatRenderer.shared`（双缓冲）与设置预览画布（独立 1 槽实例）彻底隔离；
+   - 离屏 `CatRenderer.renderToCGImage` 为纯静态无状态方法，使用局部临时纹理与缓冲并在完成后标 `.empty`，绝不提前激活 `CatRenderer.shared`。
+3. **全方位防卡顿与低能耗保护**：
+   - 所有 `CAMetalLayer` 开启 `allowsNextDrawableTimeout = true`（超时返回 `nil`，GPU 满载时优雅跳帧而不阻塞主线程）；
+   - 后台 `CGWindowListCopyWindowInfo` 采用 `Int32` + `.sInt32Type` 准确解析窗口层级，并在闲置期降频或跳过无谓查询；
+   - `InputMonitor` 拆分按需 `.mouseMoved` 监听并在全屏暂停态摘除全部监听；锁屏/息屏/全屏彻底销毁 `CatPanel` 释放 IOSurface。
 
 ---
 

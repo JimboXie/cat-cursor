@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// 零桥接 WindowServer 探针：检测系统菜单展开与前台全屏应用（兼容刘海屏 <= 44pt 高度差）
+/// 零桥接 WindowServer 探针：检测系统菜单展开与前台全屏应用（修复 32/64 位宽度错配，兼容刘海屏 <= 44pt）
 struct WindowProbeResult {
     var menuOpen: Bool
     var fullscreenActive: Bool
@@ -11,10 +11,8 @@ enum WindowStateProbe {
     static let ignoredFullscreenOwners: Set<String> = [
         "Window Server", "Dock", "Finder", "Wallpaper", "Control Center"
     ]
-    /// 刘海屏全屏菜单栏避让高度容差（macOS 常见刘海区 32~38pt，放宽至 44pt）
     static let notchHeightTolerance: CGFloat = 44.0
 
-    /// 判断窗口矩形是否构成某块屏幕上的全屏应用（宽偏差 <= 2pt，高差 0~44pt）
     static func isFullscreenRect(_ rect: CGRect, matching screenSizes: [CGSize]) -> Bool {
         guard !screenSizes.isEmpty else { return false }
         return screenSizes.contains { sz in
@@ -25,7 +23,57 @@ enum WindowStateProbe {
         }
     }
 
-    /// 执行一次零桥接 `CFArray` 窗口遍历（必须在后台 utility 队列调用）
+    /// 解析单个窗口 CFDictionary（严格使用 Int32 + `.sInt32Type` 读取 C int 类型的 `kCGWindowLayer`）
+    static func parseWindowDict(
+        _ dict: CFDictionary,
+        myPID: pid_t,
+        screenSizes: [CGSize],
+        checkFullscreen: Bool
+    ) -> (isMenu: Bool, isFullscreen: Bool) {
+        let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
+        let keyOwnerPID = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+        let keyAlpha = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
+        let keyOwnerName = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
+        let keyBounds = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+
+        // 修复 P0：64 位 macOS 上必须用 Int32 + .sInt32Type，否则高 32 位残留 0xFFFFFFFF 导致恒假
+        var layerNum: Int32 = -1
+        if let lPtr = CFDictionaryGetValue(dict, keyLayer) {
+            let num = Unmanaged<CFNumber>.fromOpaque(lPtr).takeUnretainedValue()
+            CFNumberGetValue(num, .sInt32Type, &layerNum)
+        }
+        if layerNum == 101 {
+            return (true, false)
+        }
+        guard checkFullscreen && layerNum == 0 && !screenSizes.isEmpty else {
+            return (false, false)
+        }
+        if let pPtr = CFDictionaryGetValue(dict, keyOwnerPID) {
+            var pid: pid_t = 0
+            let num = Unmanaged<CFNumber>.fromOpaque(pPtr).takeUnretainedValue()
+            CFNumberGetValue(num, .sInt32Type, &pid)
+            if pid == myPID { return (false, false) }
+        }
+        if let aPtr = CFDictionaryGetValue(dict, keyAlpha) {
+            var alpha: Double = 1.0
+            let num = Unmanaged<CFNumber>.fromOpaque(aPtr).takeUnretainedValue()
+            CFNumberGetValue(num, .doubleType, &alpha)
+            if alpha <= 0.9 { return (false, false) }
+        }
+        if let nPtr = CFDictionaryGetValue(dict, keyOwnerName) {
+            let owner = Unmanaged<CFString>.fromOpaque(nPtr).takeUnretainedValue() as String
+            if ignoredFullscreenOwners.contains(owner) { return (false, false) }
+        }
+        if let bPtr = CFDictionaryGetValue(dict, keyBounds) {
+            let bDict = Unmanaged<CFDictionary>.fromOpaque(bPtr).takeUnretainedValue()
+            if let rect = CGRect(dictionaryRepresentation: bDict),
+               isFullscreenRect(rect, matching: screenSizes) {
+                return (false, true)
+            }
+        }
+        return (false, false)
+    }
+
     static func probe(myPID: pid_t, screenSizes: [CGSize], checkFullscreen: Bool) -> WindowProbeResult {
         var isMenu = false
         var isFullscreen = false
@@ -33,46 +81,16 @@ enum WindowStateProbe {
             return WindowProbeResult(menuOpen: false, fullscreenActive: false)
         }
         let count = CFArrayGetCount(rawList)
-        let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
-        let keyOwnerPID = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
-        let keyAlpha = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
-        let keyOwnerName = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
-        let keyBounds = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
-
         for idx in 0..<count {
             guard let ptr = CFArrayGetValueAtIndex(rawList, idx) else { continue }
-            let dict = unsafeBitCast(ptr, to: CFDictionary.self)
-            var layerNum: Int = -1
-            if let lPtr = CFDictionaryGetValue(dict, keyLayer) {
-                CFNumberGetValue(unsafeBitCast(lPtr, to: CFNumber.self), .intType, &layerNum)
-            }
-            if layerNum == 101 {
+            let dict = Unmanaged<CFDictionary>.fromOpaque(ptr).takeUnretainedValue()
+            let r = parseWindowDict(dict, myPID: myPID, screenSizes: screenSizes, checkFullscreen: checkFullscreen && !isFullscreen)
+            if r.isMenu {
                 isMenu = true
                 if !checkFullscreen { break }
-                continue
             }
-            if checkFullscreen && !isFullscreen && layerNum == 0 && !screenSizes.isEmpty {
-                if let pPtr = CFDictionaryGetValue(dict, keyOwnerPID) {
-                    var pid: pid_t = 0
-                    CFNumberGetValue(unsafeBitCast(pPtr, to: CFNumber.self), .sInt32Type, &pid)
-                    if pid == myPID { continue }
-                }
-                if let aPtr = CFDictionaryGetValue(dict, keyAlpha) {
-                    var alpha: Double = 1.0
-                    CFNumberGetValue(unsafeBitCast(aPtr, to: CFNumber.self), .doubleType, &alpha)
-                    if alpha <= 0.9 { continue }
-                }
-                if let nPtr = CFDictionaryGetValue(dict, keyOwnerName) {
-                    let owner = unsafeBitCast(nPtr, to: CFString.self) as String
-                    if ignoredFullscreenOwners.contains(owner) { continue }
-                }
-                if let bPtr = CFDictionaryGetValue(dict, keyBounds) {
-                    let bDict = unsafeBitCast(bPtr, to: CFDictionary.self)
-                    if let rect = CGRect(dictionaryRepresentation: bDict),
-                       isFullscreenRect(rect, matching: screenSizes) {
-                        isFullscreen = true
-                    }
-                }
+            if r.isFullscreen {
+                isFullscreen = true
             }
         }
         return WindowProbeResult(menuOpen: isMenu, fullscreenActive: isFullscreen)

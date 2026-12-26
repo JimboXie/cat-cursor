@@ -227,36 +227,38 @@ kernel void sdf_postprocess_fused(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. 第 1 次 3×3 卷积（22×22 -> 20×20）
+    // 2. 第 1 次 3×3 卷积（22×22 -> 20×20，对虚拟边界坐标 clamp 映射确保与多 Pass 边界 100% 数学等价）
     for (int ty = ly; ty < 20; ty += 16) {
+        int ay = clamp(baseY - 2 + ty, 0, h - 1) - (baseY - 3);
         for (int tx = lx; tx < 20; tx += 16) {
-            float rTop = tileA[ty    ][tx] + 2.0f * tileA[ty    ][tx + 1] + tileA[ty    ][tx + 2];
-            float rMid = tileA[ty + 1][tx] + 2.0f * tileA[ty + 1][tx + 1] + tileA[ty + 1][tx + 2];
-            float rBot = tileA[ty + 2][tx] + 2.0f * tileA[ty + 2][tx + 1] + tileA[ty + 2][tx + 2];
+            int ax = clamp(baseX - 2 + tx, 0, w - 1) - (baseX - 3);
+            float rTop = tileA[ay - 1][ax - 1] + 2.0f * tileA[ay - 1][ax] + tileA[ay - 1][ax + 1];
+            float rMid = tileA[ay    ][ax - 1] + 2.0f * tileA[ay    ][ax] + tileA[ay    ][ax + 1];
+            float rBot = tileA[ay + 1][ax - 1] + 2.0f * tileA[ay + 1][ax] + tileA[ay + 1][ax + 1];
             tileB[ty][tx] = (rTop + 2.0f * rMid + rBot) * 0.0625f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. 第 2 次 3×3 卷积 + 耳尖锐利度恢复 + 尾巴平滑并集（20×20 -> 18×18）
+    // 3. 第 2 次 3×3 卷积 + 耳尖锐利度恢复 + 尾巴平滑并集（20×20 -> 18×18，单次读取 rg 通道）
     for (int ty = ly; ty < 18; ty += 16) {
         int cgY = clamp(baseY - 1 + ty, 0, h - 1);
+        int by = cgY - (baseY - 2);
         for (int tx = lx; tx < 18; tx += 16) {
             int cgX = clamp(baseX - 1 + tx, 0, w - 1);
-            float rTop = tileB[ty    ][tx] + 2.0f * tileB[ty    ][tx + 1] + tileB[ty    ][tx + 2];
-            float rMid = tileB[ty + 1][tx] + 2.0f * tileB[ty + 1][tx + 1] + tileB[ty + 1][tx + 2];
-            float rBot = tileB[ty + 2][tx] + 2.0f * tileB[ty + 2][tx + 1] + tileB[ty + 2][tx + 2];
+            int bx = cgX - (baseX - 2);
+            float rTop = tileB[by - 1][bx - 1] + 2.0f * tileB[by - 1][bx] + tileB[by - 1][bx + 1];
+            float rMid = tileB[by    ][bx - 1] + 2.0f * tileB[by    ][bx] + tileB[by    ][bx + 1];
+            float rBot = tileB[by + 1][bx - 1] + 2.0f * tileB[by + 1][bx] + tileB[by + 1][bx + 1];
             float rVal = (rTop + 2.0f * rMid + rBot) * 0.0625f;
 
-            // tileA[ty + 2][tx + 2] 与 (baseX - 1 + tx, baseY - 1 + ty) 精确对齐
-            float origR = tileA[ty + 2][tx + 2];
-            float tailVal = inTex.read(uint2(cgX, cgY)).g;
+            float2 rg = inTex.read(uint2(cgX, cgY)).rg;
             float2 p = u.gridBounds.xy + (float2(cgX, cgY) + 0.5f) * u.gridBounds.z;
             float dTip = min(length(p - u.earTips.xy), length(p - u.earTips.zw));
             if (dTip < 12.0f) {
-                rVal = mix(origR, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
+                rVal = mix(rg.r, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
             }
-            tileC[ty][tx] = sminPoly(rVal, tailVal, 5.0f);
+            tileC[ty][tx] = sminPoly(rVal, rg.g, 5.0f);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -16,7 +16,7 @@ enum CatAvatarRenderer {
                 viewScale: viewScale,
                 out: frame
             )
-            return CatRenderer.shared.renderToCGImage(
+            return CatRenderer.renderToCGImage(
                 frame,
                 pixelSize: pixelSize,
                 background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)

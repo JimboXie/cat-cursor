@@ -1,181 +1,114 @@
 #!/usr/bin/env python3
-"""从 https://cat-cursor-xi.vercel.app/app.js 提取内联 Base64 MP3 音频并转码为精简 .m4a。
+"""Cat Cursor 本地音频校验与转码工具（使用 macOS 内置 /usr/bin/afconvert）。
 
 用法：
-    python3 Scripts/extract_assets.py                      # 提取首期 14 段猫与共用动作音频
-    python3 Scripts/extract_assets.py --all                # 提取并校验全部 43 段音频
-    python3 Scripts/extract_assets.py --source ./app.js    # 从本地文件读取 app.js
+    python3 Scripts/extract_assets.py --verify
+    python3 Scripts/extract_assets.py --input-dir ./raw_audio
 """
 
 import argparse
-import base64
 import json
-import os
-import re
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 
-DEFAULT_URL = "https://cat-cursor-xi.vercel.app/app.js"
-
-# 首期启用：8 段猫专属 + 6 段共用动作
 CORE_KEYS = [
     "meow1", "meow2", "meow3", "meow4", "mew1", "mew2", "purr", "sleep",
     "pat", "pats", "rub", "drop", "fall", "roll",
 ]
 
-# 预留扩展：犬类 14 + 仓鼠 8 + 兔子 7
-RESERVED_KEYS = [
-    "bark1", "bark2", "bark3", "bark4", "boof1", "boof2", "pant", "dogsleep",
-    "arf1", "arf2", "arf3", "ruff1", "ruff2", "ruff3",
-    "squeak1", "squeak2", "squeak3", "squeak4", "peep1", "peep2", "nibble", "hamsleep",
-    "thump1", "thump2", "thump3", "thumplow1", "thumplow2", "munch", "rabbitsleep",
-]
+DEFAULT_LOOPS = {
+    "purr": [0.1, 8.03263],
+    "sleep": [0.1, 5.37363],
+    "roll": [0.1, 0.46],
+}
 
 
-def load_source(source: str) -> str:
-    if source.startswith("http://") or source.startswith("https://"):
-        req = urllib.request.Request(source, headers={"User-Agent": "CatCursorAssetExtractor/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.read().decode("utf-8")
-    return Path(source).read_text(encoding="utf-8")
-
-
-def extract_braced_block(text: str, start_brace_index: int) -> tuple[str, int]:
-    depth = 0
-    in_str = None
-    escaped = False
-    for i in range(start_brace_index, len(text)):
-        ch = text[i]
-        if in_str is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_str:
-                in_str = None
-        else:
-            if ch in ('"', "'"):
-                in_str = ch
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return text[start_brace_index:i + 1], i + 1
-    raise ValueError("未能找到匹配的闭合大括号 }")
-
-
-def parse_jv_and_loops(js_text: str) -> tuple[dict[str, str], dict[str, list[float]]]:
-    m = re.search(r"const\s+JV\s*=\s*\{", js_text)
-    if not m:
-        raise RuntimeError("在 app.js 中未找到 `const JV={` 定义")
-    brace_start = js_text.index("{", m.start())
-    jv_block, jv_end = extract_braced_block(js_text, brace_start)
-
-    audio_map: dict[str, str] = {}
-    for pair in re.finditer(r'([A-Za-z0-9_]+)\s*:\s*"([^"]+)"', jv_block):
-        audio_map[pair.group(1)] = pair.group(2)
-
-    loops_map: dict[str, list[float]] = {}
-    lm = re.search(r"JV\.loops\s*=\s*\{", js_text[jv_end:])
-    if lm:
-        lstart = jv_end + lm.end() - 1
-        loops_block, _ = extract_braced_block(js_text, lstart)
-        for lp in re.finditer(r'([A-Za-z0-9_]+)\s*:\s*\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]', loops_block):
-            start_s = float(lp.group(2))
-            dur_s = float(lp.group(3))
-            loops_map[lp.group(1)] = [start_s, dur_s]
-
-    return audio_map, loops_map
-
-
-def convert_mp3_to_m4a(mp3_path: Path, m4a_path: Path) -> None:
+def convert_to_m4a(src_path: Path, m4a_path: Path) -> None:
     cmd = [
         "/usr/bin/afconvert",
         "-f", "m4af",
         "-d", "aac",
         "-b", "64000",
-        str(mp3_path),
+        str(src_path),
         str(m4a_path),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0 or not m4a_path.exists() or m4a_path.stat().st_size == 0:
-        raise RuntimeError(f"afconvert 转码失败 ({mp3_path.name}): {proc.stderr.strip()}")
+        raise RuntimeError(f"afconvert 转码失败 ({src_path.name}): {proc.stderr.strip()}")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="提取并转码 Cat Cursor 音频资源")
-    parser.add_argument("--source", default=DEFAULT_URL, help="app.js URL 或本地路径")
-    parser.add_argument("--all", action="store_true", help="提取全部 43 段音频（默认仅提取首期 14 段）")
-    args = parser.parse_args()
-
-    repo_root = Path(__file__).resolve().parent.parent
-    sounds_dir = repo_root / "Resources" / "Sounds"
-    raw_dir = sounds_dir / ".raw"
-    sounds_dir.mkdir(parents=True, exist_ok=True)
-    raw_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"正在读取来源: {args.source}")
-    js_text = load_source(args.source)
-    audio_map, loops_map = parse_jv_and_loops(js_text)
-    print(f"解析到 JV 音频 {len(audio_map)} 段，loops 配置 {len(loops_map)} 条")
-
-    targets = CORE_KEYS + (RESERVED_KEYS if args.all else [])
-    missing = [k for k in targets if k not in audio_map]
+def verify_existing(sounds_dir: Path) -> int:
+    manifest_path = sounds_dir / "manifest.json"
+    if not manifest_path.exists():
+        print(f"错误: 缺少清单文件 {manifest_path}", file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sounds = manifest.get("sounds", {})
+    missing = []
+    total_bytes = 0
+    for key in CORE_KEYS:
+        entry = sounds.get(key)
+        f_name = entry.get("file") if isinstance(entry, dict) else f"{key}.m4a"
+        path = sounds_dir / f_name
+        if not path.exists() or path.stat().st_size == 0:
+            missing.append(f_name)
+        else:
+            total_bytes += path.stat().st_size
     if missing:
-        raise RuntimeError(f"来源中缺少音频 key: {missing}")
+        print(f"错误: 缺少或损坏音频文件: {missing}", file=sys.stderr)
+        return 1
+    print(f"校验通过：{len(CORE_KEYS)} 段 .m4a 完整，总大小 {total_bytes:,} 字节")
+    return 0
 
-    total_mp3 = 0
-    total_m4a = 0
+
+def transcode_directory(input_dir: Path, sounds_dir: Path) -> int:
+    sounds_dir.mkdir(parents=True, exist_ok=True)
     manifest_entries: dict[str, dict] = {}
-
-    for key in targets:
-        raw_bytes = base64.b64decode(audio_map[key])
-        mp3_path = raw_dir / f"{key}.mp3"
+    total_m4a = 0
+    for key in CORE_KEYS:
+        candidates = [input_dir / f"{key}{ext}" for ext in (".wav", ".mp3", ".aiff", ".m4a")]
+        src = next((p for p in candidates if p.exists()), None)
+        if src is None:
+            raise RuntimeError(f"输入目录中未找到 {key} 对应的音频文件")
         m4a_path = sounds_dir / f"{key}.m4a"
-        mp3_path.write_bytes(raw_bytes)
-        convert_mp3_to_m4a(mp3_path, m4a_path)
-
-        mp3_size = len(raw_bytes)
-        m4a_size = m4a_path.stat().st_size
-        total_mp3 += mp3_size
-        total_m4a += m4a_size
-
-        loop_info = loops_map.get(key)
-        entry: dict = {
-            "file": f"{key}.m4a",
-            "sourceMp3Bytes": mp3_size,
-            "m4aBytes": m4a_size,
-        }
-        if loop_info is not None:
-            entry["loopStart"] = loop_info[0]
-            entry["loopDuration"] = loop_info[1]
-            entry["loopEnd"] = round(loop_info[0] + loop_info[1], 5)
+        if src.resolve() != m4a_path.resolve():
+            convert_to_m4a(src, m4a_path)
+        size = m4a_path.stat().st_size
+        total_m4a += size
+        entry: dict = {"file": f"{key}.m4a", "m4aBytes": size}
+        if key in DEFAULT_LOOPS:
+            start_s, dur_s = DEFAULT_LOOPS[key]
+            entry["loopStart"] = start_s
+            entry["loopDuration"] = dur_s
+            entry["loopEnd"] = round(start_s + dur_s, 5)
         manifest_entries[key] = entry
-
-        loop_desc = f" loop=[{loop_info[0]:.2f}, +{loop_info[1]:.5f}s]" if loop_info else ""
-        print(f"  {key:12s}  mp3={mp3_size:6d} B -> m4a={m4a_size:6d} B{loop_desc}")
+        print(f"  {key:10s} <- {src.name:14s} -> m4a={size:6d} B")
 
     manifest = {
-        "source": args.source,
         "format": "m4a (aac 64kbps)",
-        "scope": "all" if args.all else "core-cat",
-        "playbackRates": {
-            "black": 1.06,
-            "orange": 0.88,
-            "default": 1.0,
-        },
+        "scope": "core-cat",
+        "playbackRates": {"black": 1.06, "orange": 0.88, "default": 1.0},
         "sounds": manifest_entries,
     }
     manifest_path = sounds_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    ratio = (total_m4a / total_mp3 * 100.0) if total_mp3 else 0.0
-    print(f"\n完成：{len(targets)} 段音频，MP3 合计 {total_mp3:,} B -> M4A 合计 {total_m4a:,} B ({ratio:.1f}%)")
-    print(f"元数据已写入: {manifest_path}")
+    print(f"\n完成：{len(CORE_KEYS)} 段音频，合计 {total_m4a:,} B -> {manifest_path}")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Cat Cursor 本地音频校验与转码工具")
+    parser.add_argument("--input-dir", help="包含源音频文件的本地目录")
+    parser.add_argument("--verify", action="store_true", help="校验 Resources/Sounds 下现有资源完整性")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sounds_dir = repo_root / "Resources" / "Sounds"
+
+    if args.input_dir:
+        return transcode_directory(Path(args.input_dir), sounds_dir)
+    return verify_existing(sounds_dir)
 
 
 if __name__ == "__main__":

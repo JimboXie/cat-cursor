@@ -1,14 +1,18 @@
 import AppKit
 import ServiceManagement
 
-/// 纯 AppKit 卡片式设置面板（预览与关于头像按 Tab 懒创建、离页/关窗销毁释放 ~1 MB，滑块防抖写 UserDefaults）
+/// 纯 AppKit 卡片式设置面板（预览与关于头像按 Tab 懒创建、离页/遮挡/关窗销毁释放，滑块仅改内存并防抖落盘）
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+    static let aboutAvatarSize: CGFloat = 88
+    static let aboutAvatarPixelSize: Int = 176
+
     var onClose: (() -> Void)?
     var onToggleEnabled: ((Bool) -> Void)?
     var onCoatChanged: (() -> Void)?
     var onScaleChanged: (() -> Void)?
     var onCursorHideChanged: (() -> Void)?
     var onPauseFullscreenChanged: (() -> Void)?
+    var onSoundEnabledChanged: ((Bool) -> Void)?
     var onThemeChanged: ((AppTheme) -> Void)?
 
     let preferences: Preferences
@@ -55,11 +59,27 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var volumePersistWork: DispatchWorkItem?
     private var pendingScaleValue: Float?
     private var pendingVolumeValue: Float?
+    // 递增试听会话令牌，防止旧试听延迟回调误复位新按钮状态
+    private var previewSessionToken: UInt64 = 0
 
     /// 供回归测试检查按 Tab 懒加载与关音效复位状态
     var isPreviewLoadedForTest: Bool { previewView != nil }
     var isAboutIconLoadedForTest: Bool { aboutIconView?.image != nil }
     var playingPreviewKindForTest: SoundPreviewKind? { playingPreviewKind }
+    var previewSessionTokenForTest: UInt64 { previewSessionToken }
+
+    func beginPreviewSessionForTest(_ kind: SoundPreviewKind) -> UInt64 {
+        previewSessionToken &+= 1
+        playingPreviewKind = kind
+        refreshPreviewButtons()
+        return previewSessionToken
+    }
+
+    func completePreviewSessionForTest(token: UInt64, kind: SoundPreviewKind) {
+        guard previewSessionToken == token, playingPreviewKind == kind else { return }
+        playingPreviewKind = nil
+        refreshPreviewButtons()
+    }
 
     init(
         preferences: Preferences = .shared,
@@ -103,13 +123,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scalePersistWork?.cancel()
         scalePersistWork = nil
         if let s = pendingScaleValue {
-            preferences.scale = s
+            preferences.setScale(s, persist: true)
             pendingScaleValue = nil
         }
         volumePersistWork?.cancel()
         volumePersistWork = nil
         if let v = pendingVolumeValue {
-            preferences.volume = v
+            preferences.setVolume(v, persist: true)
             pendingVolumeValue = nil
         }
     }
@@ -175,8 +195,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard let iv = aboutIconView else { return }
         if currentTab == 3 {
             if iv.image == nil,
-               let cg = CatAvatarRenderer.renderIcon(coat: preferences.coat, pixelSize: 176, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
-                iv.image = NSImage(cgImage: cg, size: NSSize(width: 88, height: 88))
+               let cg = CatAvatarRenderer.renderIcon(coat: preferences.coat, pixelSize: Self.aboutAvatarPixelSize, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
+                iv.image = NSImage(cgImage: cg, size: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize))
             }
         } else {
             iv.image = nil
@@ -198,7 +218,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             pv.coat = preferences.coat
             pv.start()
         } else {
-            previewView?.stop()
+            teardownPreviewView()
         }
     }
 
@@ -207,6 +227,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         removeWindowObservers()
         teardownPreviewView()
         aboutIconView?.image = nil
+        previewSessionToken &+= 1
         soundEngine.stopPreview()
         playingPreviewKind = nil
         onClose?()
@@ -289,6 +310,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         updatePreviewPlaybackState()
         updateAboutIconState()
         if index != 2 && playingPreviewKind != nil {
+            previewSessionToken &+= 1
             soundEngine.stopPreview()
             playingPreviewKind = nil
             refreshPreviewButtons()
@@ -339,15 +361,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func applyTheme(_ theme: AppTheme) {
         preferences.theme = theme
         themeControl?.setSelectedTheme(theme)
-        window?.appearance = theme.nsAppearance
         onThemeChanged?(theme)
-        // 仅触发一次外观刷新，避免 needsDisplay + updateLayer 双重重绘
-        rootSurfaceView?.updateLayer()
+        window?.appearance = theme.nsAppearance
+        rootSurfaceView?.needsDisplay = true
         handleAppearanceDidChange()
     }
 
     var rootBackgroundColorForTest: CGColor? {
-        rootSurfaceView?.updateLayer()
+        rootSurfaceView?.displayIfNeeded()
         return rootSurfaceView?.layer?.backgroundColor
     }
 
@@ -453,8 +474,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         orangeCard?.setSelected(coat == .orange)
         previewView?.coat = coat
         if currentTab == 3, let iv = aboutIconView,
-           let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: 176, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
-            iv.image = NSImage(cgImage: cg, size: NSSize(width: 88, height: 88))
+           let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: Self.aboutAvatarPixelSize, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
+            iv.image = NSImage(cgImage: cg, size: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize))
         }
         onCoatChanged?()
     }
@@ -464,13 +485,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let scale = Float(pct) / 100.0
         scaleValueLabel?.stringValue = "\(pct)%"
         pendingScaleValue = scale
-        preferences.scale = scale
+        preferences.setScale(scale, persist: false)
         onScaleChanged?()
-        // 滑块防抖 150ms 后覆盖写回确保最终落盘一致
+        // 滑块拖动期间仅更新内存，停止 150ms 后统一落盘 UserDefaults
         scalePersistWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let val = self.pendingScaleValue else { return }
-            self.preferences.scale = val
+            self.preferences.setScale(val, persist: true)
             self.pendingScaleValue = nil
         }
         scalePersistWork = work
@@ -483,7 +504,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         pendingScaleValue = nil
         scaleSlider?.doubleValue = 116
         scaleValueLabel?.stringValue = "116%"
-        preferences.scale = 1.16
+        preferences.setScale(1.16, persist: true)
         onScaleChanged?()
     }
 
@@ -492,12 +513,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         preferences.soundEnabled = enabled
         soundEngine.applyConfig(enabled: enabled, volume: preferences.volume)
         if !enabled {
+            previewSessionToken &+= 1
             soundEngine.stopPreview()
             playingPreviewKind = nil
             refreshPreviewButtons()
         } else {
             soundEngine.playMeow(loud: 0.4, coat: preferences.coat)
         }
+        onSoundEnabledChanged?(enabled)
     }
 
     /// 供回归测试模拟触发音效开关
@@ -509,6 +532,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func setPlayingPreviewForTest(_ kind: SoundPreviewKind?) {
+        previewSessionToken &+= 1
         playingPreviewKind = kind
         refreshPreviewButtons()
     }
@@ -517,12 +541,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let pct = Int(sender.doubleValue.rounded())
         let vol = Float(pct) / 100.0
         volumeValueLabel?.stringValue = "\(pct)%"
+        preferences.setVolume(vol, persist: false)
         soundEngine.applyConfig(enabled: preferences.soundEnabled, volume: vol)
         pendingVolumeValue = vol
         volumePersistWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let val = self.pendingVolumeValue else { return }
-            self.preferences.volume = val
+            self.preferences.setVolume(val, persist: true)
             self.pendingVolumeValue = nil
         }
         volumePersistWork = work
@@ -533,15 +558,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let kind = Self.kind(for: sender.tag)
         let isLoop = (kind == .purr || kind == .roll || kind == .sleep)
         if isLoop && playingPreviewKind == kind {
+            previewSessionToken &+= 1
             soundEngine.stopPreview()
             playingPreviewKind = nil
             refreshPreviewButtons()
             return
         }
+        previewSessionToken &+= 1
+        let token = previewSessionToken
         playingPreviewKind = kind
         refreshPreviewButtons()
         soundEngine.previewSound(kind, coat: preferences.coat) { [weak self] in
-            guard let self, self.playingPreviewKind == kind else { return }
+            guard let self, self.previewSessionToken == token, self.playingPreviewKind == kind else { return }
             self.playingPreviewKind = nil
             self.refreshPreviewButtons()
         }

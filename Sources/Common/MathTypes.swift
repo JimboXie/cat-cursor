@@ -91,11 +91,11 @@ enum CatMath {
 struct EllipsoidGPU {
     /// x=cx, y=cy, z=depth, w=worldY
     var centerDepthY: V4
-    /// x=m00(Bq), y=m01($q), z=m11(xq), w=radiusEst(wq)
+    /// x=m00, y=m01, z=m11, w=reserved
     var cov: V4
-    /// x=inv00(lV), y=inv01(RV), z=inv11(eV), w=dz2(_)
+    /// x=inv00, y=inv01, z=inv11, w=dz2
     var invCov: V4
-    /// x=gradX(MV), y=gradY(M), z=partId, w=maxBoundSq(Pq)
+    /// x=gradX, y=gradY, z=partId, w=maxBoundSq
     var depthGrad: V4
     /// x=scx, y=scz, z=sInv00, w=sInv01（CPU 每帧预计算的缩放投影中心与逆协方差）
     var shadowPosCov: V4
@@ -107,7 +107,7 @@ struct EllipsoidGPU {
 struct SegmentGPU {
     /// x=idxA, y=idxB, z=partId, w=rimKind (0=无, 1=腿/尾, 2=颅骨, 3=耳)
     var meta: SIMD4<Int32>
-    /// x=blendK, y=insetG, z=invShadow11(辅助), w=shadowDetOk
+    /// x=blendK, y=insetG, z=pad0, w=pad1
     var params: V4
     /// x=minX, y=minY, z=maxX, w=maxY（逻辑坐标）
     var bounds: V4

@@ -35,23 +35,23 @@ enum SystemVolumeReader {
     }
 }
 
-/// CoreAudio 事件驱动默认输出音量监听器（os_unfair_lock + 代际号隔离，所有重绑均在串行队列执行）
+/// CoreAudio C 函数指针监听器（彻底消除 Swift Block 每次 `_Block_copy` 导致 Remove 永久失败泄漏，stop 全异步零主线程 IPC）
 final class SystemVolumeWatcher {
-    private var lock = os_unfair_lock()
-    private var generation: UInt64 = 0
-    private var listenQueue: DispatchQueue?
-    private var onChange: ((Float) -> Void)?
-    private var watchedDevice: AudioDeviceID = 0
-    private var deviceListBlock: AudioObjectPropertyListenerBlock?
-    private var volumeBlock: AudioObjectPropertyListenerBlock?
-    private var _isWatching = false
-
-    var isWatching: Bool {
-        os_unfair_lock_lock(&lock)
-        let watching = _isWatching
-        os_unfair_lock_unlock(&lock)
-        return watching
+    private final class WeakBox {
+        weak var value: SystemVolumeWatcher?
+        let queue: DispatchQueue
+        init(_ value: SystemVolumeWatcher, queue: DispatchQueue) {
+            self.value = value
+            self.queue = queue
+        }
     }
+
+    private struct RegistryState {
+        var nextToken: UInt = 1
+        var boxes: [UInt: WeakBox] = [:]
+    }
+
+    private static let registry = OSAllocatedUnfairLock(initialState: RegistryState())
 
     private static let defaultDeviceAddr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -69,101 +69,204 @@ final class SystemVolumeWatcher {
         mElement: kAudioObjectPropertyElementMain
     )
 
+    private static let defaultDeviceProc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        guard let ptr = clientData else { return noErr }
+        let token = UInt(bitPattern: ptr)
+        guard let box = registry.withLock({ $0.boxes[token] }) else { return noErr }
+        box.queue.async { [weak watcher = box.value] in
+            watcher?.handleDefaultDeviceChangedOnQueue(expectedToken: token)
+        }
+        return noErr
+    }
+
+    private static let volumeProc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        guard let ptr = clientData else { return noErr }
+        let token = UInt(bitPattern: ptr)
+        guard let box = registry.withLock({ $0.boxes[token] }) else { return noErr }
+        box.queue.async { [weak watcher = box.value] in
+            watcher?.handleVolumeChangedOnQueue(expectedToken: token)
+        }
+        return noErr
+    }
+
+    private struct CleanupInfo {
+        let token: UInt
+        let queue: DispatchQueue?
+        let dev: AudioDeviceID
+        let rmSys: Bool
+        let rmVol: Bool
+        let rmMute: Bool
+    }
+
+    private struct WatcherState {
+        var token: UInt = 0
+        var listenQueue: DispatchQueue?
+        var onChange: ((Float) -> Void)?
+        var watchedDevice: AudioDeviceID = 0
+        var hasSystemListener = false
+        var hasVolumeListener = false
+        var hasMuteListener = false
+        var isWatching = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: WatcherState())
+
+    var isWatching: Bool {
+        state.withLock { $0.isWatching }
+    }
+
+    /// 供回归测试校验全局 C 回调弱引用表是否零残留
+    static var activeRegistryCountForTest: Int {
+        registry.withLock { $0.boxes.count }
+    }
+
     deinit {
         stop()
     }
 
-    /// 异步启动监听：初始 `rebindDefaultDevice` 与后续切换均派发至串行 `queue`，零主线程 CoreAudio 阻塞与并发重入
+    private static func cleanupPrevious(_ info: CleanupInfo) {
+        guard info.token != 0 else { return }
+        registry.withLock { _ = $0.boxes.removeValue(forKey: info.token) }
+
+        guard let q = info.queue, (info.rmSys || info.rmVol || info.rmMute) else { return }
+        let token = info.token
+        let dev = info.dev
+        let rmSys = info.rmSys
+        let rmVol = info.rmVol
+        let rmMute = info.rmMute
+        q.async {
+            let clientData = UnsafeMutableRawPointer(bitPattern: token)
+            if dev != 0 {
+                if rmVol {
+                    var vAddr = volumeAddr
+                    AudioObjectRemovePropertyListener(dev, &vAddr, volumeProc, clientData)
+                }
+                if rmMute {
+                    var mAddr = muteAddr
+                    AudioObjectRemovePropertyListener(dev, &mAddr, volumeProc, clientData)
+                }
+            }
+            if rmSys {
+                var sAddr = defaultDeviceAddr
+                AudioObjectRemovePropertyListener(AudioObjectID(kAudioObjectSystemObject), &sAddr, defaultDeviceProc, clientData)
+            }
+        }
+    }
+
     func start(queue: DispatchQueue, onChange: @escaping (Float) -> Void) {
-        stop()
-
-        os_unfair_lock_lock(&lock)
-        generation &+= 1
-        let gen = generation
-        listenQueue = queue
-        self.onChange = onChange
-        os_unfair_lock_unlock(&lock)
-
-        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.rebindDefaultDeviceOnQueue(expectedGen: gen)
+        let token: UInt = Self.registry.withLock { reg in
+            let t = reg.nextToken
+            reg.nextToken &+= 1
+            if reg.nextToken == 0 { reg.nextToken = 1 }
+            reg.boxes[t] = WeakBox(self, queue: queue)
+            return t
         }
-        let volBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self else { return }
-            os_unfair_lock_lock(&self.lock)
-            let valid = (self.generation == gen)
-            let cb = valid ? self.onChange : nil
-            os_unfair_lock_unlock(&self.lock)
-            guard let cb, let v = SystemVolumeReader.read() else { return }
-            cb(v)
+
+        // 单次原子交换旧状态，避免并发 start() 相互覆盖导致旧 token 残留全局注册表
+        let oldInfo = state.withLock { st -> CleanupInfo in
+            let prev = CleanupInfo(
+                token: st.token,
+                queue: st.listenQueue,
+                dev: st.watchedDevice,
+                rmSys: st.hasSystemListener,
+                rmVol: st.hasVolumeListener,
+                rmMute: st.hasMuteListener
+            )
+            st.token = token
+            st.listenQueue = queue
+            st.onChange = onChange
+            st.watchedDevice = 0
+            st.hasSystemListener = false
+            st.hasVolumeListener = false
+            st.hasMuteListener = false
+            st.isWatching = false
+            return prev
         }
+        Self.cleanupPrevious(oldInfo)
 
         queue.async { [weak self] in
-            guard let self else { return }
-            os_unfair_lock_lock(&self.lock)
-            guard self.generation == gen else {
-                os_unfair_lock_unlock(&self.lock)
+            guard let self else {
+                Self.registry.withLock { _ = $0.boxes.removeValue(forKey: token) }
                 return
             }
-            os_unfair_lock_unlock(&self.lock)
+            guard self.state.withLock({ $0.token == token }) else { return }
 
             var addr = Self.defaultDeviceAddr
-            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, devBlock)
+            let clientData = UnsafeMutableRawPointer(bitPattern: token)
+            let status = AudioObjectAddPropertyListener(AudioObjectID(kAudioObjectSystemObject), &addr, Self.defaultDeviceProc, clientData)
             guard status == noErr else {
-                os_unfair_lock_lock(&self.lock)
-                if self.generation == gen {
-                    self.listenQueue = nil
-                    self.onChange = nil
+                Self.registry.withLock { _ = $0.boxes.removeValue(forKey: token) }
+                self.state.withLock { st in
+                    if st.token == token {
+                        st.token = 0
+                        st.listenQueue = nil
+                        st.onChange = nil
+                    }
                 }
-                os_unfair_lock_unlock(&self.lock)
                 return
             }
 
-            os_unfair_lock_lock(&self.lock)
-            if self.generation != gen {
-                os_unfair_lock_unlock(&self.lock)
+            let stillValid = self.state.withLock { st -> Bool in
+                guard st.token == token else { return false }
+                st.hasSystemListener = true
+                return true
+            }
+            if !stillValid {
                 var rmAddr = Self.defaultDeviceAddr
-                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &rmAddr, queue, devBlock)
+                AudioObjectRemovePropertyListener(AudioObjectID(kAudioObjectSystemObject), &rmAddr, Self.defaultDeviceProc, clientData)
+                Self.registry.withLock { _ = $0.boxes.removeValue(forKey: token) }
                 return
             }
-            self.deviceListBlock = devBlock
-            self.volumeBlock = volBlock
-            os_unfair_lock_unlock(&self.lock)
 
-            self.rebindDefaultDeviceOnQueue(expectedGen: gen)
+            self.rebindDefaultDeviceOnQueue(expectedToken: token)
         }
     }
 
-    /// 供回归测试同步触发重绑验证代际安全
     @discardableResult
     func rebindForTest() -> Bool {
-        os_unfair_lock_lock(&lock)
-        let gen = generation
-        let q = listenQueue
-        os_unfair_lock_unlock(&lock)
-        guard let q else { return false }
+        let (token, q) = state.withLock { ($0.token, $0.listenQueue) }
+        guard token != 0, let q else { return false }
         return q.sync {
-            rebindDefaultDeviceOnQueue(expectedGen: gen)
+            rebindDefaultDeviceOnQueue(expectedToken: token)
         }
     }
 
-    /// 仅在串行 `listenQueue` 上调用，消除同代际并发重入与持锁 IPC
-    @discardableResult
-    private func rebindDefaultDeviceOnQueue(expectedGen gen: UInt64) -> Bool {
-        os_unfair_lock_lock(&lock)
-        guard generation == gen, let queue = listenQueue, let vBlock = volumeBlock else {
-            os_unfair_lock_unlock(&lock)
-            return false
-        }
-        let oldDev = watchedDevice
-        watchedDevice = 0
-        _isWatching = false
-        os_unfair_lock_unlock(&lock)
+    private func handleDefaultDeviceChangedOnQueue(expectedToken token: UInt) {
+        rebindDefaultDeviceOnQueue(expectedToken: token)
+    }
 
-        if oldDev != 0 {
-            var vAddr = Self.volumeAddr
-            AudioObjectRemovePropertyListenerBlock(oldDev, &vAddr, queue, vBlock)
-            var mAddr = Self.muteAddr
-            AudioObjectRemovePropertyListenerBlock(oldDev, &mAddr, queue, vBlock)
+    private func handleVolumeChangedOnQueue(expectedToken token: UInt) {
+        let cb = state.withLock { st -> ((Float) -> Void)? in
+            guard st.token == token else { return nil }
+            return st.onChange
+        }
+        guard let cb, let v = SystemVolumeReader.read() else { return }
+        cb(v)
+    }
+
+    @discardableResult
+    private func rebindDefaultDeviceOnQueue(expectedToken token: UInt) -> Bool {
+        let snapshot: (oldDev: AudioDeviceID, rmVol: Bool, rmMute: Bool)? = state.withLock { st in
+            guard st.token == token else { return nil }
+            let res = (st.watchedDevice, st.hasVolumeListener, st.hasMuteListener)
+            st.watchedDevice = 0
+            st.hasVolumeListener = false
+            st.hasMuteListener = false
+            st.isWatching = false
+            return res
+        }
+        guard let snap = snapshot else { return false }
+        let clientData = UnsafeMutableRawPointer(bitPattern: token)
+
+        if snap.oldDev != 0 {
+            if snap.rmVol {
+                var vAddr = Self.volumeAddr
+                AudioObjectRemovePropertyListener(snap.oldDev, &vAddr, Self.volumeProc, clientData)
+            }
+            if snap.rmMute {
+                var mAddr = Self.muteAddr
+                AudioObjectRemovePropertyListener(snap.oldDev, &mAddr, Self.volumeProc, clientData)
+            }
         }
 
         var newDev = AudioDeviceID(0)
@@ -175,60 +278,55 @@ final class SystemVolumeWatcher {
         }
 
         var vAddr = Self.volumeAddr
-        let vStatus = AudioObjectAddPropertyListenerBlock(newDev, &vAddr, queue, vBlock)
+        let vOK = (AudioObjectAddPropertyListener(newDev, &vAddr, Self.volumeProc, clientData) == noErr)
         var mAddr = Self.muteAddr
-        let mStatus = AudioObjectAddPropertyListenerBlock(newDev, &mAddr, queue, vBlock)
-        guard vStatus == noErr || mStatus == noErr else {
-            return false
-        }
+        let mOK = (AudioObjectAddPropertyListener(newDev, &mAddr, Self.volumeProc, clientData) == noErr)
+        guard vOK || mOK else { return false }
 
-        os_unfair_lock_lock(&lock)
-        if generation == gen {
-            watchedDevice = newDev
-            _isWatching = true
-            os_unfair_lock_unlock(&lock)
+        let boundDev = newDev
+        let committed = state.withLock { st -> Bool in
+            guard st.token == token else { return false }
+            st.watchedDevice = boundDev
+            st.hasVolumeListener = vOK
+            st.hasMuteListener = mOK
+            st.isWatching = true
             return true
         }
-        os_unfair_lock_unlock(&lock)
+        if committed { return true }
 
-        // 若并发 stop() 或新一轮 start() 已推进代际号，立刻清理刚刚挂载的监听器防泄露
-        if vStatus == noErr {
+        // 并发 stop()/start() 已替换 token，立刻移除刚挂上的 C 监听器
+        if vOK {
             var rmV = Self.volumeAddr
-            AudioObjectRemovePropertyListenerBlock(newDev, &rmV, queue, vBlock)
+            AudioObjectRemovePropertyListener(newDev, &rmV, Self.volumeProc, clientData)
         }
-        if mStatus == noErr {
+        if mOK {
             var rmM = Self.muteAddr
-            AudioObjectRemovePropertyListenerBlock(newDev, &rmM, queue, vBlock)
+            AudioObjectRemovePropertyListener(newDev, &rmM, Self.volumeProc, clientData)
         }
         return false
     }
 
+    /// 主线程零 CoreAudio IPC：锁内清空状态后，统一摘除注册表与异步移除旧 C 监听器
     func stop() {
-        os_unfair_lock_lock(&lock)
-        generation &+= 1
-        _isWatching = false
-        let oldDev = watchedDevice
-        let oldQueue = listenQueue
-        let oldDevBlock = deviceListBlock
-        let oldVolBlock = volumeBlock
-        watchedDevice = 0
-        listenQueue = nil
-        deviceListBlock = nil
-        volumeBlock = nil
-        onChange = nil
-        os_unfair_lock_unlock(&lock)
-
-        if let queue = oldQueue {
-            if oldDev != 0, let vBlock = oldVolBlock {
-                var vAddr = Self.volumeAddr
-                AudioObjectRemovePropertyListenerBlock(oldDev, &vAddr, queue, vBlock)
-                var mAddr = Self.muteAddr
-                AudioObjectRemovePropertyListenerBlock(oldDev, &mAddr, queue, vBlock)
-            }
-            if let devBlock = oldDevBlock {
-                var addr = Self.defaultDeviceAddr
-                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, devBlock)
-            }
+        let cleanup = state.withLock { st -> CleanupInfo in
+            let info = CleanupInfo(
+                token: st.token,
+                queue: st.listenQueue,
+                dev: st.watchedDevice,
+                rmSys: st.hasSystemListener,
+                rmVol: st.hasVolumeListener,
+                rmMute: st.hasMuteListener
+            )
+            st.token = 0
+            st.listenQueue = nil
+            st.onChange = nil
+            st.watchedDevice = 0
+            st.hasSystemListener = false
+            st.hasVolumeListener = false
+            st.hasMuteListener = false
+            st.isWatching = false
+            return info
         }
+        Self.cleanupPrevious(cleanup)
     }
 }

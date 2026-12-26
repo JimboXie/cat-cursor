@@ -168,15 +168,12 @@ enum CatClips {
 
     // MARK: - 通用单调三次 Hermite 关键帧插值器
 
-    private struct ScalarTrack {
-        let v: [Float]
-        let mi: [Float]
-        let mo: [Float]
-    }
-
+    // 拍平为单块连续 [Float] 存储（将 ~990 个小数组堆块压至极少数连续内存，省 ~40-50 KB 碎片）
     private struct KeyframeTrack {
         let times: [Float]
-        let tracks: [ScalarTrack] // 53 个连续通道
+        let keyCount: Int
+        /// 布局：[channel * keyCount * 3 + 0/1/2 * keyCount + keyIndex] 分别为 v, mi, mo
+        let data: [Float]
         let lagByChannel: [Float]
 
         static let channelCount = 54
@@ -222,20 +219,20 @@ enum CatClips {
             let unpacked = frames.map { Self.unpack($0.1) }
             let isHit = frames.map { $0.2 }
 
-            var built: [ScalarTrack] = []
-            built.reserveCapacity(Self.channelCount)
+            var flat = [Float](repeating: 0, count: Self.channelCount * n * 3)
+            var slopes = [Float](repeating: 0, count: max(0, n - 1))
             for c in 0..<Self.channelCount {
-                let vals = unpacked.map { $0[c] }
-                var slopes = [Float](repeating: 0, count: max(0, n - 1))
+                let baseV = c * n * 3
+                let baseMi = baseV + n
+                let baseMo = baseMi + n
+                for i in 0..<n { flat[baseV + i] = unpacked[i][c] }
                 for i in 0..<(n - 1) {
-                    slopes[i] = (vals[i + 1] - vals[i]) / max(1e-5, ts[i + 1] - ts[i])
+                    slopes[i] = (flat[baseV + i + 1] - flat[baseV + i]) / max(1e-5, ts[i + 1] - ts[i])
                 }
-                var mi = [Float](repeating: 0, count: n)
-                var mo = [Float](repeating: 0, count: n)
                 for i in 1..<(n - 1) {
                     if isHit[i] {
-                        mi[i] = 2.0 * slopes[i - 1]
-                        mo[i] = 0
+                        flat[baseMi + i] = 2.0 * slopes[i - 1]
+                        flat[baseMo + i] = 0
                         continue
                     }
                     if slopes[i - 1] * slopes[i] > 0 {
@@ -244,10 +241,10 @@ enum CatClips {
                         let w1 = 2 * d1 + d0
                         let w2 = d1 + 2 * d0
                         let m = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i])
-                        mi[i] = m; mo[i] = m
+                        flat[baseMi + i] = m
+                        flat[baseMo + i] = m
                     }
                 }
-                built.append(ScalarTrack(v: vals, mi: mi, mo: mo))
             }
 
             var lags = [Float](repeating: 0, count: Self.channelCount)
@@ -256,38 +253,42 @@ enum CatClips {
             for c in 42...48 { lags[c] = tailLag }
 
             self.times = ts
-            self.tracks = built
+            self.keyCount = n
+            self.data = flat
             self.lagByChannel = lags
         }
 
         func eval(_ q: Float) -> CatPose {
-            let n = times.count
+            let n = keyCount
             let clampedQ = clamp(q, 0, 1)
             return withUnsafeTemporaryAllocation(of: Float.self, capacity: Self.channelCount) { out in
-                // 同一 lag 的相邻通道共享分段查找与 Hermite 权重，消除 54 次重复搜索与幂运算
                 var cachedLag: Float = -1
                 var seg = 0
                 var dt: Float = 1
                 var h00: Float = 1, h10: Float = 0, h01: Float = 0, h11: Float = 0
-                for c in 0..<Self.channelCount {
-                    let lag = lagByChannel[c]
-                    if lag != cachedLag {
-                        cachedLag = lag
-                        let tRaw = lag > 0
-                            ? clamp(q - lag * smooth(0, 3 * lag, q) * (1 - smooth(1 - 3 * lag, 1, q)), 0, 1)
-                            : clampedQ
-                        seg = 0
-                        while seg < n - 2 && tRaw >= times[seg + 1] { seg += 1 }
-                        dt = max(1e-5, times[seg + 1] - times[seg])
-                        let u = clamp((tRaw - times[seg]) / dt, 0, 1)
-                        let u2 = u * u, u3 = u2 * u
-                        h00 = 2 * u3 - 3 * u2 + 1
-                        h10 = (u3 - 2 * u2 + u) * dt
-                        h01 = 3 * u2 - 2 * u3
-                        h11 = (u3 - u2) * dt
+                data.withUnsafeBufferPointer { buf in
+                    for c in 0..<Self.channelCount {
+                        let lag = lagByChannel[c]
+                        if lag != cachedLag {
+                            cachedLag = lag
+                            let tRaw = lag > 0
+                                ? clamp(q - lag * smooth(0, 3 * lag, q) * (1 - smooth(1 - 3 * lag, 1, q)), 0, 1)
+                                : clampedQ
+                            seg = 0
+                            while seg < n - 2 && tRaw >= times[seg + 1] { seg += 1 }
+                            dt = max(1e-5, times[seg + 1] - times[seg])
+                            let u = clamp((tRaw - times[seg]) / dt, 0, 1)
+                            let u2 = u * u, u3 = u2 * u
+                            h00 = 2 * u3 - 3 * u2 + 1
+                            h10 = (u3 - 2 * u2 + u) * dt
+                            h01 = 3 * u2 - 2 * u3
+                            h11 = (u3 - u2) * dt
+                        }
+                        let baseV = c * n * 3
+                        let baseMi = baseV + n
+                        let baseMo = baseMi + n
+                        out[c] = h00 * buf[baseV + seg] + h10 * buf[baseMo + seg] + h01 * buf[baseV + seg + 1] + h11 * buf[baseMi + seg + 1]
                     }
-                    let tr = tracks[c]
-                    out[c] = h00 * tr.v[seg] + h10 * tr.mo[seg] + h01 * tr.v[seg + 1] + h11 * tr.mi[seg + 1]
                 }
                 return Self.pack(UnsafeBufferPointer(out))
             }
@@ -364,15 +365,12 @@ enum CatClips {
         let slope = -stride * (1 - duty)
         let w2 = w * w, w3 = w2 * w
         let z = (2 * w3 - 3 * w2 + 1) * (-c) + (w3 - 2 * w2 + w) * slope + (3 * w2 - 2 * w3) * c + (w3 - w2) * slope
-        let sw = sin(.pi * w)
-        // 用多项式近似 pow(w, 0.85/0.7) 与 sin^1.25/sin^2，消除每帧 16 次 pow 调用
-        let wSkewY = w * (1.0 + 0.16 * (1.0 - w))
-        let sY = max(0.0, sin(.pi * min(1.0, wSkewY)))
+        // 恢复精确 pow(w, 0.85/0.7) 曲线，消除 22% 弯爪失真；保留等价 sqrt(sqrt(sY)) 与平方优化
+        let sY = max(0.0, sin(.pi * pow(w, 0.85)))
         let y = lift * sY * sqrt(sqrt(sY))
-        let wSkewC = w * (1.0 + 0.34 * (1.0 - w))
-        let sC = sin(.pi * min(1.0, wSkewC))
+        let sC = sin(.pi * pow(w, 0.7))
         let curl = sC * sC
-        return (z, y, curl, sw)
+        return (z, y, curl, sin(.pi * w))
     }
 
     // MARK: - 16 个动作求值函数

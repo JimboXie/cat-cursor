@@ -2,7 +2,8 @@ import AppKit
 import Carbon.HIToolbox
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
+    private var isDuplicateInstance = false
     private lazy var preferences = Preferences.shared
     private lazy var soundEngine = SoundEngine.shared
     private lazy var renderer = CatRenderer.shared
@@ -21,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bid = Bundle.main.bundleIdentifier,
            NSRunningApplication.runningApplications(withBundleIdentifier: bid).count > 1 {
+            isDuplicateInstance = true
             NSApp.terminate(nil)
             return
         }
@@ -42,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             RemoveEventHandler(handler)
             hotKeyHandlerRef = nil
         }
+        guard !isDuplicateInstance else { return }
         coordinator.stop(waitAudio: true)
         SystemPointer.show()
     }
@@ -61,12 +64,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let btn = statusItem.button {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = item.button {
             btn.target = self
             btn.action = #selector(statusItemClicked(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        statusItem = item
         refreshStatusIcon()
     }
 
@@ -85,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatusIcon() {
         autoreleasepool {
-            guard let btn = statusItem.button else { return }
+            guard let btn = statusItem?.button else { return }
             let coat = preferences.coat
             if let img = statusIcon(for: coat) {
                 btn.image = img
@@ -130,9 +134,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         addItem("退出 Cat Cursor", #selector(quitApp), key: "q", mods: [.command])
 
-        statusItem.menu = menu
+        statusItem?.menu = menu
         button.performClick(nil)
-        statusItem.menu = nil
+        statusItem?.menu = nil
     }
 
     private func setEnabled(_ enabled: Bool) {
@@ -147,6 +151,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleYarn() {
+        if !preferences.enabled {
+            setEnabled(true)
+        }
         coordinator.toggleYarn()
     }
 
@@ -176,6 +183,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         sc.onPauseFullscreenChanged = { [weak self] in
             self?.coordinator.refreshFullscreenPause()
+        }
+        sc.onSoundEnabledChanged = { [weak self] enabled in
+            if enabled {
+                self?.coordinator.resetLoopSync()
+            }
         }
         sc.onThemeChanged = { theme in
             NSApp.appearance = theme.nsAppearance

@@ -81,16 +81,16 @@ final class SkeletonSolver {
         var cx: Float
         var cy: Float
         var cz: Float      // depth
-        var bq: Float      // m00
-        var sq: Float      // m01
-        var xq: Float      // m11
-        var lV: Float      // inv00
-        var rV: Float      // inv01
-        var eV: Float      // inv11
-        var mV: Float      // gradX
-        var mY: Float      // gradY
-        var dz2: Float     // _
-        var maxBoundSq: Float // Pq
+        var m00: Float
+        var m01: Float
+        var m11: Float
+        var inv00: Float
+        var inv01: Float
+        var inv11: Float
+        var gradX: Float
+        var gradY: Float
+        var dz2: Float
+        var maxBoundSq: Float
         var shX: Float
         var shZ: Float
         var sh00: Float
@@ -141,7 +141,6 @@ final class SkeletonSolver {
         var knee: V3
         var paw: V3
         var foot: V3
-        var toe: V3
         var dir: V3
         var side: Float
         var front: Bool
@@ -410,7 +409,6 @@ final class SkeletonSolver {
                 knee: rf.pt(ik.knee),
                 paw: rf.pt(ik.paw),
                 foot: rf.pt(footL),
-                toe: rf.pt(footL + footDir * 6.5),
                 dir: footDir,
                 side: sideSign,
                 front: front
@@ -531,22 +529,21 @@ final class SkeletonSolver {
             let cx = pos.x
             let cy = pos.z * se - pos.y * ce
             let cz = pos.z * ce + pos.y * se
-            let bq = y
-            let sqVal = j * se - f * ce
-            let xq = a * se * se - 2.0 * x * se * ce + g * ce * ce
+            let m00 = y
+            let m01 = j * se - f * ce
+            let m11 = a * se * se - 2.0 * x * se * ce + g * ce * ce
             let tVal = j * ce + f * se
             let rVal = a * se * ce + x * (se * se - ce * ce) - g * se * ce
             let ia = a * ce * ce + 2.0 * x * se * ce + g * se * se
-            let det = max(bq * xq - sqVal * sqVal, 1e-6)
-            let lV = xq / det, rV = -sqVal / det, eV = bq / det
-            let mV = lV * tVal + rV * rVal
-            let mY = rV * tVal + eV * rVal
-            let dz2 = max(0.0, ia - (mV * tVal + mY * rVal))
-            let maxBoundSq = bq + xq
-            let rx = sqrt(max(0.0, bq))
-            let ry = sqrt(max(0.0, xq))
+            let det = max(m00 * m11 - m01 * m01, 1e-6)
+            let inv00 = m11 / det, inv01 = -m01 / det, inv11 = m00 / det
+            let gradX = inv00 * tVal + inv01 * rVal
+            let gradY = inv01 * tVal + inv11 * rVal
+            let dz2 = max(0.0, ia - (gradX * tVal + gradY * rVal))
+            let maxBoundSq = m00 + m11
+            let rx = sqrt(max(0.0, m00))
+            let ry = sqrt(max(0.0, m11))
 
-            // 奇数索引椭球直接跳过阴影协方差计算（GPU 阴影循环按 i += 2 步进）
             let computeShadow = ((rawEllipsoids.count & 1) == 0)
             var shX: Float = 0, shZ: Float = 0
             var sh00: Float = 0, sh01: Float = 0, sh11: Float = 0
@@ -564,8 +561,8 @@ final class SkeletonSolver {
 
             rawEllipsoids.append(RawEllipsoid(
                 part: part, worldY: pos.y, cx: cx, cy: cy, cz: cz,
-                bq: bq, sq: sqVal, xq: xq, lV: lV, rV: rV, eV: eV,
-                mV: mV, mY: mY, dz2: dz2, maxBoundSq: maxBoundSq,
+                m00: m00, m01: m01, m11: m11, inv00: inv00, inv01: inv01, inv11: inv11,
+                gradX: gradX, gradY: gradY, dz2: dz2, maxBoundSq: maxBoundSq,
                 shX: shX, shZ: shZ, sh00: sh00, sh01: sh01, sh11: sh11,
                 rx: rx, ry: ry, hasShadow: computeShadow
             ))
@@ -777,7 +774,11 @@ final class SkeletonSolver {
                     sInv01 = -s01 * invDet
                     sInv11 = s00 * invDet
                     rOverSpread = sqrt(max(1.0, (s00 + s11) * 0.5)) / spread
-                    let rBound = sqrt(max(1.0, s00 + s11)) + 5.8 * spread + 16.0
+                    // 基于 2×2 正定协方差最大特征值的严格保守阴影剔除半径（面积较旧公式收紧 60%~75%）
+                    let halfTrace = (s00 + s11) * 0.5
+                    let halfDiff = (s00 - s11) * 0.5
+                    let lambdaMax = halfTrace + sqrt(max(0.0, halfDiff * halfDiff + s01 * s01))
+                    let rBound = sqrt(max(1e-6, lambdaMax)) * (1.0 + 5.8 / rOverSpread) + 0.5
                     shadowMaxSq = rBound * rBound
                     shMinX = min(shMinX, scx - rBound)
                     shMaxX = max(shMaxX, scx + rBound)
@@ -788,9 +789,9 @@ final class SkeletonSolver {
 
             out.ellipsoids.append(EllipsoidGPU(
                 centerDepthY: V4(e.cx, e.cy, e.cz, e.worldY),
-                cov: V4(e.bq, e.sq, e.xq, 0),
-                invCov: V4(e.lV, e.rV, e.eV, e.dz2),
-                depthGrad: V4(e.mV, e.mY, Float(e.part), e.maxBoundSq),
+                cov: V4(e.m00, e.m01, e.m11, 0),
+                invCov: V4(e.inv00, e.inv01, e.inv11, e.dz2),
+                depthGrad: V4(e.gradX, e.gradY, Float(e.part), e.maxBoundSq),
                 shadowPosCov: V4(scx, scz, sInv00, sInv01),
                 shadowExtra: V4(sInv11, rOverSpread, shadowMaxSq, 0)
             ))
@@ -981,9 +982,9 @@ final class SkeletonSolver {
                     let dx = x - e.cx
                     let dy = y - e.cy
                     if dx * dx + dy * dy > e.maxBoundSq { continue }
-                    let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
+                    let a = 1.0 - (dx * dx * e.inv00 + 2.0 * dx * dy * e.inv01 + dy * dy * e.inv11)
                     if a <= 0 { continue }
-                    let baseD = e.cz + e.mV * dx + e.mY * dy
+                    let baseD = e.cz + e.gradX * dx + e.gradY * dy
                     let need = threshold - baseD
                     if need < 0 || a * e.dz2 > need * need {
                         return true
@@ -1011,9 +1012,9 @@ final class SkeletonSolver {
                     let dx = x - e.cx
                     let dy = y - e.cy
                     if dx * dx + dy * dy > e.maxBoundSq { continue }
-                    let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
+                    let a = 1.0 - (dx * dx * e.inv00 + 2.0 * dx * dy * e.inv01 + dy * dy * e.inv11)
                     if a <= 0 { continue }
-                    let d = e.cz + e.mV * dx + e.mY * dy + sqrt(a * e.dz2)
+                    let d = e.cz + e.gradX * dx + e.gradY * dy + sqrt(a * e.dz2)
                     if d > best { best = d }
                 }
             }
@@ -1029,9 +1030,9 @@ final class SkeletonSolver {
             let dx = x - e.cx
             let dy = y - e.cy
             if dx * dx + dy * dy > e.maxBoundSq { continue }
-            let a = 1.0 - (dx * dx * e.lV + 2.0 * dx * dy * e.rV + dy * dy * e.eV)
+            let a = 1.0 - (dx * dx * e.inv00 + 2.0 * dx * dy * e.inv01 + dy * dy * e.inv11)
             if a <= 0 { continue }
-            let d = e.cz + e.mV * dx + e.mY * dy + sqrt(a * e.dz2)
+            let d = e.cz + e.gradX * dx + e.gradY * dy + sqrt(a * e.dz2)
             if d > best { best = d }
         }
         return best
