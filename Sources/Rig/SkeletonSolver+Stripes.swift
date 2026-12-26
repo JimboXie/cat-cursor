@@ -22,6 +22,7 @@ extension SkeletonSolver {
         out: inout [VectorVertex]
     ) {
         let se = CatMath.sinElev, ce = CatMath.cosElev
+        let packedColor = VectorVertex.packColor(color)
         let samples = highDetail ? 26 : 10
         let limbSteps = highDetail ? 10 : 7
         let headSteps = highDetail ? 12 : 8
@@ -53,7 +54,7 @@ extension SkeletonSolver {
                 scratchRight.append(V2(pR.x, pR.y))
             }
             for i in 0..<(count - 1) {
-                emitQuad(scratchLeft[i], scratchLeft[i + 1], scratchRight[i + 1], scratchRight[i], color: color, clipToBody: 1.0, out: &out)
+                emitQuad(scratchLeft[i], scratchLeft[i + 1], scratchRight[i + 1], scratchRight[i], packedColor: packedColor, clipToBody: true, out: &out)
             }
         }
 
@@ -167,7 +168,7 @@ extension SkeletonSolver {
             for u in StripeTables.tailTipUs {
                 let idx = min(tailN - 1, Int(floor(u)))
                 let fp = CatMath.project22(CatMath.lerpV(tailPts[idx], tailPts[idx + 1], u - Float(idx)))
-                emitDisc(center: V2(fp.x, fp.y), radius: tailRadius(u) + 0.9, segments: 12, color: color, clipToBody: 1.0, out: &out)
+                emitDisc(center: V2(fp.x, fp.y), radius: tailRadius(u) + 0.9, use12Segs: true, packedColor: packedColor, clipToBody: true, out: &out)
             }
         }
 

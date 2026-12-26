@@ -16,7 +16,8 @@ enum CatMath {
 
     @inline(__always)
     static func clamp(_ x: Float, _ lo: Float, _ hi: Float) -> Float {
-        x < lo ? lo : (x > hi ? hi : x)
+        guard x.isFinite else { return x.isNaN ? lo : (x > 0 ? hi : lo) }
+        return x < lo ? lo : (x > hi ? hi : x)
     }
 
     @inline(__always)
@@ -37,7 +38,11 @@ enum CatMath {
 
     @inline(__always)
     static func wrapAngle(_ a: Float) -> Float {
-        atan2(sin(a), cos(a))
+        guard a.isFinite else { return 0 }
+        var r = a.remainder(dividingBy: tau)
+        if r <= -.pi { r += tau }
+        if r > .pi { r -= tau }
+        return r
     }
 
     @inline(__always)
@@ -94,7 +99,7 @@ struct EllipsoidGPU {
     var depthGrad: V4
     /// x=scx, y=scz, z=sInv00, w=sInv01（CPU 每帧预计算的缩放投影中心与逆协方差）
     var shadowPosCov: V4
-    /// x=sInv11, y=rOverSpread, z=reserved, w=reserved
+    /// x=sInv11, y=rOverSpread, z=shadowMaxSq, w=reserved
     var shadowExtra: V4
 }
 
@@ -136,14 +141,35 @@ struct SDFUniforms {
     var shadowBounds: V4
 }
 
-/// 矢量 FX 顶点（对应 Shaders/CatVectorFX.metal `VectorVertex`，48 bytes）
+/// 矢量 FX 顶点（对应 Shaders/CatSharedTypes.h `VectorVertex`，16 bytes，较 48B 省 67% 显存与带宽）
 struct VectorVertex {
     /// 逻辑坐标 (x, y)（Y 向下）
     var pos: V2
-    /// 备用 UV
-    var uv: V2
-    /// RGBA（非预乘，片元端预乘输出）
-    var color: V4
-    /// x=clipToBody(0/1), y=reserved, z=reserved, w=reserved
-    var flags: V4
+    /// RGBA 8-bit 打包（Swift 小端序 UInt32: r | g<<8 | b<<16 | a<<24）
+    var colorRGBA: UInt32
+    /// bit 0 = clipToBody
+    var flags: UInt32
+
+    @inline(__always)
+    static func packColor(_ c: V4) -> UInt32 {
+        let r = UInt32(CatMath.clamp(c.x, 0.0, 1.0) * 255.0 + 0.5)
+        let g = UInt32(CatMath.clamp(c.y, 0.0, 1.0) * 255.0 + 0.5)
+        let b = UInt32(CatMath.clamp(c.z, 0.0, 1.0) * 255.0 + 0.5)
+        let a = UInt32(CatMath.clamp(c.w, 0.0, 1.0) * 255.0 + 0.5)
+        return r | (g << 8) | (b << 16) | (a << 24)
+    }
+
+    @inline(__always)
+    init(pos: V2, color: V4, clipToBody: Bool = false) {
+        self.pos = pos
+        self.colorRGBA = Self.packColor(color)
+        self.flags = clipToBody ? 1 : 0
+    }
+
+    @inline(__always)
+    init(pos: V2, packedColor: UInt32, clipToBody: Bool = false) {
+        self.pos = pos
+        self.colorRGBA = packedColor
+        self.flags = clipToBody ? 1 : 0
+    }
 }

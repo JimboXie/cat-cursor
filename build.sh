@@ -29,15 +29,15 @@ if (( ${#METAL_FILES[@]} > 0 )); then
     for mf in "${METAL_FILES[@]}"; do
       base="${mf:t:r}"
       air="build/metal/${base}.air"
-      xcrun -sdk macosx metal -O2 -std=macos-metal2.4 -c "$mf" -o "$air"
+      xcrun -sdk macosx metal -O2 -std=macos-metal2.4 -IShaders -c "$mf" -o "$air"
       AIR_FILES+=("$air")
     done
     xcrun -sdk macosx metallib "${AIR_FILES[@]}" -o "$APP/Contents/Resources/default.metallib"
     echo "已生成: $APP/Contents/Resources/default.metallib"
   else
-    echo "未检测到 MetalToolchain，回退为打包 .metal 源码（运行时将自动使用 MTLBinaryArchive 缓存）"
+    echo "未检测到 MetalToolchain，回退为打包 .metal 与 .h 源码（运行时拼接编译）"
     mkdir -p "$APP/Contents/Resources/Shaders"
-    cp Shaders/*.metal "$APP/Contents/Resources/Shaders/"
+    cp Shaders/*.metal Shaders/*.h "$APP/Contents/Resources/Shaders/"
   fi
 fi
 

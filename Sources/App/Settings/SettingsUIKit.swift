@@ -424,6 +424,11 @@ final class HeaderTabButton: NSView {
     }
 }
 
+/// 翻转坐标文档视图（修复 `NSScrollView` 初始滚动锚点居底的问题）
+final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// 卡片式设置界面通用控件工厂
 enum SettingsUI {
     static func makePageStack() -> NSStackView {
@@ -436,7 +441,7 @@ enum SettingsUI {
     }
 
     static func wrapPage(_ stack: NSStackView) -> NSView {
-        let container = NSView()
+        let container = FlippedDocumentView()
         container.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),

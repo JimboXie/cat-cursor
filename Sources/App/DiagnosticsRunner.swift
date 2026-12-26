@@ -698,7 +698,7 @@ enum DiagnosticsRunner {
 
         // 24. SolvedCatFrame 峰值容量收缩 + CatPreviewMetalView 防卡顿配置 + InputMonitor 过滤设置窗点击
         let bigFrame = SolvedCatFrame()
-        let dummyV = VectorVertex(pos: .zero, uv: .zero, color: .zero, flags: .zero)
+        let dummyV = VectorVertex(pos: .zero, color: .zero)
         bigFrame.stripeVertices = Array(repeating: dummyV, count: 6000)
         bigFrame.shrinkToBaseline()
         let shrinkOk = bigFrame.stripeVertices.capacity <= 2048
@@ -771,12 +771,14 @@ enum DiagnosticsRunner {
         let reDashFinalDist = abs(targetX - fReDash.catPos.x)
         check(enteredBrake && maxReDashSpd > 1000.0 && reDashFinalDist < 65.0, "刹车区再甩鼠标解除锁存重新提速追回 (entered=\(enteredBrake), maxSpd=\(Int(maxReDashSpd))pt/s, final=\(String(format: "%.1f", reDashFinalDist))pt)")
 
-        // 31. maxUnifiedVerts 收紧为 8192 容量校验 + CoreAudio SystemVolumeWatcher 启停生命周期校验
+        // 31. maxUnifiedVerts=8192 容量校验 + SystemVolumeWatcher 异步两轮启停生命周期校验
         let watcherQ = DispatchQueue(label: "catcursor.test.vol")
         let watcher = SystemVolumeWatcher()
-        _ = watcher.start(queue: watcherQ) { _ in }
+        watcher.start(queue: watcherQ) { _ in }
+        watcherQ.sync {}
         watcher.stop()
-        _ = watcher.start(queue: watcherQ) { _ in }
+        watcher.start(queue: watcherQ) { _ in }
+        watcherQ.sync {}
         watcher.stop()
         check(CatRenderer.maxUnifiedVerts == 8192 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=8192 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
 
@@ -833,7 +835,7 @@ enum DiagnosticsRunner {
             wWorkers.async {
                 for i in 0..<80 {
                     if (i + worker) % 3 == 0 {
-                        _ = raceWatcher.start(queue: wQueue1) { _ in }
+                        raceWatcher.start(queue: wQueue1) { _ in }
                     } else if (i + worker) % 3 == 1 {
                         _ = raceWatcher.rebindForTest()
                     } else {
@@ -954,7 +956,7 @@ enum DiagnosticsRunner {
                 break
             }
             for v in vFrame.stripeVertices {
-                if !v.pos.x.isFinite || !v.pos.y.isFinite || !v.color.w.isFinite {
+                if !v.pos.x.isFinite || !v.pos.y.isFinite {
                     stripeRotOk = false
                     break
                 }
@@ -981,7 +983,7 @@ enum DiagnosticsRunner {
         var themeSwitchOk = false
         var lightBgL: Double = -1, darkBgL: Double = -1, darkCardL: Double = -1
         autoreleasepool {
-            let sc = SettingsWindowController(preferences: themePrefs, soundEngine: SoundEngine.shared, renderer: CatRenderer.shared)
+            let sc = SettingsWindowController(preferences: themePrefs, soundEngine: SoundEngine.shared)
             sc.applyTheme(.light)
             let lightMatch = (sc.window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua)
             lightBgL = srgbLuminance(sc.rootBackgroundColorForTest)
@@ -1001,7 +1003,197 @@ enum DiagnosticsRunner {
             String(format: "AppTheme 持久化与深浅色动态重绘校验通过 (lightBg=%.2f, darkBg=%.2f, darkCard=%.2f)", lightBgL, darkBgL, darkCardL)
         )
 
-        SoundEngine.shared.stopAll()
+        // 40. 无 default.metallib 回退 Shader 源码拼接编译校验（验证 Shaders/CatSharedTypes.h 单一定义）
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let candidateShaderDirs = [
+            Bundle.main.resourceURL?.appendingPathComponent("Shaders"),
+            cwdURL.appendingPathComponent("Shaders"),
+            URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("../../../../Shaders").standardizedFileURL
+        ].compactMap { $0 }
+        var fallbackCompiled = false
+        var fallbackMsg = "missing"
+        if let dir = candidateShaderDirs.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("CatSharedTypes.h").path) }),
+           let src = MetalContext.buildFallbackSource(from: dir) {
+            do {
+                let lib = try MetalContext.shared.device.makeLibrary(source: src, options: nil)
+                let requiredFns = ["sdf_precompute_supports", "sdf_build_parts", "sdf_postprocess_fused", "cat_shadow_vs", "cat_shadow_fs", "cat_body_vs", "cat_body_fs", "cat_rim_fs", "vector_fx_vs", "vector_fx_fs", "vector_fx_plain_vs", "vector_fx_plain_fs"]
+                fallbackCompiled = requiredFns.allSatisfy { lib.makeFunction(name: $0) != nil }
+                fallbackMsg = fallbackCompiled ? "all12" : "missingFn"
+            } catch {
+                fallbackMsg = "\(error)"
+            }
+        }
+        check(fallbackCompiled, "无 metallib 回退 Shader 拼接编译通过且包含全部 12 入口 (\(fallbackMsg))")
+
+        // 41. 观察者零泄漏 + 全屏 × 锁屏/息屏状态机交错不假死
+        let ocSuite = "local.catcursor.octest"
+        let ocDefaults = UserDefaults(suiteName: ocSuite)!
+        ocDefaults.removePersistentDomain(forName: ocSuite)
+        let ocPrefs = Preferences(defaults: ocDefaults)
+        ocPrefs.pauseInFullscreen = true
+        ocPrefs.hideNativeCursor = false
+        let oc = OverlayCoordinator(preferences: ocPrefs, soundEngine: SoundEngine.shared, renderer: CatRenderer.shared)
+        oc.start()
+        let c1 = oc.observerCountsForTest
+        oc.stop(waitAudio: true)
+        let cAfterStop1 = oc.observerCountsForTest
+        oc.start()
+        oc.simulateSystemEventForTest(fullscreenDetected: true)
+        let pausedFs = oc.stateFlagsForTest.pausedFullscreen
+        // 全屏暂停期间锁屏 -> 息屏 -> 息屏唤醒（会话仍锁，不可提前解除暂停）-> 会话解锁（清空全屏缓存恢复）
+        oc.simulateSystemEventForTest(sessionLocked: true)
+        oc.simulateSystemEventForTest(displayAsleep: true)
+        oc.simulateSystemEventForTest(displayAsleep: false)
+        let stillLocked = oc.stateFlagsForTest.sessionLocked && !oc.stateFlagsForTest.displayAsleep
+        oc.simulateSystemEventForTest(sessionLocked: false)
+        let unlockedCleared = !oc.stateFlagsForTest.sessionLocked && !oc.stateFlagsForTest.pausedFullscreen && !oc.stateFlagsForTest.lastFullscreen
+        oc.stop(waitAudio: true)
+        let cAfterStop2 = oc.observerCountsForTest
+        ocDefaults.removePersistentDomain(forName: ocSuite)
+        check(
+            c1 == (1, 2, 2) && cAfterStop1 == (0, 0, 0) && cAfterStop2 == (0, 0, 0) && pausedFs && stillLocked && unlockedCleared,
+            "观察者三中心精确移除零泄漏且全屏×锁屏交错恢复正常 (start=\(c1), stop1=\(cAfterStop1), stop2=\(cAfterStop2), pausedFs=\(pausedFs), stillLocked=\(stillLocked), unlocked=\(unlockedCleared))"
+        )
+
+        // 42. 拔屏幽灵防护 + YarnPanel 与 CatPanel 同层 (2001)
+        let scrA = ScreenPanelManager.CachedScreen(screen: nil, id: 101, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), scale: 2.0, maxHz: 120)
+        let scrB = ScreenPanelManager.CachedScreen(screen: nil, id: 202, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080), visibleFrame: CGRect(x: 1440, y: 0, width: 1920, height: 1080), scale: 1.0, maxHz: 60)
+        let unpluggedResolved = ScreenPanelManager.resolveScreen(containing: CGPoint(x: 2000, y: 500), cachedScreens: [scrA], currentActive: scrB, mainDisplayID: 101)
+        let yarnLevelCheck = YarnPanel()
+        yarnLevelCheck.spawn(at: CGPoint(x: 300, y: 300), scale: 1.0, screenScale: 2.0)
+        let sameLevel = (yarnLevelCheck.windowLevelRawForTest == OverlayWindowLevel.catAndYarn) && (testPanel.level.rawValue == OverlayWindowLevel.catAndYarn)
+        yarnLevelCheck.dismiss()
+        check(unpluggedResolved?.id == 101 && sameLevel, "拔屏幽灵防护回退在线屏且毛线球与猫同层 2001 (resolved=\(unpluggedResolved?.id ?? 0), sameLevel=\(sameLevel))")
+
+        // 43. 音频试听循环切短音立即停循环 + 10s 停机清理 engineNeedsStop + allowSleepLoop 一致性
+        let sndSuite = "local.catcursor.sndtest"
+        let sndDefaults = UserDefaults(suiteName: sndSuite)!
+        sndDefaults.removePersistentDomain(forName: sndSuite)
+        let sndPrefs = Preferences(defaults: sndDefaults)
+        sndPrefs.soundEnabled = true
+        sndPrefs.volume = 0.0
+        let testSnd = SoundEngine(preferences: sndPrefs)
+        let lazyNotAlloc = !testSnd.isEngineAllocatedForTest
+        var oldCbFired = false
+        testSnd.previewSound(.purr, coat: .black) { oldCbFired = true }
+        Thread.sleep(forTimeInterval: 0.12)
+        testSnd.previewSound(.pat, coat: .black)
+        // 泵送主队列 RunLoop 等待 DispatchQueue.main.async 回调（避免主线程信号量死等自己）
+        let cbDeadline = Date().addingTimeInterval(0.6)
+        while !oldCbFired && Date() < cbDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        let loopStoppedOnShort = !testSnd.isPreviewLoopActiveForTest && !testSnd.isLoopPlayingForTest
+        // 等待短音 pat 播完进入 1.5s pause 态后再校验 10s 停机清理 engineNeedsStop
+        Thread.sleep(forTimeInterval: 0.4)
+        testSnd.simulateIdleTickForTest(idleSeconds: 12.0)
+        let stoppedAfter10s = !testSnd.isEngineNeedsStopForTest && !testSnd.isIdleTimerRunningForTest
+        testSnd.syncLoops(state: .sleep, coat: .black, allowSleepLoop: false)
+        Thread.sleep(forTimeInterval: 0.08)
+        let sleepRespectsFlag = !testSnd.isLoopPlayingForTest
+        testSnd.stopAll(wait: true)
+        sndDefaults.removePersistentDomain(forName: sndSuite)
+        check(
+            lazyNotAlloc && oldCbFired && loopStoppedOnShort && stoppedAfter10s && sleepRespectsFlag,
+            "音频懒构造+试听切短音停循环+10s停机+allowSleepLoop 通过 (lazy=\(lazyNotAlloc), oldCb=\(oldCbFired), loopOff=\(loopStoppedOnShort), stop10s=\(stoppedAfter10s), sleepFlag=\(sleepRespectsFlag))"
+        )
+
+        // 44. Follower .loading 静止自动退出 + 40 连点 hitRingWorld 截断上限 6 不裁猫五官
+        let fLoad = Follower()
+        fLoad.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fLoad.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), systemBusy: true), scale: 1.16, hideTyping: false)
+        for _ in 0..<20 {
+            fLoad.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), systemBusy: true), scale: 1.16, hideTyping: false)
+        }
+        let enteredLoading = (fLoad.state == .loading)
+        for _ in 0..<90 {
+            fLoad.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), systemBusy: false), scale: 1.16, hideTyping: false)
+        }
+        let exitedLoading = enteredLoading && (fLoad.state != .loading)
+
+        let fSpam = Follower()
+        fSpam.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for _ in 0..<40 {
+            fSpam.step(dt: 0.008, sample: MouseSample(position: CGPoint(x: 400, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
+        }
+        let cappedRings = fSpam.hitRings.count <= Follower.maxHitRings && fSpam.hitRings.count > 0
+        vSolver.solve(pose: fSpam.currentPose, coat: CoatId.orange.config, renderScale: 1.16, highDetail: false, gridRes: CatRenderer.liveGridRes, viewScale: V4(112, 112, 0, -42), hitRings: fSpam.hitRings, out: vFrame)
+        let spamTotal = vFrame.backFXVertices.count + vFrame.stripeVertices.count + vFrame.faceVertices.count + vFrame.frontFXVertices.count
+        let faceKept = !vFrame.faceVertices.isEmpty && spamTotal <= CatRenderer.maxUnifiedVerts
+        check(exitedLoading && cappedRings && faceKept, ".loading 静止自动退出且 40 连点不挤掉五官 (exited=\(exitedLoading), rings=\(fSpam.hitRings.count), faceVerts=\(vFrame.faceVertices.count), total=\(spamTotal))")
+
+        // 45. CatMath.clamp 防 NaN/Inf + wrapAngle 无三角函数全区间等价
+        let clampNanOk = CatMath.clamp(.nan, 0.0, 1.0) == 0.0
+            && CatMath.clamp(-.infinity, 0.0, 1.0) == 0.0
+            && CatMath.clamp(.infinity, 0.0, 1.0) == 1.0
+        var wrapOk = true
+        for deg in stride(from: -1080, through: 1080, by: 15) {
+            let a = Float(deg) * CatMath.deg
+            let fast = CatMath.wrapAngle(a)
+            let ref = atan2(sin(a), cos(a))
+            if abs(fast - ref) > 1e-4 && abs(abs(fast - ref) - CatMath.tau) > 1e-4 {
+                wrapOk = false
+                break
+            }
+        }
+        wrapOk = wrapOk && CatMath.wrapAngle(.nan) == 0
+        check(clampNanOk && wrapOk, "CatMath.clamp 防 NaN/Inf 与 wrapAngle 无三角函数等价通过")
+
+        // 46. VectorVertex 16B 对齐 + 融合 Pass (rg16Float/r8Unorm/紧致 Quad) 黑/橘双猫像素校验
+        let stride16 = (MemoryLayout<VectorVertex>.stride == 16)
+        func hasNonTransparentCenter(_ coat: CoatId) -> Bool {
+            guard let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: 96, highDetail: false, viewScale: V4(56, 56, 0, -42)) else { return false }
+            var px = [UInt8](repeating: 0, count: 96 * 96 * 4)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let bi = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let c = CGContext(data: &px, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 96 * 4, space: cs, bitmapInfo: bi) else { return false }
+            c.draw(cg, in: CGRect(x: 0, y: 0, width: 96, height: 96))
+            var opaqueCount = 0
+            var i = 3
+            while i < px.count {
+                if px[i] > 200 { opaqueCount += 1 }
+                i += 4
+            }
+            return opaqueCount > 500
+        }
+        let blackPixelsOk = hasNonTransparentCenter(.black)
+        let orangePixelsOk = hasNonTransparentCenter(.orange)
+        check(stride16 && blackPixelsOk && orangePixelsOk, "VectorVertex 16B 对齐且融合 Pass 双猫渲染像素饱满 (stride=\(MemoryLayout<VectorVertex>.stride), black=\(blackPixelsOk), orange=\(orangePixelsOk))")
+
+        // 47. WindowStateProbe 刘海屏全屏高度容差校验 (<= 44pt)
+        let notchSizes = [CGSize(width: 1512, height: 982)]
+        let exactFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 0, width: 1512, height: 982), matching: notchSizes)
+        let notchFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 38, width: 1512, height: 944), matching: notchSizes)
+        let maxTolFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 44, width: 1512, height: 938), matching: notchSizes)
+        let notFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 60, width: 1512, height: 922), matching: notchSizes)
+        let narrowNotFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 0, width: 1400, height: 982), matching: notchSizes)
+        check(exactFS && notchFS && maxTolFS && notFS && narrowNotFS, "WindowStateProbe 刘海屏全屏高度兼容 (<=44pt) 校验通过")
+
+        // 48. 设置页预览/关于头像按 Tab 懒加载销毁 + 关闭音效开关复位试听状态
+        let uiSuite = "local.catcursor.uitest"
+        let uiDefaults = UserDefaults(suiteName: uiSuite)!
+        uiDefaults.removePersistentDomain(forName: uiSuite)
+        let uiPrefs = Preferences(defaults: uiDefaults)
+        var uiLazyOk = false
+        autoreleasepool {
+            let sc = SettingsWindowController(preferences: uiPrefs, soundEngine: SoundEngine.shared)
+            let initialUnloaded = !sc.isPreviewLoadedForTest && !sc.isAboutIconLoadedForTest
+            sc.forceLoadPreviewForTest(true)
+            let loadedOnTab1 = sc.isPreviewLoadedForTest
+            sc.selectTab(3)
+            let releasedPreviewAndLoadedAbout = !sc.isPreviewLoadedForTest && sc.isAboutIconLoadedForTest
+            sc.selectTab(2)
+            let releasedAbout = !sc.isAboutIconLoadedForTest
+            sc.setPlayingPreviewForTest(.purr)
+            sc.toggleSoundForTest(false)
+            let resetOnSoundOff = (sc.playingPreviewKindForTest == nil)
+            uiLazyOk = initialUnloaded && loadedOnTab1 && releasedPreviewAndLoadedAbout && releasedAbout && resetOnSoundOff
+            sc.close()
+        }
+        uiDefaults.removePersistentDomain(forName: uiSuite)
+        check(uiLazyOk, "设置页预览与关于头像按 Tab 懒加载释放且关音效复位试听态")
+
+        SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0
     }
 }

@@ -1,5 +1,4 @@
 import AppKit
-import CoreAudio
 import CoreGraphics
 import os
 
@@ -19,230 +18,18 @@ struct MouseSample {
     var menuOpen = false
 }
 
-/// CoreAudio 读取默认输出设备主音量（免权限，仅在后台 utility 队列调用）
-enum SystemVolumeReader {
-    static func read() -> Float? {
-        var dev = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else {
-            return nil
-        }
-        var vol: Float32 = 0
-        size = UInt32(MemoryLayout<Float32>.size)
-        addr = AudioObjectPropertyAddress(
-            mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &vol) == noErr else {
-            return nil
-        }
-        var muted: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        addr.mSelector = kAudioDevicePropertyMute
-        if AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &muted) == noErr, muted == 1 {
-            return 0
-        }
-        return vol
-    }
-}
-
-/// CoreAudio 事件驱动默认输出音量监听器（os_unfair_lock + 代际号隔离，锁外调用系统 API 防死锁与竞态）
-final class SystemVolumeWatcher {
-    private var lock = os_unfair_lock()
-    private var generation: UInt64 = 0
-    private var listenQueue: DispatchQueue?
-    private var onChange: ((Float) -> Void)?
-    private var watchedDevice: AudioDeviceID = 0
-    private var deviceListBlock: AudioObjectPropertyListenerBlock?
-    private var volumeBlock: AudioObjectPropertyListenerBlock?
-    private var _isWatching = false
-
-    var isWatching: Bool {
-        os_unfair_lock_lock(&lock)
-        let watching = _isWatching
-        os_unfair_lock_unlock(&lock)
-        return watching
-    }
-
-    private static let defaultDeviceAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    private static let volumeAddr = AudioObjectPropertyAddress(
-        mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    private static let muteAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyMute,
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain
-    )
-
-    deinit {
-        stop()
-    }
-
-    @discardableResult
-    func start(queue: DispatchQueue, onChange: @escaping (Float) -> Void) -> Bool {
-        stop()
-
-        os_unfair_lock_lock(&lock)
-        generation &+= 1
-        let gen = generation
-        listenQueue = queue
-        self.onChange = onChange
-        os_unfair_lock_unlock(&lock)
-
-        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.rebindDefaultDevice(expectedGen: gen)
-        }
-        let volBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self else { return }
-            os_unfair_lock_lock(&self.lock)
-            let valid = (self.generation == gen)
-            let cb = valid ? self.onChange : nil
-            os_unfair_lock_unlock(&self.lock)
-            guard let cb, let v = SystemVolumeReader.read() else { return }
-            cb(v)
-        }
-
-        var addr = Self.defaultDeviceAddr
-        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, devBlock)
-        guard status == noErr else {
-            os_unfair_lock_lock(&lock)
-            if generation == gen {
-                listenQueue = nil
-                self.onChange = nil
-            }
-            os_unfair_lock_unlock(&lock)
-            return false
-        }
-
-        os_unfair_lock_lock(&lock)
-        if generation != gen {
-            os_unfair_lock_unlock(&lock)
-            var rmAddr = Self.defaultDeviceAddr
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &rmAddr, queue, devBlock)
-            return false
-        }
-        deviceListBlock = devBlock
-        volumeBlock = volBlock
-        os_unfair_lock_unlock(&lock)
-
-        return rebindDefaultDevice(expectedGen: gen)
-    }
-
-    @discardableResult
-    func rebindForTest() -> Bool {
-        os_unfair_lock_lock(&lock)
-        let gen = generation
-        os_unfair_lock_unlock(&lock)
-        return rebindDefaultDevice(expectedGen: gen)
-    }
-
-    @discardableResult
-    private func rebindDefaultDevice(expectedGen gen: UInt64) -> Bool {
-        os_unfair_lock_lock(&lock)
-        guard generation == gen, let queue = listenQueue, let vBlock = volumeBlock else {
-            os_unfair_lock_unlock(&lock)
-            return false
-        }
-        let oldDev = watchedDevice
-        watchedDevice = 0
-        _isWatching = false
-        os_unfair_lock_unlock(&lock)
-
-        if oldDev != 0 {
-            var vAddr = Self.volumeAddr
-            AudioObjectRemovePropertyListenerBlock(oldDev, &vAddr, queue, vBlock)
-            var mAddr = Self.muteAddr
-            AudioObjectRemovePropertyListenerBlock(oldDev, &mAddr, queue, vBlock)
-        }
-
-        var newDev = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = Self.defaultDeviceAddr
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &newDev) == noErr,
-              newDev != 0 else {
-            return false
-        }
-
-        var vAddr = Self.volumeAddr
-        let vStatus = AudioObjectAddPropertyListenerBlock(newDev, &vAddr, queue, vBlock)
-        var mAddr = Self.muteAddr
-        let mStatus = AudioObjectAddPropertyListenerBlock(newDev, &mAddr, queue, vBlock)
-        guard vStatus == noErr || mStatus == noErr else {
-            return false
-        }
-
-        os_unfair_lock_lock(&lock)
-        if generation == gen {
-            watchedDevice = newDev
-            _isWatching = true
-            os_unfair_lock_unlock(&lock)
-            return true
-        }
-        os_unfair_lock_unlock(&lock)
-
-        // 并发 stop() 或新一轮 start() 已推进代际号，立刻清理刚刚挂载的监听器防泄露
-        if vStatus == noErr {
-            var rmV = Self.volumeAddr
-            AudioObjectRemovePropertyListenerBlock(newDev, &rmV, queue, vBlock)
-        }
-        if mStatus == noErr {
-            var rmM = Self.muteAddr
-            AudioObjectRemovePropertyListenerBlock(newDev, &rmM, queue, vBlock)
-        }
-        return false
-    }
-
-    func stop() {
-        os_unfair_lock_lock(&lock)
-        generation &+= 1
-        _isWatching = false
-        let oldDev = watchedDevice
-        let oldQueue = listenQueue
-        let oldDevBlock = deviceListBlock
-        let oldVolBlock = volumeBlock
-        watchedDevice = 0
-        listenQueue = nil
-        deviceListBlock = nil
-        volumeBlock = nil
-        onChange = nil
-        os_unfair_lock_unlock(&lock)
-
-        if let queue = oldQueue {
-            if oldDev != 0, let vBlock = oldVolBlock {
-                var vAddr = Self.volumeAddr
-                AudioObjectRemovePropertyListenerBlock(oldDev, &vAddr, queue, vBlock)
-                var mAddr = Self.muteAddr
-                AudioObjectRemovePropertyListenerBlock(oldDev, &mAddr, queue, vBlock)
-            }
-            if let devBlock = oldDevBlock {
-                var addr = Self.defaultDeviceAddr
-                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, devBlock)
-            }
-        }
-    }
-}
-
-/// 零权限全局输入监控（事件即时唤醒 + Counter 兜底去重 + 后台 IPC 轮询，主线程零阻塞）
+/// 零权限全局输入监控（组合 SystemVolumeWatcher 与 WindowStateProbe、全异步音量初始化、代际校验、标量点击计数、80ms 键盘计数降频）
 final class InputMonitor {
     /// 当收到鼠标点击/移动/滚轮等即时输入时在主线程回调，立刻唤醒高帧率并推帧
     var onUrgentInput: ((_ isClick: Bool) -> Void)?
-    /// 前台全屏应用状态翻转时在主线程回调（true=检测到覆盖任一屏幕的普通全屏窗口）
+    /// 前台全屏应用状态翻转时在主线程回调
     var onFullscreenChange: ((Bool) -> Void)?
 
-    private var prevMouseCounts: [UInt32] = [0, 0, 0]
+    private var prevMouseCounts: (l: UInt32, r: UInt32, o: UInt32) = (0, 0, 0)
     private var prevKeyCount: UInt32 = 0
+    private var lastKeyPollTime: CFTimeInterval = 0
+    private static let keyPollInterval: CFTimeInterval = 0.08
+
     /// 单键事件去重器：按 ev.eventNumber 过滤 Global/Local 双监听对同一点击的重复回调
     struct EventDeduplicator {
         var lastEventNumber: Int = Int.min
@@ -256,15 +43,17 @@ final class InputMonitor {
         }
     }
 
-    /// 当全局 NSEvent 鼠标监听已就绪时，独占采用零延迟事件通道，彻底屏蔽存在 >200ms 延迟的 CGEventSource counter；
-    /// 仅在全局监听返回 nil 时降级使用 counter 差值兜底。
     static func resolveClickCount(hasGlobalMonitor: Bool, eventClicks: Int, counterDelta: Int) -> Int {
         hasGlobalMonitor ? eventClicks : counterDelta
     }
 
-    private var eventDedup: [EventDeduplicator] = [EventDeduplicator(), EventDeduplicator(), EventDeduplicator()]
+    private var dedupL = EventDeduplicator()
+    private var dedupR = EventDeduplicator()
+    private var dedupO = EventDeduplicator()
     private var hasGlobalClickMonitor = false
-    private var eventClicks: [Int] = [0, 0, 0]
+    private var eventClickL = 0
+    private var eventClickR = 0
+    private var eventClickO = 0
     private var pendingScroll: Float = 0
     private var lastMoveWakeTime: CFTimeInterval = 0
     private let traceClicks = ProcessInfo.processInfo.environment["CATCURSOR_TRACE_CLICKS"] == "1"
@@ -275,7 +64,9 @@ final class InputMonitor {
     private let pollQueue = DispatchQueue(label: "catcursor.slowpoll", qos: .utility)
     private let volumeWatcher = SystemVolumeWatcher()
     private var pollTimer: DispatchSourceTimer?
+    private var workspaceDebounceWork: DispatchWorkItem?
     private var stateLock = os_unfair_lock()
+    private var pollGeneration: UInt64 = 0
     private var sharedLastVolume: Float?
     private var sharedPendingVolume: Float?
     private var sharedMenuOpen = false
@@ -284,17 +75,21 @@ final class InputMonitor {
     private var sharedScreenSizes: [CGSize] = []
     private var sharedLastActivityUptime: CFTimeInterval = 0
     private var lastActivityWriteUptime: CFTimeInterval = 0
+    /// 仅在串行 `pollQueue` 访问
     private var idlePollTick = 0
-    private static let ignoredFullscreenOwners: Set<String> = ["Window Server", "Dock", "Finder", "Wallpaper", "Control Center"]
     private let myPID = ProcessInfo.processInfo.processIdentifier
     private var lastTrackTyping = true
 
-    /// 智能窗口列表轮询门控：闲置且无菜单时未开全屏避让直接 0 次 WindowServer IPC，开全屏则降频至每 2.25s（切换应用立即触发）
     static func shouldQueryWindowList(idleSeconds: Double, checkFullscreen: Bool, menuCurrentlyOpen: Bool, idleTick: Int) -> Bool {
         if idleSeconds > 2.5 && !menuCurrentlyOpen {
             return checkFullscreen ? (idleTick % 3 == 0) : false
         }
         return true
+    }
+
+    static func shouldIgnoreLocalEvent(windowLevelRaw: Int?) -> Bool {
+        guard let level = windowLevelRaw else { return false }
+        return level < OverlayWindowLevel.appBoundary
     }
 
     func updateScreenFrames(_ frames: [CGRect]) {
@@ -312,39 +107,65 @@ final class InputMonitor {
         os_unfair_lock_unlock(&stateLock)
     }
 
-    /// 供测试与本地监听复用：判断窗口是否属于应忽略的普通应用窗口（如设置面板）
-    static func shouldIgnoreLocalEvent(windowLevelRaw: Int?) -> Bool {
-        guard let level = windowLevelRaw else { return false }
-        return level < 2000
+    /// 重置全屏缓存状态（锁屏恢复/开关重启时与协调器保持一致，杜绝滞留）
+    func resetFullscreenState() {
+        os_unfair_lock_lock(&stateLock)
+        sharedFullscreenActive = false
+        os_unfair_lock_unlock(&stateLock)
     }
 
     private var busyUntil: CFTimeInterval = 0
     private var started = false
+
+    deinit {
+        stop()
+    }
 
     func start() {
         guard !started else { return }
         started = true
         prevMouseCounts = readMouseCounts()
         prevKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
-        eventDedup = [EventDeduplicator(), EventDeduplicator(), EventDeduplicator()]
-        eventClicks = [0, 0, 0]
+        lastKeyPollTime = CACurrentMediaTime()
+        dedupL = EventDeduplicator()
+        dedupR = EventDeduplicator()
+        dedupO = EventDeduplicator()
+        eventClickL = 0
+        eventClickR = 0
+        eventClickO = 0
         hasGlobalClickMonitor = false
         pendingScroll = 0
 
         os_unfair_lock_lock(&stateLock)
-        sharedLastVolume = SystemVolumeReader.read()
+        pollGeneration &+= 1
+        let gen = pollGeneration
+        sharedLastVolume = nil
         sharedPendingVolume = nil
         sharedMenuOpen = false
         sharedFullscreenActive = false
         sharedLastActivityUptime = ProcessInfo.processInfo.systemUptime
         lastActivityWriteUptime = sharedLastActivityUptime
-        idlePollTick = 0
         os_unfair_lock_unlock(&stateLock)
 
-        // 优先启用 CoreAudio 事件监听（0 次轮询 RPC，调节音量 <10ms 即时触发喵叫）
+        // 初始音量读取与 CoreAudio 监听器绑定全部移入异步 pollQueue（主线程 0 CoreAudio IPC）
+        pollQueue.async { [weak self] in
+            guard let self else { return }
+            self.idlePollTick = 0
+            let initVol = SystemVolumeReader.read()
+            os_unfair_lock_lock(&self.stateLock)
+            if self.pollGeneration == gen {
+                self.sharedLastVolume = initVol
+            }
+            os_unfair_lock_unlock(&self.stateLock)
+        }
+
         volumeWatcher.start(queue: pollQueue) { [weak self] newVol in
             guard let self else { return }
             os_unfair_lock_lock(&self.stateLock)
+            guard self.pollGeneration == gen else {
+                os_unfair_lock_unlock(&self.stateLock)
+                return
+            }
             if let old = self.sharedLastVolume, abs(old - newVol) > 0.004 {
                 self.sharedPendingVolume = newVol
             }
@@ -353,10 +174,9 @@ final class InputMonitor {
         }
 
         let timer = DispatchSource.makeTimerSource(queue: pollQueue)
-        // 降频至 0.75s，降低多窗口场景下 CGWindowListCopyWindowInfo 对 WindowServer 的锁竞争
         timer.schedule(deadline: .now() + 0.05, repeating: 0.75)
         timer.setEventHandler { [weak self] in
-            self?.backgroundSlowPoll()
+            self?.backgroundSlowPoll(expectedGen: gen)
         }
         timer.resume()
         pollTimer = timer
@@ -373,8 +193,7 @@ final class InputMonitor {
             monitors.append(g)
         }
         if let l = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { ev in
-            // 设置面板等普通层级窗口内的滚轮操作不触发桌面猫咪翻滚
-            if let win = ev.window, win.level.rawValue < 2000 {
+            if let win = ev.window, win.level.rawValue < OverlayWindowLevel.appBoundary {
                 return ev
             }
             onScroll(ev)
@@ -383,37 +202,43 @@ final class InputMonitor {
             monitors.append(l)
         }
 
-        // 免权限全局/本地鼠标点击与移动即时监听（macOS 27.2.1 实测 AXIsProcessTrusted==false 仍可用）
         let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged]
         let onMouse: (NSEvent) -> Void = { [weak self] ev in
             guard let self else { return }
-            let idx: Int
             switch ev.type {
-            case .leftMouseDown:  idx = 0
-            case .rightMouseDown: idx = 1
-            case .otherMouseDown: idx = 2
+            case .leftMouseDown:
+                guard self.dedupL.accept(eventNumber: ev.eventNumber) else {
+                    if self.traceClicks { print(String(format: "[click-ev] btn=0 num=%ld DUP ignored", ev.eventNumber)) }
+                    return
+                }
+                self.eventClickL += 1
+                if self.traceClicks { print(String(format: "[click-ev] btn=0 num=%ld", ev.eventNumber)) }
+                self.notifyUrgent(isClick: true)
+            case .rightMouseDown:
+                guard self.dedupR.accept(eventNumber: ev.eventNumber) else {
+                    if self.traceClicks { print(String(format: "[click-ev] btn=1 num=%ld DUP ignored", ev.eventNumber)) }
+                    return
+                }
+                self.eventClickR += 1
+                if self.traceClicks { print(String(format: "[click-ev] btn=1 num=%ld", ev.eventNumber)) }
+                self.notifyUrgent(isClick: true)
+            case .otherMouseDown:
+                guard self.dedupO.accept(eventNumber: ev.eventNumber) else {
+                    if self.traceClicks { print(String(format: "[click-ev] btn=2 num=%ld DUP ignored", ev.eventNumber)) }
+                    return
+                }
+                self.eventClickO += 1
+                if self.traceClicks { print(String(format: "[click-ev] btn=2 num=%ld", ev.eventNumber)) }
+                self.notifyUrgent(isClick: true)
             default:
                 self.notifyUrgent(isClick: false)
-                return
             }
-            guard self.eventDedup[idx].accept(eventNumber: ev.eventNumber) else {
-                if self.traceClicks {
-                    print(String(format: "[click-ev] btn=%d num=%ld DUP ignored", idx, ev.eventNumber))
-                }
-                return
-            }
-            self.eventClicks[idx] += 1
-            if self.traceClicks {
-                print(String(format: "[click-ev] btn=%d num=%ld", idx, ev.eventNumber))
-            }
-            self.notifyUrgent(isClick: true)
         }
         if let gm = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: onMouse) {
             hasGlobalClickMonitor = true
             monitors.append(gm)
         }
         if let lm = NSEvent.addLocalMonitorForEvents(matching: clickMask, handler: { ev in
-            // 过滤设置面板等普通层级窗口内的鼠标点击，避免点击按钮误触发桌面猫拍爪
             if (ev.type == .leftMouseDown || ev.type == .rightMouseDown || ev.type == .otherMouseDown),
                Self.shouldIgnoreLocalEvent(windowLevelRaw: ev.window?.level.rawValue) {
                 return ev
@@ -432,13 +257,26 @@ final class InputMonitor {
             guard let self else { return }
             self.busyUntil = min(self.busyUntil, CACurrentMediaTime() + 0.8)
             self.markActivity(force: true)
-            self.pollQueue.async { [weak self] in self?.backgroundSlowPoll() }
+            self.scheduleWorkspacePoll(expectedGen: gen)
         })
         observers.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.markActivity(force: true)
-            self.pollQueue.async { [weak self] in self?.backgroundSlowPoll() }
+            self.scheduleWorkspacePoll(expectedGen: gen)
         })
+    }
+
+    /// 150ms 防抖合并应用切换/启动触发的窗口探测，避免 Cmd+Tab 快速切换风暴
+    private func scheduleWorkspacePoll(expectedGen gen: UInt64) {
+        workspaceDebounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pollQueue.async { [weak self] in
+                self?.backgroundSlowPoll(expectedGen: gen)
+            }
+        }
+        workspaceDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     private func markActivity(force: Bool) {
@@ -468,6 +306,14 @@ final class InputMonitor {
         guard started else { return }
         started = false
         hasGlobalClickMonitor = false
+        workspaceDebounceWork?.cancel()
+        workspaceDebounceWork = nil
+        os_unfair_lock_lock(&stateLock)
+        pollGeneration &+= 1
+        sharedFullscreenActive = false
+        sharedMenuOpen = false
+        os_unfair_lock_unlock(&stateLock)
+
         volumeWatcher.stop()
         pollTimer?.cancel()
         pollTimer = nil
@@ -477,25 +323,28 @@ final class InputMonitor {
         observers.removeAll()
     }
 
-    private func readMouseCounts() -> [UInt32] {
-        [
+    private func readMouseCounts() -> (l: UInt32, r: UInt32, o: UInt32) {
+        (
             CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown),
             CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown),
-            CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown),
-        ]
+            CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown)
+        )
     }
 
-    private func backgroundSlowPoll() {
+    private func backgroundSlowPoll(expectedGen gen: UInt64) {
         autoreleasepool {
-            // 仅当 CoreAudio 事件监听未就绪时才回退轮询音量
-            let vol: Float? = volumeWatcher.isWatching ? nil : SystemVolumeReader.read()
             os_unfair_lock_lock(&stateLock)
+            guard pollGeneration == gen else {
+                os_unfair_lock_unlock(&stateLock)
+                return
+            }
             let screenSizes = sharedScreenSizes
             let checkFullscreen = sharedFullscreenCheckEnabled
             let wasMenuOpen = sharedMenuOpen
             let lastAct = sharedLastActivityUptime
             os_unfair_lock_unlock(&stateLock)
 
+            let vol: Float? = volumeWatcher.isWatching ? nil : SystemVolumeReader.read()
             let idleSec = ProcessInfo.processInfo.systemUptime - lastAct
             let curTick = idlePollTick
             idlePollTick &+= 1
@@ -506,79 +355,40 @@ final class InputMonitor {
                 idleTick: curTick
             )
 
-            var isMenu = wasMenuOpen
-            var isFullscreen = false
-            var queriedWindows = false
+            var result: WindowProbeResult?
             if shouldQuery {
-                queriedWindows = true
-                isMenu = false
-                if let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) {
-                    let count = CFArrayGetCount(rawList)
-                    let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
-                    let keyOwnerPID = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
-                    let keyAlpha = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
-                    let keyOwnerName = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
-                    let keyBounds = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
-
-                    for idx in 0..<count {
-                        guard let ptr = CFArrayGetValueAtIndex(rawList, idx) else { continue }
-                        let dict = unsafeBitCast(ptr, to: CFDictionary.self)
-                        var layerNum: Int = -1
-                        if let lPtr = CFDictionaryGetValue(dict, keyLayer) {
-                            CFNumberGetValue(unsafeBitCast(lPtr, to: CFNumber.self), .intType, &layerNum)
-                        }
-                        if layerNum == 101 {
-                            isMenu = true
-                            if !checkFullscreen { break }
-                            continue
-                        }
-                        if checkFullscreen && !isFullscreen && layerNum == 0 && !screenSizes.isEmpty {
-                            if let pPtr = CFDictionaryGetValue(dict, keyOwnerPID) {
-                                var pid: pid_t = 0
-                                CFNumberGetValue(unsafeBitCast(pPtr, to: CFNumber.self), .sInt32Type, &pid)
-                                if pid == myPID { continue }
-                            }
-                            if let aPtr = CFDictionaryGetValue(dict, keyAlpha) {
-                                var alpha: Double = 1.0
-                                CFNumberGetValue(unsafeBitCast(aPtr, to: CFNumber.self), .doubleType, &alpha)
-                                if alpha <= 0.9 { continue }
-                            }
-                            if let nPtr = CFDictionaryGetValue(dict, keyOwnerName) {
-                                let owner = unsafeBitCast(nPtr, to: CFString.self) as String
-                                if Self.ignoredFullscreenOwners.contains(owner) { continue }
-                            }
-                            if let bPtr = CFDictionaryGetValue(dict, keyBounds) {
-                                let bDict = unsafeBitCast(bPtr, to: CFDictionary.self)
-                                if let rect = CGRect(dictionaryRepresentation: bDict),
-                                   screenSizes.contains(where: { abs(rect.width - $0.width) <= 2.0 && abs(rect.height - $0.height) <= 2.0 }) {
-                                    isFullscreen = true
-                                }
-                            }
-                        }
-                    }
-                }
+                result = WindowStateProbe.probe(myPID: myPID, screenSizes: screenSizes, checkFullscreen: checkFullscreen)
             }
 
             var fullscreenChanged: Bool?
             os_unfair_lock_lock(&stateLock)
+            guard pollGeneration == gen else {
+                os_unfair_lock_unlock(&stateLock)
+                return
+            }
             if let v = vol {
                 if let old = sharedLastVolume, abs(old - v) > 0.004 {
                     sharedPendingVolume = v
                 }
                 sharedLastVolume = v
             }
-            if queriedWindows {
-                sharedMenuOpen = isMenu
-                if checkFullscreen && isFullscreen != sharedFullscreenActive {
-                    sharedFullscreenActive = isFullscreen
-                    fullscreenChanged = isFullscreen
+            if let res = result {
+                sharedMenuOpen = res.menuOpen
+                if checkFullscreen && res.fullscreenActive != sharedFullscreenActive {
+                    sharedFullscreenActive = res.fullscreenActive
+                    fullscreenChanged = res.fullscreenActive
                 }
             }
             os_unfair_lock_unlock(&stateLock)
 
             if let flag = fullscreenChanged {
                 DispatchQueue.main.async { [weak self] in
-                    self?.onFullscreenChange?(flag)
+                    guard let self else { return }
+                    os_unfair_lock_lock(&self.stateLock)
+                    let valid = (self.pollGeneration == gen)
+                    os_unfair_lock_unlock(&self.stateLock)
+                    guard valid else { return }
+                    self.onFullscreenChange?(flag)
                 }
             }
         }
@@ -592,38 +402,47 @@ final class InputMonitor {
         s.rightHeld = (buttons & 2) != 0
         s.otherHeld = (buttons & 4) != 0
 
-        // 全局 NSEvent 监听就绪时独占点击通道（省掉每秒 ~360 次 IPC 并彻底避免延迟 >200ms 的 counter 误触发）
-        var emitted = [0, 0, 0]
+        let outL: Int
+        let outR: Int
+        let outO: Int
         if hasGlobalClickMonitor {
-            for i in 0..<3 {
-                emitted[i] = Self.resolveClickCount(hasGlobalMonitor: true, eventClicks: eventClicks[i], counterDelta: 0)
-            }
+            outL = Self.resolveClickCount(hasGlobalMonitor: true, eventClicks: eventClickL, counterDelta: 0)
+            outR = Self.resolveClickCount(hasGlobalMonitor: true, eventClicks: eventClickR, counterDelta: 0)
+            outO = Self.resolveClickCount(hasGlobalMonitor: true, eventClicks: eventClickO, counterDelta: 0)
         } else {
             let mc = readMouseCounts()
-            for i in 0..<3 {
-                let raw = mc[i] &- prevMouseCounts[i]
-                let cDelta = raw <= 16 ? Int(raw) : 0
-                emitted[i] = Self.resolveClickCount(hasGlobalMonitor: false, eventClicks: eventClicks[i], counterDelta: cDelta)
-            }
+            let dl = mc.l &- prevMouseCounts.l
+            let dr = mc.r &- prevMouseCounts.r
+            let doCnt = mc.o &- prevMouseCounts.o
+            outL = Self.resolveClickCount(hasGlobalMonitor: false, eventClicks: eventClickL, counterDelta: dl <= 16 ? Int(dl) : 0)
+            outR = Self.resolveClickCount(hasGlobalMonitor: false, eventClicks: eventClickR, counterDelta: dr <= 16 ? Int(dr) : 0)
+            outO = Self.resolveClickCount(hasGlobalMonitor: false, eventClicks: eventClickO, counterDelta: doCnt <= 16 ? Int(doCnt) : 0)
             prevMouseCounts = mc
         }
-        if traceClicks && (emitted[0] > 0 || emitted[1] > 0 || emitted[2] > 0) {
-            print(String(format: "[click-sample] global=%d out=[%d,%d,%d]", hasGlobalClickMonitor ? 1 : 0, emitted[0], emitted[1], emitted[2]))
+        if traceClicks && (outL > 0 || outR > 0 || outO > 0) {
+            print(String(format: "[click-sample] global=%d out=[%d,%d,%d]", hasGlobalClickMonitor ? 1 : 0, outL, outR, outO))
         }
-        eventClicks = [0, 0, 0]
-        s.leftClicks = emitted[0]
-        s.rightClicks = emitted[1]
-        s.otherClicks = emitted[2]
+        eventClickL = 0
+        eventClickR = 0
+        eventClickO = 0
+        s.leftClicks = outL
+        s.rightClicks = outR
+        s.otherClicks = outO
 
+        let now = CACurrentMediaTime()
         if trackTyping {
-            let kc = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
             if !lastTrackTyping {
-                // 从关闭切回开启时同步基线，避免把历史敲击数一次性算作打字
+                prevKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+                lastKeyPollTime = now
                 s.keyPresses = 0
-            } else {
+            } else if now - lastKeyPollTime >= Self.keyPollInterval {
+                let kc = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
                 s.keyPresses = Int(kc &- prevKeyCount)
+                prevKeyCount = kc
+                lastKeyPollTime = now
+            } else {
+                s.keyPresses = 0
             }
-            prevKeyCount = kc
             lastTrackTyping = true
         } else {
             s.keyPresses = 0
@@ -639,7 +458,7 @@ final class InputMonitor {
         s.menuOpen = sharedMenuOpen
         os_unfair_lock_unlock(&stateLock)
 
-        s.systemBusy = CACurrentMediaTime() < busyUntil
+        s.systemBusy = now < busyUntil
         return s
     }
 }

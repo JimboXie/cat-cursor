@@ -3,16 +3,18 @@ import Carbon.HIToolbox
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let preferences = Preferences.shared
-    private let soundEngine = SoundEngine.shared
-    private let renderer = CatRenderer.shared
+    private lazy var preferences = Preferences.shared
+    private lazy var soundEngine = SoundEngine.shared
+    private lazy var renderer = CatRenderer.shared
     private lazy var coordinator = OverlayCoordinator(
         preferences: preferences,
         soundEngine: soundEngine,
         renderer: renderer
     )
+    private var cachedStatusIcons: [CoatId: NSImage] = [:]
     private var settingsController: SettingsWindowController?
     private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyHandlerRef: EventHandlerRef?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
 
@@ -36,11 +38,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             UnregisterEventHotKey(hk)
             hotKeyRef = nil
         }
-        coordinator.stop()
+        if let handler = hotKeyHandlerRef {
+            RemoveEventHandler(handler)
+            hotKeyHandlerRef = nil
+        }
+        coordinator.stop(waitAudio: true)
         SystemPointer.show()
     }
 
-    /// 捕获 SIGTERM / SIGINT 确保任何优雅中止都能恢复系统光标
     private func installSignalHandlers() {
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
@@ -65,13 +70,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusIcon()
     }
 
+    private func statusIcon(for coat: CoatId) -> NSImage? {
+        if let cached = cachedStatusIcons[coat] {
+            return cached
+        }
+        guard let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: 44, highDetail: false, viewScale: V4(42, 42, 0, -48)) else {
+            return nil
+        }
+        let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
+        img.isTemplate = false
+        cachedStatusIcons[coat] = img
+        return img
+    }
+
     private func refreshStatusIcon() {
         autoreleasepool {
             guard let btn = statusItem.button else { return }
             let coat = preferences.coat
-            if let cg = renderer.renderAvatarIcon(coat: coat, pixelSize: 44, highDetail: false, viewScale: V4(42, 42, 0, -48)) {
-                let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
-                img.isTemplate = false
+            if let img = statusIcon(for: coat) {
                 btn.image = img
                 btn.title = ""
             } else {
@@ -95,7 +111,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 右击弹出精简 4 项菜单：暂停猫咪 / 扔出毛线球 / 设置 / 退出
     private func popupContextMenu(from button: NSStatusBarButton) {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -109,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         addItem(prefs.enabled ? "暂停猫咪" : "启用猫咪", #selector(toggleEnabled), key: "c", mods: [.control, .option, .command])
-        addItem(coordinator.yarnPanel.isPresent ? "收起毛线球" : "扔出毛线球", #selector(toggleYarn))
+        addItem(coordinator.isYarnPresent ? "收起毛线球" : "扔出毛线球", #selector(toggleYarn))
         menu.addItem(.separator())
         addItem("设置…", #selector(openSettings), key: ",", mods: [.command])
         menu.addItem(.separator())
@@ -122,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setEnabled(_ enabled: Bool) {
         preferences.enabled = enabled
-        if enabled { coordinator.start() } else { coordinator.stop() }
+        if enabled { coordinator.start() } else { coordinator.stop(waitAudio: false) }
         refreshStatusIcon()
         settingsController?.syncEnabledState(enabled)
     }
@@ -142,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
-        let sc = SettingsWindowController(preferences: preferences, soundEngine: soundEngine, renderer: renderer)
+        let sc = SettingsWindowController(preferences: preferences, soundEngine: soundEngine)
         sc.onClose = { [weak self] in
             self?.settingsController = nil
         }
@@ -157,10 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.coordinator.refreshScale()
         }
         sc.onCursorHideChanged = { [weak self] in
-            guard let self else { return }
-            if !self.preferences.hideNativeCursor {
-                self.coordinator.pointerOverlay.restore()
-            }
+            self?.coordinator.refreshCursorHide()
         }
         sc.onPauseFullscreenChanged = { [weak self] in
             self?.coordinator.refreshFullscreenPause()
@@ -175,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
-        coordinator.stop()
+        coordinator.stop(waitAudio: true)
         SystemPointer.show()
         NSApp.terminate(nil)
     }
@@ -191,7 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             1, &spec,
             Unmanaged.passUnretained(self).toOpaque(),
-            nil
+            &hotKeyHandlerRef
         )
         RegisterEventHotKey(
             UInt32(kVK_ANSI_C),

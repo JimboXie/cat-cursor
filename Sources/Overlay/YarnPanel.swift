@@ -1,7 +1,14 @@
 import AppKit
 import CoreGraphics
 
-/// 按需创建的独立毛线球透明浮窗（仅命中球体区域接管左键拖拽/右键收起，静止时 0 重绘）
+/// 阻止 AppKit 将毛线球推离菜单栏或边缘
+private final class UnconstrainedYarnPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+/// 按需创建的独立毛线球透明浮窗（与猫本体同层 2001，仅命中球体区域接管左键拖拽/右键收起，静止时 0 重绘）
 final class YarnPanel {
     let physics = YarnPhysics()
     private var panel: NSPanel?
@@ -10,22 +17,24 @@ final class YarnPanel {
     private var lastOrderedAboveCat: Bool?
     private var lastRelativeWindowNumber = 0
     private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var lastScale: CGFloat = 0
 
     var isPresent: Bool { panel != nil }
     var isMoving: Bool { physics.moving }
+    var windowLevelRawForTest: Int { panel?.level.rawValue ?? OverlayWindowLevel.catAndYarn }
 
-    func toggle(at pos: CGPoint, scale: Float) {
+    func toggle(at pos: CGPoint, scale: Float, screenScale: CGFloat = 2.0) {
         if isPresent {
             dismiss()
         } else {
-            spawn(at: pos, scale: scale)
+            spawn(at: pos, scale: scale, screenScale: screenScale)
         }
     }
 
-    func spawn(at pos: CGPoint, scale: Float) {
+    func spawn(at pos: CGPoint, scale: Float, screenScale: CGFloat = 2.0) {
         if panel == nil {
             let sz = CGSize(width: panelSize, height: panelSize)
-            let w = NSPanel(
+            let w = UnconstrainedYarnPanel(
                 contentRect: CGRect(origin: .zero, size: sz),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
@@ -39,10 +48,11 @@ final class YarnPanel {
             w.isReleasedWhenClosed = false
             w.animationBehavior = .none
             w.sharingType = .none
-            w.level = NSWindow.Level(rawValue: 2000)
+            w.level = OverlayWindowLevel.catAndYarnLevel
             w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
 
             let yv = YarnView(frame: CGRect(origin: .zero, size: sz))
+            yv.wantsLayer = true
             yv.owner = self
             w.contentView = yv
             panel = w
@@ -51,8 +61,10 @@ final class YarnPanel {
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        lastScale = max(1.0, screenScale)
+        view?.layer?.contentsScale = lastScale
         physics.spawn(at: pos, scale: scale)
-        placeWindow()
+        placeWindow(screenScale: lastScale)
         panel?.orderFrontRegardless()
         view?.needsDisplay = true
     }
@@ -67,17 +79,23 @@ final class YarnPanel {
         view = nil
     }
 
-    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, catPos: CGPoint, catWindowNumber: Int, visibleScreenFrames: [CGRect]) {
+    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, screenScale: CGFloat, catPos: CGPoint, catWindowNumber: Int, visibleScreenFrames: [CGRect]) {
         guard let panel, let view else { return }
         physics.scale = scale
+        let bs = max(1.0, screenScale)
+        if abs(bs - lastScale) >= 0.01 {
+            lastScale = bs
+            view.layer?.contentsScale = bs
+            view.needsDisplay = true
+        }
         let wasMoving = physics.moving
         physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screens: visibleScreenFrames)
 
         if wasMoving || physics.moving {
-            placeWindow()
+            placeWindow(screenScale: bs)
             view.needsDisplay = true
         }
-        // 按 Y（地面深度）动态排序毛线球与猫的前后遮挡，仅在相对关系变化时调用 WindowServer order
+        // 按 Y（地面深度）动态排序毛线球与猫的前后遮挡（同属 level 2001）
         let shouldBeAbove = physics.center.y < catPos.y
         if lastOrderedAboveCat != shouldBeAbove || lastRelativeWindowNumber != catWindowNumber {
             lastOrderedAboveCat = shouldBeAbove
@@ -86,10 +104,11 @@ final class YarnPanel {
         }
     }
 
-    private func placeWindow() {
+    private func placeWindow(screenScale: CGFloat) {
         guard let panel else { return }
-        let nx = ((physics.center.x - panelSize * 0.5) * 2.0).rounded() * 0.5
-        let ny = ((physics.center.y - panelSize * 0.5) * 2.0).rounded() * 0.5
+        let bs = max(1.0, screenScale)
+        let nx = ((physics.center.x - panelSize * 0.5) * bs).rounded() / bs
+        let ny = ((physics.center.y - panelSize * 0.5) * bs).rounded() / bs
         let next = CGPoint(x: nx, y: ny)
         guard next != lastOrigin else { return }
         lastOrigin = next

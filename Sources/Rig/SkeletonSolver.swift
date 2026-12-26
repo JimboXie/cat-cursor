@@ -91,13 +91,14 @@ final class SkeletonSolver {
         var mY: Float      // gradY
         var dz2: Float     // _
         var maxBoundSq: Float // Pq
-        var radiusEst: Float  // wq
         var shX: Float
         var shZ: Float
         var sh00: Float
         var sh01: Float
         var sh11: Float
-        var shMinR: Float
+        var rx: Float
+        var ry: Float
+        var hasShadow: Bool
     }
 
     struct RawPartRange {
@@ -182,6 +183,7 @@ final class SkeletonSolver {
     var scratchBandRun: [StripeSample] = []
     var scratchBandArcLen: [Float] = []
     var scratchFaceDecals: [FaceDecalPt] = []
+    var fxScratch = VectorFXScratch()
     private var scratchLegEndIndices: [Int] = []
     private var scratchLegs: [SolvedLeg] = []
     private var allEllipsoidMinX: Float = 0
@@ -198,6 +200,61 @@ final class SkeletonSolver {
         a.reserveCapacity(32)
         return a
     }
+    // 预计算尾巴半径与猫耳叶形截面静态表（消除每帧 pow 调用）
+    private static let tailRadiusTable: [Float] = {
+        let dim = CatDimensions.cat
+        let n = Float(dim.tailN)
+        return (0...(dim.tailN * 2)).map { idx in
+            let i = Float(idx) * 0.5
+            return CatMath.lerp(dim.tailR0, dim.tailR1, pow(i / n, 0.9))
+        }
+    }()
+
+    @inline(__always)
+    private static func lookupTailRadius(_ i: Float) -> Float {
+        let idx = CatMath.clamp(i * 2.0, 0.0, Float(tailRadiusTable.count - 1))
+        let lo = Int(floor(idx))
+        let hi = min(tailRadiusTable.count - 1, lo + 1)
+        let f = idx - Float(lo)
+        return CatMath.lerp(tailRadiusTable[lo], tailRadiusTable[hi], f)
+    }
+
+    private struct EarCurveSample {
+        var tA: Float
+        var gX: Float
+        var gY: Float
+        var gZ: Float
+        var hw: Float
+        var th: Float
+        var bend: Float
+    }
+
+    private static func buildEarTable(count: Int) -> [EarCurveSample] {
+        func curve(_ o: Float, _ q: Float, _ pw: Float) -> Float {
+            q * pow(1.0 - pow(1.0 - min(o / 34.0, 1.0), pw), 0.86)
+        }
+        return (0..<count).map { i in
+            let gA = count > 1 ? Float(i) / Float(count - 1) : 0
+            let tA = earHeight * (0.4 * gA + 0.6 * gA * gA)
+            let oEdge = 1.0 + curve(tA, 10.4, 1.9)
+            let iEdge = 1.0 + curve(tA, 12.5, 1.6)
+            let th = 1.0 + curve(tA, 9.5, 1.5)
+            let bend = CatMath.smoothstep(-34.0, -10.0, -tA)
+            return EarCurveSample(
+                tA: tA,
+                gX: earTipX + (oEdge - iEdge) * 0.5,
+                gY: earTipY - tA,
+                gZ: earTipZ + 0.06 * tA,
+                hw: (oEdge + iEdge) * 0.5,
+                th: th,
+                bend: bend
+            )
+        }
+    }
+
+    private static let earTableLive = buildEarTable(count: 7)
+    private static let earTableHigh = buildEarTable(count: 12)
+
     private var lastLiveSpan: Float = 152.0
 
     init() {
@@ -365,12 +422,13 @@ final class SkeletonSolver {
         let legBL = buildLeg(1, false, pose.legBL)
         let legBR = buildLeg(-1, false, pose.legBR)
 
-        // 4. 12 节软尾链
+        // 4. 12 节软尾链（查静态半径表消除循环 pow）
         let tailState = pose.tail
         let tailN = dim.tailN
         let segLen = dim.tailLen / Float(tailN)
+        @inline(__always)
         func tailRadius(_ i: Float) -> Float {
-            CatMath.lerp(dim.tailR0, dim.tailR1, pow(i / Float(tailN), 0.9))
+            Self.lookupTailRadius(i)
         }
         var tFwd = V3(-fwdAxis.x * cos(tailState.lift), sin(tailState.lift), -fwdAxis.z * cos(tailState.lift))
         var tUp  = V3(fwdAxis.x * sin(tailState.lift), cos(tailState.lift), fwdAxis.z * sin(tailState.lift))
@@ -485,27 +543,31 @@ final class SkeletonSolver {
             let mY = rV * tVal + eV * rVal
             let dz2 = max(0.0, ia - (mV * tVal + mY * rVal))
             let maxBoundSq = bq + xq
-            let radiusEst = sqrt(max(0.0, (bq + xq) * 0.5))
+            let rx = sqrt(max(0.0, bq))
+            let ry = sqrt(max(0.0, xq))
 
-            // 地面投影协方差
-            let sb = exp(-max(0.0, pos.y) / Self.shadowFalloffH)
-            let qA = Self.shadowShearX * sb
-            let qI = Self.shadowShearZ * sb
-            let dI = Self.shadowFalloffH * (1.0 - sb)
-            let shX = pos.x + Self.shadowShearX * dI
-            let shZ = pos.z + Self.shadowShearZ * dI
-            let sh00 = y + 2.0 * qA * f + qA * qA * g
-            let sh01 = j + qA * x + qI * f + qA * qI * g
-            let sh11 = a + 2.0 * qI * x + qI * qI * g
-            let avg = (sh00 + sh11) * 0.5
-            let rad = hypot((sh00 - sh11) * 0.5, sh01)
-            let shMinR = sqrt(max(0.0, part >= Self.partEarL ? avg + rad : avg - rad))
+            // 奇数索引椭球直接跳过阴影协方差计算（GPU 阴影循环按 i += 2 步进）
+            let computeShadow = ((rawEllipsoids.count & 1) == 0)
+            var shX: Float = 0, shZ: Float = 0
+            var sh00: Float = 0, sh01: Float = 0, sh11: Float = 0
+            if computeShadow {
+                let sb = exp(-max(0.0, pos.y) / Self.shadowFalloffH)
+                let qA = Self.shadowShearX * sb
+                let qI = Self.shadowShearZ * sb
+                let dI = Self.shadowFalloffH * (1.0 - sb)
+                shX = pos.x + Self.shadowShearX * dI
+                shZ = pos.z + Self.shadowShearZ * dI
+                sh00 = y + 2.0 * qA * f + qA * qA * g
+                sh01 = j + qA * x + qI * f + qA * qI * g
+                sh11 = a + 2.0 * qI * x + qI * qI * g
+            }
 
             rawEllipsoids.append(RawEllipsoid(
                 part: part, worldY: pos.y, cx: cx, cy: cy, cz: cz,
                 bq: bq, sq: sqVal, xq: xq, lV: lV, rV: rV, eV: eV,
-                mV: mV, mY: mY, dz2: dz2, maxBoundSq: maxBoundSq, radiusEst: radiusEst,
-                shX: shX, shZ: shZ, sh00: sh00, sh01: sh01, sh11: sh11, shMinR: shMinR
+                mV: mV, mY: mY, dz2: dz2, maxBoundSq: maxBoundSq,
+                shX: shX, shZ: shZ, sh00: sh00, sh01: sh01, sh11: sh11,
+                rx: rx, ry: ry, hasShadow: computeShadow
             ))
         }
 
@@ -607,41 +669,31 @@ final class SkeletonSolver {
         addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x, skull.y, skull.z)
         rawRanges.append(RawPartRange(part: Self.partSkull, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 2))
 
-        // 双耳（弯曲叶形截面）
-        func earSection(_ sideSign: Float, _ ear: CatPose.EarState, _ yParam: Float) -> EarSection {
-            func curve(_ o: Float, _ q: Float, _ pw: Float) -> Float {
-                q * pow(1.0 - pow(1.0 - min(o / 34.0, 1.0), pw), 0.86)
-            }
-            let oEdge = 1.0 + curve(yParam, 10.4, 1.9)
-            let iEdge = 1.0 + curve(yParam, 12.5, 1.6)
-            let th    = 1.0 + curve(yParam, 9.5, 1.5)
-            let bend  = CatMath.smoothstep(-34.0, -10.0, -yParam)
-            let gX = Self.earTipX + (oEdge - iEdge) * 0.5
-            let gY = Self.earTipY - yParam
-            let gZ = Self.earTipZ + 0.06 * yParam
+        // 双耳（使用预计算弯曲叶形截面静态表）
+        func earSection(_ sideSign: Float, _ ear: CatPose.EarState, _ c: EarCurveSample) -> EarSection {
             let eX: Float = 15, eY: Float = 13, eZ: Float = -2
-            let hA = -ear.pitch * bend
-            let hB = -ear.splay * bend
-            var tX = gX - eX
-            var tY = gY - eY
-            var tZ = gZ - eZ
-            let wY = tY * cos(hA) - tZ * sin(hA)
-            tZ = tY * sin(hA) + tZ * cos(hA)
+            let hA = -ear.pitch * c.bend
+            let hB = -ear.splay * c.bend
+            var tX = c.gX - eX
+            var tY = c.gY - eY
+            var tZ = c.gZ - eZ
+            let ca = cos(hA), sa = sin(hA)
+            let wY = tY * ca - tZ * sa
+            tZ = tY * sa + tZ * ca
             tY = wY
-            let wX = tX * cos(hB) - tY * sin(hB)
-            tY = tX * sin(hB) + tY * cos(hB)
+            let cb = cos(hB), sb = sin(hB)
+            let wX = tX * cb - tY * sb
+            tY = tX * sb + tY * cb
             tX = wX
-            return EarSection(x: sideSign * (eX + tX), y: eY + tY, z: eZ + tZ, hw: (oEdge + iEdge) * 0.5, th: th, a: hA, b: sideSign * hB)
+            return EarSection(x: sideSign * (eX + tX), y: eY + tY, z: eZ + tZ, hw: c.hw, th: c.th, a: hA, b: sideSign * hB)
         }
 
+        let earTable = highDetail ? Self.earTableHigh : Self.earTableLive
         var earTips = V4(0, 0, 0, 0)
         for (ePart, sideSign, earState) in [(Self.partEarL, Float(1.0), pose.earL), (Self.partEarR, Float(-1.0), pose.earR)] {
             startIdx = rawEllipsoids.count
-            let nEar = highDetail ? 12 : 7
-            for i in 0..<nEar {
-                let gA = Float(i) / Float(nEar - 1)
-                let tA = Self.earHeight * (0.4 * gA + 0.6 * gA * gA)
-                let sec = earSection(sideSign, earState, tA)
+            for sample in earTable {
+                let sec = earSection(sideSign, earState, sample)
                 let ca = cos(sec.a), sa = sin(sec.a)
                 let cb = cos(sec.b), sb = sin(sec.b)
                 func rotE(_ lx: Float, _ ly: Float, _ lz: Float) -> V3 {
@@ -651,15 +703,21 @@ final class SkeletonSolver {
                     let cA = lx * sb + qv * cb
                     return headAxisX * yq + headAxisY * cA + headAxisZ * hv
                 }
-                addOriented(ePart, headPt(sec.x, sec.y, sec.z), rotE(1, 0, 0), rotE(0, 1, 0), rotE(0, 0, 1), sec.hw, 1.0 + 0.03 * tA, sec.th)
+                addOriented(ePart, headPt(sec.x, sec.y, sec.z), rotE(1, 0, 0), rotE(0, 1, 0), rotE(0, 0, 1), sec.hw, 1.0 + 0.03 * sample.tA, sec.th)
             }
-            rawRanges.append(RawPartRange(part: ePart, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 3))
-            // 内嵌颅骨锚点（确保耳根无缝贴合）
-            let bridgeIdx = rawEllipsoids.count
-            addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x * 0.995, skull.y * 0.995, skull.z * 0.995)
-            rawRanges.append(RawPartRange(part: ePart, a: bridgeIdx, b: bridgeIdx, rimKind: 0))
+            if rawEllipsoids.count > startIdx {
+                rawRanges.append(RawPartRange(part: ePart, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 3))
+            }
+            // 内嵌颅骨锚点（确保耳根无缝贴合，带 maxEllipsoids 越界守卫）
+            if rawEllipsoids.count < Self.maxEllipsoids {
+                let bridgeIdx = rawEllipsoids.count
+                addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x * 0.995, skull.y * 0.995, skull.z * 0.995)
+                if rawEllipsoids.count > bridgeIdx {
+                    rawRanges.append(RawPartRange(part: ePart, a: bridgeIdx, b: bridgeIdx, rimKind: 0))
+                }
+            }
 
-            let tipS = earSection(sideSign, earState, 0)
+            let tipS = earSection(sideSign, earState, earTable[0])
             let tipP = CatMath.project22(headPt(tipS.x, tipS.y, tipS.z))
             if sideSign > 0 { earTips.x = tipP.x; earTips.y = tipP.y }
             else { earTips.z = tipP.x; earTips.w = tipP.y }
@@ -679,12 +737,10 @@ final class SkeletonSolver {
         let rootX = pose.root.x
         let rootZ = pose.root.z
         for (idx, e) in rawEllipsoids.enumerated() {
-            let rx = sqrt(max(0.0, e.bq))
-            let ry = sqrt(max(0.0, e.xq))
-            let pMinX = e.cx - rx
-            let pMaxX = e.cx + rx
-            let pMinY = e.cy - ry
-            let pMaxY = e.cy + ry
+            let pMinX = e.cx - e.rx
+            let pMaxX = e.cx + e.rx
+            let pMinY = e.cy - e.ry
+            let pMaxY = e.cy + e.ry
             minX = min(minX, pMinX)
             maxX = max(maxX, pMaxX)
             minY = min(minY, pMinY)
@@ -699,64 +755,62 @@ final class SkeletonSolver {
                 partMaxY[pt] = max(partMaxY[pt], pMaxY + 0.5)
             }
 
-            let scx = rootX + (e.shX - rootX) * shScale
-            let scz = rootZ + (e.shZ - rootZ) * shScale
-            let spread = max(0.35, 0.55 + max(0.0, e.worldY) / 38.0)
-            if idx & 1 == 0 {
-                let rMax = sqrt(max(1.0, e.sh00 + e.sh11)) * shScale + 5.8 * spread + 28.0
-                shMinX = min(shMinX, scx - rMax)
-                shMaxX = max(shMaxX, scx + rMax)
-                shMinZ = min(shMinZ, scz - rMax)
-                shMaxZ = max(shMaxZ, scz + rMax)
+            var scx: Float = 0
+            var scz: Float = 0
+            var sInv00: Float = 0
+            var sInv01: Float = 0
+            var sInv11: Float = 0
+            var rOverSpread: Float = 0
+            var shadowMaxSq: Float = 0
+            if e.hasShadow {
+                scx = rootX + (e.shX - rootX) * shScale
+                scz = rootZ + (e.shZ - rootZ) * shScale
+                let spread = max(0.35, 0.55 + max(0.0, e.worldY) / 38.0)
+                let sh2 = shScale * shScale
+                let s00 = e.sh00 * sh2
+                let s01 = e.sh01 * sh2
+                let s11 = e.sh11 * sh2
+                let sDet = s00 * s11 - s01 * s01
+                if sDet > 1e-4 {
+                    let invDet = 1.0 / sDet
+                    sInv00 = s11 * invDet
+                    sInv01 = -s01 * invDet
+                    sInv11 = s00 * invDet
+                    rOverSpread = sqrt(max(1.0, (s00 + s11) * 0.5)) / spread
+                    let rBound = sqrt(max(1.0, s00 + s11)) + 5.8 * spread + 16.0
+                    shadowMaxSq = rBound * rBound
+                    shMinX = min(shMinX, scx - rBound)
+                    shMaxX = max(shMaxX, scx + rBound)
+                    shMinZ = min(shMinZ, scz - rBound)
+                    shMaxZ = max(shMaxZ, scz + rBound)
+                }
             }
 
-            let sh2 = shScale * shScale
-            let s00 = e.sh00 * sh2
-            let s01 = e.sh01 * sh2
-            let s11 = e.sh11 * sh2
-            let sDet = s00 * s11 - s01 * s01
-            let sInv00: Float
-            let sInv01: Float
-            let sInv11: Float
-            let rOverSpread: Float
-            if sDet > 1e-4 {
-                let invDet = 1.0 / sDet
-                sInv00 = s11 * invDet
-                sInv01 = -s01 * invDet
-                sInv11 = s00 * invDet
-                rOverSpread = sqrt(max(1.0, (s00 + s11) * 0.5)) / spread
-            } else {
-                sInv00 = 0
-                sInv01 = 0
-                sInv11 = 0
-                rOverSpread = 0
-            }
             out.ellipsoids.append(EllipsoidGPU(
                 centerDepthY: V4(e.cx, e.cy, e.cz, e.worldY),
-                cov: V4(e.bq, e.sq, e.xq, e.radiusEst),
+                cov: V4(e.bq, e.sq, e.xq, 0),
                 invCov: V4(e.lV, e.rV, e.eV, e.dz2),
                 depthGrad: V4(e.mV, e.mY, Float(e.part), e.maxBoundSq),
                 shadowPosCov: V4(scx, scz, sInv00, sInv01),
-                shadowExtra: V4(sInv11, rOverSpread, 0, 0)
+                shadowExtra: V4(sInv11, rOverSpread, shadowMaxSq, 0)
             ))
         }
         allEllipsoidMinX = minX - 1.0
         allEllipsoidMaxX = maxX + 1.0
         allEllipsoidMinY = minY - 1.0
         allEllipsoidMaxY = maxY + 1.0
-        let shadowBounds = shMinX <= shMaxX ? V4(shMinX, shMinZ, shMaxX, shMaxZ) : V4(0, 0, 0, 0)
+        let shadowBounds = (shMinX <= shMaxX && shMinZ <= shMaxZ) ? V4(shMinX, shMinZ, shMaxX, shMaxZ) : V4(0, 0, 0, 0)
 
-        // 构建 Segment 列表（含精确包围盒与趴卧腿间桥接）
+        // 构建 Segment 列表（复用缓存的 rx/ry，避免重复 sqrt）
         let pad: Float = 9.0
         var totalMinX: Float = 1e9, totalMinY: Float = 1e9, totalMaxX: Float = -1e9, totalMaxY: Float = -1e9
         func pushSegment(_ a: Int, _ b: Int, _ part: Int, _ rimKind: Int, _ blendK: Float, _ insetG: Float) {
+            guard a < rawEllipsoids.count, b < rawEllipsoids.count else { return }
             let ea = rawEllipsoids[a], eb = rawEllipsoids[b]
-            let rax = sqrt(max(0.0, ea.bq)), ray = sqrt(max(0.0, ea.xq))
-            let rbx = sqrt(max(0.0, eb.bq)), rby = sqrt(max(0.0, eb.xq))
-            let bminX = min(ea.cx - rax, eb.cx - rbx) - pad
-            let bmaxX = max(ea.cx + rax, eb.cx + rbx) + pad
-            let bminY = min(ea.cy - ray, eb.cy - rby) - pad
-            let bmaxY = max(ea.cy + ray, eb.cy + rby) + pad
+            let bminX = min(ea.cx - ea.rx, eb.cx - eb.rx) - pad
+            let bmaxX = max(ea.cx + ea.rx, eb.cx + eb.rx) + pad
+            let bminY = min(ea.cy - ea.ry, eb.cy - eb.ry) - pad
+            let bmaxY = max(ea.cy + ea.ry, eb.cy + eb.ry) + pad
             totalMinX = min(totalMinX, bminX)
             totalMaxX = max(totalMaxX, bmaxX)
             totalMinY = min(totalMinY, bminY)
@@ -883,6 +937,7 @@ final class SkeletonSolver {
             headScale: hs,
             viewBounds: viewBounds,
             hitRings: hitRings,
+            scratch: &fxScratch,
             backOut: &out.backFXVertices,
             frontOut: &out.frontFXVertices
         )

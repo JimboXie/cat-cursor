@@ -101,7 +101,10 @@ final class Follower {
     private var shake = ShakeDetector()
     private var shakeCooldownUntil: Double = 0
     private var clockSec: Double = 0
+    static let maxHitRings = 6
+    private static let cachedRestStand = CatClips.idle(0)
     private var hitRingWorld: [(pos: CGPoint, age: Float)] = []
+    private var loadingIdleSec: Double = 0
 
     func reset(at pointer: CGPoint, scale: Float) {
         let k = CGFloat(scale)
@@ -127,11 +130,12 @@ final class Follower {
         pawQueue.removeAll()
         clipTime = 0
         idleDuration = 0
-        currentLocalPose = CatClips.idle(0)
+        currentLocalPose = Self.cachedRestStand
         var p = currentLocalPose
         p.root.yaw = CatMath.wrapAngle(p.root.yaw + heading)
         currentPose = p
         blendFromPose = nil
+        loadingIdleSec = 0
         shake.reset()
         hitRingWorld.removeAll()
         hitRings.removeAll()
@@ -154,6 +158,9 @@ final class Follower {
     }
 
     private func enqueuePaw(_ side: PawSide, at pos: CGPoint) {
+        if hitRingWorld.count >= Self.maxHitRings {
+            hitRingWorld.removeFirst(hitRingWorld.count - Self.maxHitRings + 1)
+        }
         hitRingWorld.append((pos, 0))
         // 休眠/端坐/加载态点击时立即起身回到 idle 并同步拍爪，绝不拖泥带水
         if state == .sleep || state == .lieDown || state == .sit || state == .loading {
@@ -189,6 +196,7 @@ final class Follower {
         }
         clipTime = startNorm
         if next == .roll { rollAccum = 0 }
+        if next == .loading { loadingIdleSec = 0 }
         onStateChange?(next, prevState)
     }
 
@@ -534,7 +542,7 @@ final class Follower {
         }
 
         // 状态机主跳转逻辑
-        let info = CatClips.info[state]!
+        let info = CatClips.clipInfo(for: state)
         if state == .roll {
             let rate = (clockSec < scrollUntil) ? scrollRate : 2.6
             clipTime += (dtF * rate / info.duration) * scrollDir
@@ -588,8 +596,14 @@ final class Follower {
             }
         } else if state == .loading {
             clipTime += dtF / info.duration
-            if !s.systemBusy && clockSec >= demoHoldUntil && (wakeDist > 3.0 || anyClick) {
-                transition(to: .idle, blend: 0.18)
+            if !s.systemBusy && clockSec >= demoHoldUntil {
+                loadingIdleSec += dt
+                // 静止且系统不再繁忙时自动退出 loading，避免永久滞留转圈态
+                if wakeDist > 3.0 || anyClick || loadingIdleSec >= 1.2 {
+                    transition(to: .idle, blend: 0.18)
+                }
+            } else {
+                loadingIdleSec = 0
             }
         } else if isDragging || (state == .stretch && clockSec < demoHoldUntil) {
             if state != .stretch { transition(to: .stretch, blend: 0.14) }
@@ -630,7 +644,7 @@ final class Follower {
         // 独立高响应拍爪叠加（加速 1.35x/连点 1.7x，边跑边拍不中断腿部步态）
         if var paw = activePaw {
             let clipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
-            let pInfo = CatClips.info[clipId]!
+            let pInfo = CatClips.clipInfo(for: clipId)
             let hasQueued = !pawQueue.isEmpty
             let baseMul: Float = hasQueued ? 1.7 : 1.35
             let rateMul: Float = paw.t < CatClips.pawHit ? baseMul : baseMul * 1.15

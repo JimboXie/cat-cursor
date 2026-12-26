@@ -95,6 +95,12 @@ enum CatClips {
         .roll:     ClipInfo(id: .roll,     duration: 0.64, loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
     ]
 
+    /// 安全获取 ClipInfo（避免 `info[state]!` 强制解包）
+    @inline(__always)
+    static func clipInfo(for id: ClipId) -> ClipInfo {
+        info[id] ?? ClipInfo(id: id, duration: 1.0, loop: true, frames: 16, next: nil, strideLength: 0, hitTime: nil, reach: nil)
+    }
+
     // MARK: - 基准姿态
 
     private static func standBase() -> CatPose {
@@ -256,20 +262,32 @@ enum CatClips {
 
         func eval(_ q: Float) -> CatPose {
             let n = times.count
+            let clampedQ = clamp(q, 0, 1)
             return withUnsafeTemporaryAllocation(of: Float.self, capacity: Self.channelCount) { out in
+                // 同一 lag 的相邻通道共享分段查找与 Hermite 权重，消除 54 次重复搜索与幂运算
+                var cachedLag: Float = -1
+                var seg = 0
+                var dt: Float = 1
+                var h00: Float = 1, h10: Float = 0, h01: Float = 0, h11: Float = 0
                 for c in 0..<Self.channelCount {
                     let lag = lagByChannel[c]
-                    let tRaw = lag > 0 ? clamp(q - lag * smooth(0, 3 * lag, q) * (1 - smooth(1 - 3 * lag, 1, q)), 0, 1) : clamp(q, 0, 1)
-                    var seg = 0
-                    while seg < n - 2 && tRaw >= times[seg + 1] { seg += 1 }
-                    let dt = max(1e-5, times[seg + 1] - times[seg])
-                    let u = clamp((tRaw - times[seg]) / dt, 0, 1)
-                    let u2 = u * u, u3 = u2 * u
+                    if lag != cachedLag {
+                        cachedLag = lag
+                        let tRaw = lag > 0
+                            ? clamp(q - lag * smooth(0, 3 * lag, q) * (1 - smooth(1 - 3 * lag, 1, q)), 0, 1)
+                            : clampedQ
+                        seg = 0
+                        while seg < n - 2 && tRaw >= times[seg + 1] { seg += 1 }
+                        dt = max(1e-5, times[seg + 1] - times[seg])
+                        let u = clamp((tRaw - times[seg]) / dt, 0, 1)
+                        let u2 = u * u, u3 = u2 * u
+                        h00 = 2 * u3 - 3 * u2 + 1
+                        h10 = (u3 - 2 * u2 + u) * dt
+                        h01 = 3 * u2 - 2 * u3
+                        h11 = (u3 - u2) * dt
+                    }
                     let tr = tracks[c]
-                    out[c] = (2 * u3 - 3 * u2 + 1) * tr.v[seg]
-                        + (u3 - 2 * u2 + u) * dt * tr.mo[seg]
-                        + (3 * u2 - 2 * u3) * tr.v[seg + 1]
-                        + (u3 - u2) * dt * tr.mi[seg + 1]
+                    out[c] = h00 * tr.v[seg] + h10 * tr.mo[seg] + h01 * tr.v[seg + 1] + h11 * tr.mi[seg + 1]
                 }
                 return Self.pack(UnsafeBufferPointer(out))
             }
@@ -346,9 +364,15 @@ enum CatClips {
         let slope = -stride * (1 - duty)
         let w2 = w * w, w3 = w2 * w
         let z = (2 * w3 - 3 * w2 + 1) * (-c) + (w3 - 2 * w2 + w) * slope + (3 * w2 - 2 * w3) * c + (w3 - w2) * slope
-        let y = lift * pow(sin(.pi * pow(w, 0.85)), 1.25)
-        let curl = pow(sin(.pi * pow(w, 0.7)), 2)
-        return (z, y, curl, sin(.pi * w))
+        let sw = sin(.pi * w)
+        // 用多项式近似 pow(w, 0.85/0.7) 与 sin^1.25/sin^2，消除每帧 16 次 pow 调用
+        let wSkewY = w * (1.0 + 0.16 * (1.0 - w))
+        let sY = max(0.0, sin(.pi * min(1.0, wSkewY)))
+        let y = lift * sY * sqrt(sqrt(sY))
+        let wSkewC = w * (1.0 + 0.34 * (1.0 - w))
+        let sC = sin(.pi * min(1.0, wSkewC))
+        let curl = sC * sC
+        return (z, y, curl, sw)
     }
 
     // MARK: - 16 个动作求值函数

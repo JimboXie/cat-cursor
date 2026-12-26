@@ -61,11 +61,26 @@ final class CatMetalView: NSView {
     }
 }
 
-/// 紧致无边框透明穿透浮窗（重写 constrainFrameRect 阻止 AppKit 推离顶栏/边缘，缓存尺寸与原点消除冗余 IPC）
+/// 紧致无边框透明穿透浮窗（重写 constrainFrameRect 阻止 AppKit 推离边缘，os_unfair_lock 保护 `isRenderable` 防拔屏/隐藏卡住 renderQueue）
 final class CatPanel: NSPanel {
     let metalView = CatMetalView(frame: .zero)
     private(set) var cachedSize: CGSize
     private var lastAppliedOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var renderLock = os_unfair_lock()
+    private var _isRenderable = true
+
+    var isRenderable: Bool {
+        os_unfair_lock_lock(&renderLock)
+        let ok = _isRenderable
+        os_unfair_lock_unlock(&renderLock)
+        return ok
+    }
+
+    func setRenderable(_ flag: Bool) {
+        os_unfair_lock_lock(&renderLock)
+        _isRenderable = flag
+        os_unfair_lock_unlock(&renderLock)
+    }
 
     init(size: CGSize) {
         self.cachedSize = size
@@ -83,7 +98,7 @@ final class CatPanel: NSPanel {
         isReleasedWhenClosed = false
         animationBehavior = .none
         sharingType = .none
-        level = NSWindow.Level(rawValue: 2001)
+        level = OverlayWindowLevel.catAndYarnLevel
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         contentView = metalView
         metalView.frame = CGRect(origin: .zero, size: size)

@@ -20,26 +20,6 @@ enum CoatId: String, CaseIterable {
     }
 }
 
-/// 预留扩展物种枚举（当前仅启用猫咪外观与音频）
-enum ReservedSpecies: String, CaseIterable {
-    case dog
-    case pug
-    case dachshund
-    case hamster
-    case rabbit
-}
-
-/// 物种配置协议（便于后续接入 dog / pug / dachshund / hamster / rabbit）
-protocol SpeciesDescriptor {
-    var id: String { get }
-    var bubbleWord: String { get }
-    var baseScale: Float { get }
-    var headScale: Float { get }
-    var headPull: Float { get }
-    var earMelt: Float { get }
-    var dimensions: CatDimensions { get }
-}
-
 /// 骨骼与渲染核心维度
 struct CatDimensions {
     let skull: V3            // [26, 20, 21.5]
@@ -99,7 +79,7 @@ struct CatBodyRadii {
 }
 
 /// 猫物种描述
-struct CatSpecies: SpeciesDescriptor {
+struct CatSpecies {
     let id = "cat"
     let bubbleWord = "MEOW"
     let baseScale: Float = 1.0

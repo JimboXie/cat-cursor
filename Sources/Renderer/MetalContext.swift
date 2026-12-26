@@ -3,8 +3,8 @@ import Metal
 
 /// Metal 设备与管线三级加载器：
 /// 1. 优先加载包内离线预编译 `default.metallib`（零运行时编译内存峰值）
-/// 2. 次选本地 `MTLBinaryArchive` 缓存
-/// 3. 兜底回退源码编译并写入缓存
+/// 2. 次选读取打包的 `Shaders/*.h` 与 `*.metal` 合并去重后源码编译
+/// 3. 最后尝试系统默认库兜底
 final class MetalContext {
     static let shared = MetalContext()
 
@@ -13,12 +13,12 @@ final class MetalContext {
 
     let psoPrecomputeSupports: MTLComputePipelineState
     let psoBuildParts: MTLComputePipelineState
-    let psoBlur3x3: MTLComputePipelineState
-    let psoMergeTail: MTLComputePipelineState
+    let psoPostprocessFused: MTLComputePipelineState
 
     let psoShadow: MTLRenderPipelineState
     let psoBody: MTLRenderPipelineState
     let psoVectorFX: MTLRenderPipelineState
+    let psoVectorFXPlain: MTLRenderPipelineState
     let psoRim: MTLRenderPipelineState
 
     private init() {
@@ -72,33 +72,57 @@ final class MetalContext {
 
         self.psoPrecomputeSupports = makeCompute("sdf_precompute_supports")
         self.psoBuildParts = makeCompute("sdf_build_parts")
-        self.psoBlur3x3 = makeCompute("sdf_blur_3x3")
-        self.psoMergeTail = makeCompute("sdf_merge_tail")
+        self.psoPostprocessFused = makeCompute("sdf_postprocess_fused")
 
-        self.psoShadow = makeRender(vs: "cat_composite_vs", fs: "cat_shadow_fs", blend: false)
-        self.psoBody = makeRender(vs: "cat_composite_vs", fs: "cat_body_fs", blend: true)
+        self.psoShadow = makeRender(vs: "cat_shadow_vs", fs: "cat_shadow_fs", blend: true)
+        self.psoBody = makeRender(vs: "cat_body_vs", fs: "cat_body_fs", blend: true)
         self.psoVectorFX = makeRender(vs: "vector_fx_vs", fs: "vector_fx_fs", blend: true)
-        self.psoRim = makeRender(vs: "cat_composite_vs", fs: "cat_rim_fs", blend: true)
+        self.psoVectorFXPlain = makeRender(vs: "vector_fx_plain_vs", fs: "vector_fx_plain_fs", blend: true)
+        self.psoRim = makeRender(vs: "cat_body_vs", fs: "cat_rim_fs", blend: true)
+    }
+
+    /// 合并 `.h` 与 `.metal` 源码并剔除重复 `#include` / `using namespace`，供无 `default.metallib` 环境回退编译与测试校验
+    static func buildFallbackSource(from shaderDir: URL) -> String? {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: shaderDir, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        let headerFiles = files.filter { $0.pathExtension == "h" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let metalFiles = files.filter { $0.pathExtension == "metal" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !metalFiles.isEmpty else { return nil }
+
+        var parts: [String] = ["#include <metal_stdlib>", "using namespace metal;"]
+        for url in headerFiles {
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                parts.append(text)
+            }
+        }
+        for url in metalFiles {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let filtered = text
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { line in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("#include \"") { return false }
+                    if t == "#include <metal_stdlib>" { return false }
+                    if t == "using namespace metal;" { return false }
+                    return true
+                }
+                .joined(separator: "\n")
+            parts.append(filtered)
+        }
+        return parts.joined(separator: "\n")
     }
 
     private static func loadLibrary(device: MTLDevice) -> MTLLibrary {
-        // 1. 离线预编译 default.metallib（最优路径）
         if let url = Bundle.main.url(forResource: "default", withExtension: "metallib"),
            let lib = try? device.makeLibrary(URL: url) {
             return lib
         }
-        // 2. 尝试打包的 .metal 源码回退（若在未安装 MetalToolchain 的环境构建）
         if let shaderDir = Bundle.main.resourceURL?.appendingPathComponent("Shaders"),
-           let files = try? FileManager.default.contentsOfDirectory(at: shaderDir, includingPropertiesForKeys: nil) {
-            let metalFiles = files.filter { $0.pathExtension == "metal" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            if !metalFiles.isEmpty {
-                let merged = metalFiles.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
-                if let lib = try? device.makeLibrary(source: merged, options: nil) {
-                    return lib
-                }
-            }
+           let merged = buildFallbackSource(from: shaderDir),
+           let lib = try? device.makeLibrary(source: merged, options: nil) {
+            return lib
         }
-        // 3. 系统默认库兜底
         if let lib = device.makeDefaultLibrary() {
             return lib
         }

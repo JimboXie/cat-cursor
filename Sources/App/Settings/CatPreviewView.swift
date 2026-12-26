@@ -126,7 +126,7 @@ final class PreviewActionSequencer {
             changed = true
         }
 
-        let activeInfo = CatClips.info[currentClip]!
+        let activeInfo = CatClips.clipInfo(for: currentClip)
         // 单次动作在 30s 展示期内每隔 0.35s 呼吸间隔自动循环重播，避免定格在末帧
         let sampleT: Float
         if activeInfo.loop {
@@ -239,6 +239,7 @@ final class CatPreviewMetalView: NSView {
     func start() {
         guard displayLink == nil else { return }
         syncDrawable()
+        previewRenderer.setPurgeable(empty: false)
         lastTimestamp = 0
         lastCountdownSec = sequencer.remainingSeconds
         onClipChanged?(sequencer.currentClip, sequencer.chineseName, sequencer.triggerDescription)
@@ -263,6 +264,7 @@ final class CatPreviewMetalView: NSView {
             CATransaction.commit()
         }
         frameData.shrinkToBaseline()
+        previewRenderer.setPurgeable(empty: true)
     }
 
     private func syncDrawable() {

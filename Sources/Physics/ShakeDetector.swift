@@ -44,11 +44,13 @@ final class ShakeDetector {
             path = 0; pathE = 0
             return false
         }
-        let stepDist = hypot(x - lastX, y - lastY)
-        if stepDist < 2.5 {
-            if hypot(ex - px, ey - py) < 4 { pt = timeMs }
+        let stepSq = (x - lastX) * (x - lastX) + (y - lastY) * (y - lastY)
+        if stepSq < 6.25 {
+            let exdx = ex - px, eydy = ey - py
+            if exdx * exdx + eydy * eydy < 16.0 { pt = timeMs }
             return false
         }
+        let stepDist = sqrt(stepSq)
         lastX = x; lastY = y
         path += stepDist
 

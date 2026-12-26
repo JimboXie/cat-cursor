@@ -6,7 +6,7 @@ enum SoundPreviewKind: Equatable {
     case meowLoud, meowSoft, pat, pats, purr, roll, sleep, rub, drop, fall
 }
 
-/// 14 段内置音效引擎（22.05kHz 单声道懒加载、3 节点极简拓扑、空闲 1.5s pause / 10s stop 回收大缓冲）
+/// 14 段内置音效引擎（AVAudioEngine 懒构造、22.05kHz 单声道懒加载、3 节点极简拓扑、空闲 1.5s pause / 10s stop 回收）
 final class SoundEngine {
     static let shared = SoundEngine()
 
@@ -23,8 +23,11 @@ final class SoundEngine {
     }
 
     private let queue = DispatchQueue(label: "catcursor.sound", qos: .userInteractive)
-    private let engine = AVAudioEngine()
-    private let masterMixer = AVAudioMixerNode()
+    /// 懒创建 AVAudioEngine 与节点（静音用户零音频引擎线程与常驻内存）
+    private var engine: AVAudioEngine?
+    private var masterMixer: AVAudioMixerNode?
+    private var loopPlayer: AVAudioPlayerNode?
+    private var loopVarispeed: AVAudioUnitVarispeed?
     /// 统一 22.05kHz 单声道 PCM 格式（原始 .m4a 全为单声道，较 44.1kHz 双声道直降 75% 内存）
     private let monoFormat = AVAudioFormat(standardFormatWithSampleRate: 22050.0, channels: 1)!
 
@@ -32,9 +35,6 @@ final class SoundEngine {
     private var shortNodes: [(player: AVAudioPlayerNode, speed: AVAudioUnitVarispeed)] = []
     private var shortIdx = 0
 
-    /// 互斥循环音合并为单路（purr / roll / sleep 不会同时发声，AVAudioUnitVarispeed 总数由 7 压至 3）
-    private let loopPlayer = AVAudioPlayerNode()
-    private let loopVarispeed = AVAudioUnitVarispeed()
     private var activeLoopKey: String?
     private var loopPlaying = false
     private var loopTargetGain: Float = 0
@@ -50,6 +50,8 @@ final class SoundEngine {
     private static let residentKeys: Set<String> = ["pat", "pats"]
 
     private var isSetup = false
+    private var engineNeedsStop = false
+    private var shortActiveUntil: TimeInterval = 0
     private var lastActivityTime: TimeInterval = 0
     private var sleepEnteredAt: TimeInterval = 0
     private var meowIndex = 0
@@ -59,6 +61,7 @@ final class SoundEngine {
     private var cfgSoundEnabled: Bool
     private var cfgVolume: Float
     private var previewStopWork: DispatchWorkItem?
+    private var previewOnFinish: (() -> Void)?
     private var previewLoopActive = false
     private var previewMeowCursor = 0
     private var configObserver: NSObjectProtocol?
@@ -96,44 +99,54 @@ final class SoundEngine {
         guard !isSetup else { return }
         isSetup = true
 
-        engine.attach(masterMixer)
-        engine.connect(masterMixer, to: engine.mainMixerNode, format: monoFormat)
+        let eng = AVAudioEngine()
+        let mixer = AVAudioMixerNode()
+        let lp = AVAudioPlayerNode()
+        let lv = AVAudioUnitVarispeed()
+        self.engine = eng
+        self.masterMixer = mixer
+        self.loopPlayer = lp
+        self.loopVarispeed = lv
+
+        eng.attach(mixer)
+        eng.connect(mixer, to: eng.mainMixerNode, format: monoFormat)
 
         for _ in 0..<2 {
             let p = AVAudioPlayerNode()
             let v = AVAudioUnitVarispeed()
-            engine.attach(p); engine.attach(v)
-            engine.connect(p, to: v, format: monoFormat)
-            engine.connect(v, to: masterMixer, format: monoFormat)
+            eng.attach(p); eng.attach(v)
+            eng.connect(p, to: v, format: monoFormat)
+            eng.connect(v, to: mixer, format: monoFormat)
             shortNodes.append((p, v))
         }
 
-        engine.attach(loopPlayer); engine.attach(loopVarispeed)
-        engine.connect(loopPlayer, to: loopVarispeed, format: monoFormat)
-        engine.connect(loopVarispeed, to: masterMixer, format: monoFormat)
-        loopPlayer.volume = 0
+        eng.attach(lp); eng.attach(lv)
+        eng.connect(lp, to: lv, format: monoFormat)
+        eng.connect(lv, to: mixer, format: monoFormat)
+        lp.volume = 0
 
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.setEventHandler { [weak self] in self?.tickLocked() }
-        // 按需启动：仅在引擎活跃时 resume，空闲停机后 suspend 实现 0Hz 零唤醒
         idleTimer = t
         timerRunning = false
 
-        // 监听音频硬件配置变化（蓝牙耳机/外接声卡热插拔），避免静音僵死
+        // 监听音频硬件配置变化（蓝牙耳机/外接声卡热插拔），安全停节点防止 play() 抛出 ObjC 异常闪退
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
-            object: engine,
+            object: eng,
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
             self.queue.async { [weak self] in
-                guard let self else { return }
-                self.previewStopWork?.cancel()
-                self.previewStopWork = nil
-                self.previewLoopActive = false
-                self.loopPlaying = false
-                self.activeLoopKey = nil
-                self.loopTargetGain = 0
+                guard let self, self.isSetup else { return }
+                self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: true)
+                self.stopAllNodesLocked()
+                self.activeFallPlayer = nil
+                self.engineNeedsStop = false
+                if let e = self.engine, e.isRunning {
+                    e.stop()
+                }
+                self.suspendTimerIfNeededLocked()
             }
         }
     }
@@ -153,17 +166,72 @@ final class SoundEngine {
 
     private func startEngineIfNeededLocked() -> Bool {
         ensureSetupLocked()
-        masterMixer.outputVolume = cfgSoundEnabled ? cfgVolume : 0
-        if !engine.isRunning {
+        guard let eng = engine, let mixer = masterMixer else { return false }
+        mixer.outputVolume = cfgSoundEnabled ? cfgVolume : 0
+        if !eng.isRunning {
             do {
-                try engine.start()
+                try eng.start()
             } catch {
                 return false
             }
         }
+        guard eng.isRunning else { return false }
+        engineNeedsStop = true
         lastActivityTime = ProcessInfo.processInfo.systemUptime
         resumeTimerIfNeededLocked()
         return true
+    }
+
+    /// 在解码完缓冲后、`player.play()` 前二次确认引擎仍处于运行态（规避蓝牙热插拔窗口期的 NSInternalInconsistencyException）
+    private func ensureEngineRunningBeforePlayLocked() -> Bool {
+        guard isSetup, let eng = engine else { return false }
+        if !eng.isRunning {
+            do {
+                try eng.start()
+            } catch {
+                return false
+            }
+        }
+        guard eng.isRunning else { return false }
+        engineNeedsStop = true
+        return true
+    }
+
+    private func stopAllNodesLocked() {
+        guard isSetup else { return }
+        loopPlayer?.stop()
+        loopPlaying = false
+        activeLoopKey = nil
+        loopTargetGain = 0
+        loopCurrentGain = 0
+        for n in shortNodes { n.player.stop() }
+        shortActiveUntil = 0
+        activeFallPlayer = nil
+    }
+
+    private func finishPreviewStateLocked(stopLoop: Bool, stopShorts: Bool, restoreVolume: Bool) {
+        previewStopWork?.cancel()
+        previewStopWork = nil
+        let hadPreviewLoop = previewLoopActive
+        previewLoopActive = false
+        if (stopLoop || hadPreviewLoop), isSetup {
+            loopPlayer?.stop()
+            loopPlaying = false
+            activeLoopKey = nil
+            loopTargetGain = 0
+            loopCurrentGain = 0
+        }
+        if stopShorts, isSetup {
+            for n in shortNodes { n.player.stop() }
+            shortActiveUntil = 0
+        }
+        if restoreVolume, isSetup {
+            masterMixer?.outputVolume = cfgSoundEnabled ? cfgVolume : 0
+        }
+        if let cb = previewOnFinish {
+            previewOnFinish = nil
+            DispatchQueue.main.async(execute: cb)
+        }
     }
 
     private func decodeToMonoLocked(_ key: String) -> AVAudioPCMBuffer? {
@@ -265,7 +333,10 @@ final class SoundEngine {
         let now = ProcessInfo.processInfo.systemUptime
         let gKey = group ?? key
         if let last = lastPlayedAt[gKey], now - last < gap { return }
-        guard startEngineIfNeededLocked(), let buf = loadBufferLocked(key) else { return }
+        guard startEngineIfNeededLocked(),
+              let buf = loadBufferLocked(key),
+              ensureEngineRunningBeforePlayLocked(),
+              !shortNodes.isEmpty else { return }
         lastPlayedAt[gKey] = now
 
         let slot = shortNodes[shortIdx]
@@ -276,6 +347,10 @@ final class SoundEngine {
         slot.player.volume = gain
         slot.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
         slot.player.play()
+        let actualRate = slot.speed.rate
+        let dur = Double(buf.frameLength) / max(1.0, buf.format.sampleRate) / Double(max(0.5, actualRate)) + 0.08
+        shortActiveUntil = max(shortActiveUntil, now + dur)
+        lastActivityTime = now
         if key == "fall" { activeFallPlayer = slot.player }
     }
 
@@ -288,73 +363,86 @@ final class SoundEngine {
             return
         }
 
-        if loopPlaying && activeLoopKey == key {
+        if loopPlaying && activeLoopKey == key, let lv = loopVarispeed {
             loopTargetGain = 1.0
             loopFadeSpeed = 1.0 / max(0.05, fadeIn)
-            loopVarispeed.rate = max(0.5, min(2.0, rate))
+            lv.rate = max(0.5, min(2.0, rate))
             lastActivityTime = ProcessInfo.processInfo.systemUptime
             return
         }
 
-        guard startEngineIfNeededLocked(), let buf = loadLoopBufferLocked(key) else { return }
-        loopPlayer.stop()
-        loopVarispeed.rate = max(0.5, min(2.0, rate))
-        loopPlayer.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
-        loopPlayer.volume = 0.001
+        guard startEngineIfNeededLocked(),
+              let lp = loopPlayer,
+              let lv = loopVarispeed,
+              let buf = loadLoopBufferLocked(key),
+              ensureEngineRunningBeforePlayLocked() else { return }
+        lp.stop()
+        lv.rate = max(0.5, min(2.0, rate))
+        lp.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+        lp.volume = 0.001
         loopCurrentGain = 0.001
         loopTargetGain = 1.0
         loopFadeSpeed = 1.0 / max(0.05, fadeIn)
         activeLoopKey = key
         loopPlaying = true
-        loopPlayer.play()
+        lp.play()
         lastActivityTime = ProcessInfo.processInfo.systemUptime
     }
 
     private func tickLocked() {
-        let dt: Float = 0.05
-        var anyLoopActive = false
-        if loopPlaying {
-            let step = loopFadeSpeed * dt
-            if loopCurrentGain < loopTargetGain {
-                loopCurrentGain = min(loopTargetGain, loopCurrentGain + step)
-            } else if loopCurrentGain > loopTargetGain {
-                loopCurrentGain = max(loopTargetGain, loopCurrentGain - step)
+        autoreleasepool {
+            guard isSetup, let eng = engine else {
+                suspendTimerIfNeededLocked()
+                return
             }
-            loopPlayer.volume = loopCurrentGain
-            if loopTargetGain <= 0 && loopCurrentGain <= 0.005 {
-                loopPlayer.stop()
-                loopPlaying = false
-                activeLoopKey = nil
-            } else {
-                anyLoopActive = true
+            let dt: Float = 0.05
+            var anyLoopActive = false
+            if loopPlaying, let lp = loopPlayer {
+                let step = loopFadeSpeed * dt
+                if loopCurrentGain < loopTargetGain {
+                    loopCurrentGain = min(loopTargetGain, loopCurrentGain + step)
+                } else if loopCurrentGain > loopTargetGain {
+                    loopCurrentGain = max(loopTargetGain, loopCurrentGain - step)
+                }
+                lp.volume = loopCurrentGain
+                if loopTargetGain <= 0 && loopCurrentGain <= 0.005 {
+                    lp.stop()
+                    loopPlaying = false
+                    activeLoopKey = nil
+                } else {
+                    anyLoopActive = true
+                }
             }
-        }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        if anyLoopActive {
-            lastActivityTime = now
-            return
-        }
-
-        let anyShort = shortNodes.contains { $0.player.isPlaying }
-        if anyShort || previewLoopActive {
-            lastActivityTime = now
-            return
-        }
-
-        let idleSec = now - lastActivityTime
-        if engine.isRunning && idleSec > 1.5 {
-            // 空闲 1.5s 自动暂停，避免持续唤醒 coreaudiod
-            engine.pause()
-        }
-        if idleSec > 10.0 {
-            let hasEvictable = !loopBuffers.isEmpty || buffers.keys.contains(where: { !Self.residentKeys.contains($0) })
-            if engine.isRunning || hasEvictable {
-                // 空闲 10s 彻底 stop 并释放非常驻大 PCM 缓冲（仅保留 ~30 KB 的 pat/pats），随后挂起定时器至 0Hz
-                engine.stop()
-                evictNonResidentCachesLocked()
+            let now = ProcessInfo.processInfo.systemUptime
+            if anyLoopActive {
+                lastActivityTime = now
+                return
             }
-            suspendTimerIfNeededLocked()
+
+            let anyShort = now < shortActiveUntil
+            if anyShort || previewLoopActive {
+                lastActivityTime = now
+                return
+            }
+
+            let idleSec = now - lastActivityTime
+            if eng.isRunning && idleSec > 1.5 {
+                // 空闲 1.5s 先停止短音节点再暂停引擎，避免持续唤醒 coreaudiod
+                for n in shortNodes { n.player.stop() }
+                shortActiveUntil = 0
+                eng.pause()
+            }
+            if idleSec > 10.0 {
+                let hasEvictable = !loopBuffers.isEmpty || buffers.keys.contains(where: { !Self.residentKeys.contains($0) })
+                if engineNeedsStop || eng.isRunning || hasEvictable {
+                    // 空闲 10s 彻底 stop（含 1.5s pause 态）并释放非常驻大 PCM 缓冲
+                    eng.stop()
+                    engineNeedsStop = false
+                    evictNonResidentCachesLocked()
+                }
+                suspendTimerIfNeededLocked()
+            }
         }
     }
 
@@ -362,62 +450,74 @@ final class SoundEngine {
 
     func playMeow(loud: Float, coat: CoatId) {
         queue.async {
-            let loudKeys = ["meow1", "meow2", "meow3", "meow4"]
-            let softKeys = ["mew1", "mew2"]
-            let key: String
-            let gap: Double
-            if loud > 0.5 {
-                self.meowIndex = (self.meowIndex + 1 + Int.random(in: 0...1)) % loudKeys.count
-                key = loudKeys[self.meowIndex]
-                gap = 0.7
-            } else {
-                key = softKeys.randomElement()!
-                gap = 0.35
+            autoreleasepool {
+                let loudKeys = ["meow1", "meow2", "meow3", "meow4"]
+                let softKeys = ["mew1", "mew2"]
+                let key: String
+                let gap: Double
+                if loud > 0.5 {
+                    self.meowIndex = (self.meowIndex + 1 + Int.random(in: 0...1)) % loudKeys.count
+                    key = loudKeys[self.meowIndex]
+                    gap = 0.7
+                } else {
+                    key = softKeys.randomElement()!
+                    gap = 0.35
+                }
+                self.playShortLocked(key, rate: coat.config.playbackRate, vary: 0.1, gain: 1.0, gap: gap, group: "meow")
             }
-            self.playShortLocked(key, rate: coat.config.playbackRate, vary: 0.1, gain: 1.0, gap: gap, group: "meow")
         }
     }
 
     func playPaw(_ side: PawSide) {
         queue.async {
-            self.playShortLocked(side == .both ? "pats" : "pat", rate: 1.0, vary: 0.16, gain: 1.0, gap: 0.04)
+            autoreleasepool {
+                self.playShortLocked(side == .both ? "pats" : "pat", rate: 1.0, vary: 0.16, gain: 1.0, gap: 0.04)
+            }
         }
     }
 
     func onStateChange(_ next: ClipId, prev: ClipId) {
         queue.async {
-            if next == .stretch {
-                self.playShortLocked("rub", rate: 1.0, vary: 0.1)
-            } else if prev == .stretch && next != .spinFall {
-                self.playShortLocked("drop", rate: 1.0, vary: 0.1)
-            }
-            if next == .spinFall {
-                self.playShortLocked("fall", rate: 1.0, vary: 0.0)
-            } else if prev == .spinFall {
-                self.activeFallPlayer?.stop()
-                self.activeFallPlayer = nil
-            }
-            if next == .sleep {
-                self.sleepEnteredAt = ProcessInfo.processInfo.systemUptime
+            autoreleasepool {
+                if next == .stretch {
+                    self.playShortLocked("rub", rate: 1.0, vary: 0.1)
+                } else if prev == .stretch && next != .spinFall {
+                    self.playShortLocked("drop", rate: 1.0, vary: 0.1)
+                }
+                if next == .spinFall {
+                    self.playShortLocked("fall", rate: 1.0, vary: 0.0)
+                } else if prev == .spinFall {
+                    self.activeFallPlayer?.stop()
+                    self.activeFallPlayer = nil
+                }
+                if next == .sleep {
+                    self.sleepEnteredAt = ProcessInfo.processInfo.systemUptime
+                }
             }
         }
     }
 
-    func syncLoops(state: ClipId, coat: CoatId) {
+    /// 同步循环音效（`allowSleepLoop` 由调用方基于单一物理时钟传入，消除 14s 双时钟竞态）
+    func syncLoops(state: ClipId, coat: CoatId, allowSleepLoop: Bool? = nil) {
         queue.async {
-            // 设置页试听循环音期间不被桌面猫 idle 状态掐断
-            if self.previewLoopActive { return }
-            let rate = coat.config.playbackRate
-            let now = ProcessInfo.processInfo.systemUptime
-            if state == .purr360 {
-                self.setLoopLocked("purr", rate: rate, fadeIn: 0.35, fadeOut: 0.6)
-            } else if state == .roll {
-                self.setLoopLocked("roll", rate: 1.0, fadeIn: 0.08, fadeOut: 0.12)
-            } else if state == .sleep && (now - self.sleepEnteredAt) < 14.0 {
-                self.setLoopLocked("sleep", rate: rate, fadeIn: 1.2, fadeOut: 1.6)
-            } else {
-                let fadeOut: Float = (self.activeLoopKey == "roll") ? 0.12 : (self.activeLoopKey == "sleep" ? 1.6 : 0.6)
-                self.setLoopLocked(nil, fadeOut: fadeOut)
+            autoreleasepool {
+                if self.previewLoopActive { return }
+                let rate = coat.config.playbackRate
+                if state == .purr360 {
+                    self.setLoopLocked("purr", rate: rate, fadeIn: 0.35, fadeOut: 0.6)
+                } else if state == .roll {
+                    self.setLoopLocked("roll", rate: 1.0, fadeIn: 0.08, fadeOut: 0.12)
+                } else if state == .sleep {
+                    let sleepOk = allowSleepLoop ?? ((ProcessInfo.processInfo.systemUptime - self.sleepEnteredAt) < 14.0)
+                    if sleepOk {
+                        self.setLoopLocked("sleep", rate: rate, fadeIn: 1.2, fadeOut: 1.6)
+                    } else {
+                        self.setLoopLocked(nil, fadeOut: 1.6)
+                    }
+                } else {
+                    let fadeOut: Float = (self.activeLoopKey == "roll") ? 0.12 : (self.activeLoopKey == "sleep" ? 1.6 : 0.6)
+                    self.setLoopLocked(nil, fadeOut: fadeOut)
+                }
             }
         }
     }
@@ -427,17 +527,13 @@ final class SoundEngine {
         queue.async {
             self.cfgSoundEnabled = enabled
             self.cfgVolume = clamped
-            self.masterMixer.outputVolume = enabled ? clamped : 0
+            guard self.isSetup else { return }
+            self.masterMixer?.outputVolume = enabled ? clamped : 0
             if !enabled {
-                self.previewStopWork?.cancel()
-                self.previewStopWork = nil
-                self.previewLoopActive = false
-                self.loopPlayer.stop()
-                self.loopPlaying = false
-                self.activeLoopKey = nil
-                self.loopTargetGain = 0
-                for n in self.shortNodes { n.player.stop() }
-                if self.engine.isRunning { self.engine.stop() }
+                self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
+                self.stopAllNodesLocked()
+                self.engine?.stop()
+                self.engineNeedsStop = false
                 self.evictNonResidentCachesLocked()
                 self.suspendTimerIfNeededLocked()
             }
@@ -449,140 +545,178 @@ final class SoundEngine {
         applyConfig(enabled: snap.soundEnabled, volume: snap.volume)
     }
 
-    /// 设置面板试听接口（按当前选中猫音调播放；试听音量不低于 0.4；循环音 3s 自动淡出）
+    /// 设置面板试听接口（切短音时强制停循环音并回调旧 onFinish，消除鬼畜无限循环）
     func previewSound(_ kind: SoundPreviewKind, coat: CoatId, onFinish: (() -> Void)? = nil) {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.previewStopWork?.cancel()
-            self.previewStopWork = nil
-            self.previewLoopActive = false
+            autoreleasepool {
+                guard let self else { return }
+                // 先彻底终止上一条试听循环/短音定时器并确保旧回调触发
+                self.finishPreviewStateLocked(stopLoop: true, stopShorts: false, restoreVolume: false)
 
-            guard self.startEngineIfNeededLocked() else {
-                if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
-                return
-            }
-            self.masterMixer.outputVolume = max(0.4, self.cfgVolume)
-
-            let catRate = coat.config.playbackRate
-            let isLoop: Bool
-            let key: String
-            let rate: Float
-            switch kind {
-            case .meowLoud:
-                let list = ["meow1", "meow2", "meow3", "meow4"]
-                key = list[self.previewMeowCursor % list.count]
-                self.previewMeowCursor += 1
-                rate = catRate; isLoop = false
-            case .meowSoft:
-                let list = ["mew1", "mew2"]
-                key = list[self.previewMeowCursor % list.count]
-                self.previewMeowCursor += 1
-                rate = catRate; isLoop = false
-            case .pat:  key = "pat";  rate = 1.0;     isLoop = false
-            case .pats: key = "pats"; rate = 1.0;     isLoop = false
-            case .rub:  key = "rub";  rate = 1.0;     isLoop = false
-            case .drop: key = "drop"; rate = 1.0;     isLoop = false
-            case .fall: key = "fall"; rate = 1.0;     isLoop = false
-            case .purr: key = "purr"; rate = catRate; isLoop = true
-            case .roll: key = "roll"; rate = 1.0;     isLoop = true
-            case .sleep: key = "sleep"; rate = catRate; isLoop = true
-            }
-
-            if isLoop {
-                guard let buf = self.loadLoopBufferLocked(key) else {
+                guard self.startEngineIfNeededLocked(),
+                      let mixer = self.masterMixer else {
                     if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                     return
                 }
-                self.loopPlayer.stop()
-                self.loopVarispeed.rate = max(0.5, min(2.0, rate))
-                self.loopPlayer.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
-                self.loopPlayer.volume = 0.01
-                self.loopCurrentGain = 0.01
-                self.loopTargetGain = 1.0
-                self.loopFadeSpeed = 1.0 / 0.18
-                self.activeLoopKey = key
-                self.loopPlaying = true
-                self.previewLoopActive = true
-                self.loopPlayer.play()
-                self.lastActivityTime = ProcessInfo.processInfo.systemUptime
+                mixer.outputVolume = max(0.4, self.cfgVolume)
 
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.previewLoopActive = false
-                    self.previewStopWork = nil
-                    self.setLoopLocked(nil, fadeOut: 0.35)
-                    self.masterMixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
-                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                let catRate = coat.config.playbackRate
+                let isLoop: Bool
+                let key: String
+                let rate: Float
+                switch kind {
+                case .meowLoud:
+                    let list = ["meow1", "meow2", "meow3", "meow4"]
+                    key = list[self.previewMeowCursor % list.count]
+                    self.previewMeowCursor += 1
+                    rate = catRate; isLoop = false
+                case .meowSoft:
+                    let list = ["mew1", "mew2"]
+                    key = list[self.previewMeowCursor % list.count]
+                    self.previewMeowCursor += 1
+                    rate = catRate; isLoop = false
+                case .pat:   key = "pat";   rate = 1.0;     isLoop = false
+                case .pats:  key = "pats";  rate = 1.0;     isLoop = false
+                case .rub:   key = "rub";   rate = 1.0;     isLoop = false
+                case .drop:  key = "drop";  rate = 1.0;     isLoop = false
+                case .fall:  key = "fall";  rate = 1.0;     isLoop = false
+                case .purr:  key = "purr";  rate = catRate; isLoop = true
+                case .roll:  key = "roll";  rate = 1.0;     isLoop = true
+                case .sleep: key = "sleep"; rate = catRate; isLoop = true
                 }
-                self.previewStopWork = work
-                self.queue.asyncAfter(deadline: .now() + 3.0, execute: work)
-            } else {
-                guard let buf = self.loadBufferLocked(key) else {
-                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
-                    return
-                }
-                let slot = self.shortNodes[self.shortIdx]
-                self.shortIdx = (self.shortIdx + 1) % self.shortNodes.count
-                slot.player.stop()
-                slot.speed.rate = max(0.5, min(2.0, rate))
-                slot.player.volume = 1.0
-                slot.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
-                slot.player.play()
-                self.lastActivityTime = ProcessInfo.processInfo.systemUptime
 
-                let delay = max(0.35, min(1.8, Double(buf.frameLength) / buf.format.sampleRate / Double(max(0.5, rate))))
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.previewStopWork = nil
-                    self.masterMixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
-                    if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                if isLoop {
+                    guard let lp = self.loopPlayer,
+                          let lv = self.loopVarispeed,
+                          let buf = self.loadLoopBufferLocked(key),
+                          self.ensureEngineRunningBeforePlayLocked() else {
+                        mixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                        return
+                    }
+                    lp.stop()
+                    lv.rate = max(0.5, min(2.0, rate))
+                    lp.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+                    lp.volume = 0.01
+                    self.loopCurrentGain = 0.01
+                    self.loopTargetGain = 1.0
+                    self.loopFadeSpeed = 1.0 / 0.18
+                    self.activeLoopKey = key
+                    self.loopPlaying = true
+                    self.previewLoopActive = true
+                    self.previewOnFinish = onFinish
+                    lp.play()
+                    self.lastActivityTime = ProcessInfo.processInfo.systemUptime
+
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.previewLoopActive = false
+                        self.previewStopWork = nil
+                        self.setLoopLocked(nil, fadeOut: 0.35)
+                        self.masterMixer?.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        if let cb = self.previewOnFinish {
+                            self.previewOnFinish = nil
+                            DispatchQueue.main.async(execute: cb)
+                        }
+                    }
+                    self.previewStopWork = work
+                    self.queue.asyncAfter(deadline: .now() + 3.0, execute: work)
+                } else {
+                    guard let buf = self.loadBufferLocked(key),
+                          !self.shortNodes.isEmpty,
+                          self.ensureEngineRunningBeforePlayLocked() else {
+                        mixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
+                        return
+                    }
+                    let slot = self.shortNodes[self.shortIdx]
+                    self.shortIdx = (self.shortIdx + 1) % self.shortNodes.count
+                    slot.player.stop()
+                    slot.speed.rate = max(0.5, min(2.0, rate))
+                    slot.player.volume = 1.0
+                    slot.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+                    slot.player.play()
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let actualRate = slot.speed.rate
+                    let dur = Double(buf.frameLength) / max(1.0, buf.format.sampleRate) / Double(max(0.5, actualRate)) + 0.08
+                    self.shortActiveUntil = max(self.shortActiveUntil, now + dur)
+                    self.previewOnFinish = onFinish
+                    self.lastActivityTime = now
+
+                    let delay = max(0.35, min(1.8, Double(buf.frameLength) / buf.format.sampleRate / Double(max(0.5, rate))))
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.previewStopWork = nil
+                        self.masterMixer?.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        if let cb = self.previewOnFinish {
+                            self.previewOnFinish = nil
+                            DispatchQueue.main.async(execute: cb)
+                        }
+                    }
+                    self.previewStopWork = work
+                    self.queue.asyncAfter(deadline: .now() + delay, execute: work)
                 }
-                self.previewStopWork = work
-                self.queue.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
     }
 
     func stopPreview() {
         queue.async {
-            self.previewStopWork?.cancel()
-            self.previewStopWork = nil
-            if self.previewLoopActive {
-                self.previewLoopActive = false
-                self.loopPlayer.stop()
-                self.loopPlaying = false
-                self.activeLoopKey = nil
-                self.loopTargetGain = 0
-            }
-            for n in self.shortNodes { n.player.stop() }
-            self.masterMixer.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+            self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: true)
         }
     }
 
-    func stopAll() {
-        queue.sync {
-            previewStopWork?.cancel()
-            previewStopWork = nil
-            previewLoopActive = false
-            loopPlayer.stop()
-            loopPlaying = false
-            activeLoopKey = nil
-            loopTargetGain = 0
-            for n in shortNodes { n.player.stop() }
-            if engine.isRunning { engine.stop() }
-            evictNonResidentCachesLocked()
-            suspendTimerIfNeededLocked()
+    /// 停止全部音频并回收非常驻缓冲；日常暂停默认异步，应用退出时传 `wait: true`
+    func stopAll(wait: Bool = false) {
+        let block: () -> Void = {
+            guard self.isSetup else { return }
+            self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
+            self.stopAllNodesLocked()
+            self.engine?.stop()
+            self.engineNeedsStop = false
+            self.evictNonResidentCachesLocked()
+            self.suspendTimerIfNeededLocked()
+        }
+        if wait {
+            queue.sync(execute: block)
+        } else {
+            queue.async(execute: block)
         }
     }
 
-    /// 供 `--logictest` 断言空闲定时器是否已 0Hz 挂起
+    // MARK: - 测试探针
+
     var isIdleTimerRunningForTest: Bool {
         queue.sync { timerRunning }
     }
 
-    /// 供 `--logictest` 断言试听循环状态是否已清理
     var isPreviewLoopActiveForTest: Bool {
         queue.sync { previewLoopActive }
+    }
+
+    var isLoopPlayingForTest: Bool {
+        queue.sync { loopPlaying }
+    }
+
+    var isEngineAllocatedForTest: Bool {
+        queue.sync { isSetup }
+    }
+
+    var isEngineNeedsStopForTest: Bool {
+        queue.sync { engineNeedsStop }
+    }
+
+    /// 供回归测试模拟空闲 1.5s pause -> 10s stop 全路径（校验 `engineNeedsStop` 停机逻辑）
+    func simulateIdleTickForTest(idleSeconds: Double) {
+        queue.sync {
+            guard isSetup else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            shortActiveUntil = 0
+            lastActivityTime = now - 2.0
+            tickLocked()
+            lastActivityTime = now - idleSeconds
+            tickLocked()
+        }
     }
 
     /// 供 `--selftest`/`--logictest` 校验全部 14 段音频均可解码为 22.05kHz 单声道并立即释放临时缓冲
@@ -600,12 +734,11 @@ final class SoundEngine {
     /// 供回归测试模拟空闲 10s 停机与全缓存回收
     func evictCachesForTest() {
         queue.sync {
-            loopPlayer.stop()
-            loopPlaying = false
-            activeLoopKey = nil
-            loopTargetGain = 0
-            for n in shortNodes { n.player.stop() }
-            engine.stop()
+            guard isSetup else { return }
+            finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
+            stopAllNodesLocked()
+            engine?.stop()
+            engineNeedsStop = false
             evictNonResidentCachesLocked(includeResident: true)
             suspendTimerIfNeededLocked()
         }

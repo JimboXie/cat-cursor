@@ -1,37 +1,6 @@
 #include <metal_stdlib>
+#include "CatSharedTypes.h"
 using namespace metal;
-
-// 严格对齐 Sources/Common/MathTypes.swift
-
-struct EllipsoidGPU {
-    float4 centerDepthY; // cx, cy, depth, worldY
-    float4 cov;          // m00, m01, m11, radiusEst
-    float4 invCov;       // inv00, inv01, inv11, dz2
-    float4 depthGrad;    // gradX, gradY, partId, maxBoundSq
-    float4 shadowPosCov; // scx, scz, sInv00, sInv01
-    float4 shadowExtra;  // sInv11, rOverSpread, 0, 0
-};
-
-struct SegmentGPU {
-    int4 meta;     // idxA, idxB, partId, rimKind
-    float4 params; // blendK, insetG, pad0, pad1
-    float4 bounds; // minX, minY, maxX, maxY
-};
-
-struct SDFUniforms {
-    float4 gridBounds;    // minX, minY, cellSize, invCellSize
-    int4 counts;          // ellipsoidCount, segmentCount, gridW, gridH
-    float4 blendParams;   // legBlendA, earMelt, outlineW, shadowAlpha
-    float4 earTips;       // earLTipX, earLTipY, earRTipX, earRTipY
-    float4 shadowOrigin;  // rootX, rootZ, shadowScale, sinElev
-    float4 colorsFur;
-    float4 colorsRim;
-    float4 colorsSticker;
-    float4 viewScale;     // viewHalfW, viewHalfH, centerOffsetX, centerOffsetY
-    float4 drawFlags;     // renderScale, rimWidthLogic, showRim, reserved
-    float4 totalBounds;   // minX, minY, maxX, maxY（整猫线段并集包围盒）
-    float4 shadowBounds;  // minX, minY, maxX, maxY（地面投影 pG 空间包围盒）
-};
 
 constant float SDF_MAX_DIST = 30.0f;
 
@@ -46,7 +15,7 @@ inline float smoothstep_fast(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-// 预计算 24 方向单位向量，彻底消除 GPU 逐像素 sin/cos 开销
+// 预计算 24 方向单位向量，消除 GPU 逐像素 sin/cos 开销
 constant float2 DIRS_24[24] = {
     float2( 1.0000000f,  0.0000000f), float2( 0.9659258f,  0.2588190f),
     float2( 0.8660254f,  0.5000000f), float2( 0.7071068f,  0.7071068f),
@@ -118,7 +87,7 @@ inline float queryDepth(float2 p, constant EllipsoidGPU *ellipsoids, int count, 
     return best;
 }
 
-// MARK: - Compute Pass 1: 9 部位 SDF 构建 + 柔和地面投影 + 内轮廓边掩码
+// MARK: - Compute Pass 2: 9 部位 SDF 构建 + 柔和地面投影 + 内轮廓边掩码
 
 kernel void sdf_build_parts(
     texture2d<float, access::write> outA [[texture(0)]],
@@ -171,11 +140,10 @@ kernel void sdf_build_parts(
         mergedNoTail = min(dE, headEar);
         tailD = partD[5];
 
-        // 内轮廓边缘遮挡判定（还原黑猫 #414141 与橘猫 #B4520F 的清晰立体分界线）
+        // 内轮廓边缘遮挡判定（耳尖距离惰性计算）
         float rimW = max(1.35f, u.drawFlags.y * 1.45f);
         if (mergedNoTail < 0.0f && u.drawFlags.z > 0.5f) {
-            float eLTipDist = length(p - u.earTips.xy);
-            float eRTipDist = length(p - u.earTips.zw);
+            float innerFade = smoothstep_fast(0.0f, 1.8f, -mergedNoTail);
             for (int pt = 1; pt <= 8; ++pt) {
                 float pd = partD[pt];
                 if (pd >= 0.0f || pd < -(rimW + 0.8f)) continue;
@@ -192,9 +160,9 @@ kernel void sdf_build_parts(
                 }
                 float behindD = queryDepth(p, ellipsoids, elCount, skipMask);
                 if (behindD > -1e7f && behindD < selfD + 0.6f) {
-                    float k = smoothstep_fast(eLo, eHi, selfD - behindD) * smoothstep_fast(0.0f, 1.8f, -mergedNoTail);
-                    if (pt == 7) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, eLTipDist));
-                    if (pt == 8) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, eRTipDist));
+                    float k = smoothstep_fast(eLo, eHi, selfD - behindD) * innerFade;
+                    if (pt == 7) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, length(p - u.earTips.xy)));
+                    if (pt == 8) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, length(p - u.earTips.zw)));
                     float edgeFade = smoothstep_fast(rimW + 0.4f, 0.2f, -pd);
                     rimMask = max(rimMask, k * edgeFade);
                 }
@@ -202,7 +170,7 @@ kernel void sdf_build_parts(
         }
     }
 
-    // 地面投影透明度估算（pG 空间 AABB 早退 + 间隔采样提升 GPU 性能）
+    // 地面投影透明度估算（pG 空间 AABB + 逐椭球 shadowMaxSq 精确早退）
     float sinE = max(0.1f, u.shadowOrigin.w);
     float2 pG = float2(p.x, p.y / sinE);
     float shadowCov = 0.0f;
@@ -215,7 +183,7 @@ kernel void sdf_build_parts(
             float rOverSpread = e.shadowExtra.y;
             if (rOverSpread <= 0.0f) continue;
             float2 dp = pG - e.shadowPosCov.xy;
-            if (dot(dp, dp) > 3600.0f) continue;
+            if (dot(dp, dp) > e.shadowExtra.z) continue;
             float qVal = dp.x * dp.x * e.shadowPosCov.z + 2.0f * dp.x * dp.y * e.shadowPosCov.w + dp.y * dp.y * e.shadowExtra.x;
             float dSh = (sqrt(max(0.0f, qVal)) - 1.0f) * rOverSpread;
             minShadowD = min(minShadowD, dSh);
@@ -224,13 +192,13 @@ kernel void sdf_build_parts(
         shadowCov = smoothstep_fast(5.8f, -4.5f, minShadowD);
     }
 
-    outA.write(float4(mergedNoTail, tailD, shadowCov, mergedNoTail), gid);
+    outA.write(float4(mergedNoTail, tailD, shadowCov, 0.0f), gid);
     outRim.write(float4(rimMask, 0.0f, 0.0f, 0.0f), gid);
 }
 
-// MARK: - Compute Pass 2: threadgroup 共享内存合并 3×3 平滑卷积（等价 [1,2,1]⊗[1,2,1]/16，仅平滑 R 通道）
+// MARK: - Compute Pass 3（融合）: blur3x3 -> blur3x3 -> mergeTail -> blur3x3 -> rg16Float
 
-kernel void sdf_blur_3x3(
+kernel void sdf_postprocess_fused(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
     constant SDFUniforms &u [[buffer(0)]],
@@ -238,141 +206,187 @@ kernel void sdf_blur_3x3(
     uint2 lid [[thread_position_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    int w = u.counts.z, h = u.counts.w;
-    threadgroup float tile[18][18];
-
-    int baseX = int(tgid.x) * 16 - 1;
-    int baseY = int(tgid.y) * 16 - 1;
+    int w = u.counts.z;
+    int h = u.counts.w;
     int lx = int(lid.x);
     int ly = int(lid.y);
+    int baseX = int(tgid.x) * 16;
+    int baseY = int(tgid.y) * 16;
 
-    // 全部 16×16 线程协作填充 18×18 共享内存（包含 1px 边界 halo 与 4 个角点）
-    for (int ty = ly; ty < 18; ty += 16) {
-        int sy = clamp(baseY + ty, 0, h - 1);
-        for (int tx = lx; tx < 18; tx += 16) {
-            int sx = clamp(baseX + tx, 0, w - 1);
-            tile[ty][tx] = inTex.read(uint2(sx, sy)).r;
+    // 1. 协作加载 22×22 共享内存（3px halo 覆盖 3 次 3×3 卷积依赖），存未模糊 mergedNoTail
+    threadgroup float tileA[22][22];
+    threadgroup float tileB[20][20];
+    threadgroup float tileC[18][18];
+
+    for (int ty = ly; ty < 22; ty += 16) {
+        int sy = clamp(baseY - 3 + ty, 0, h - 1);
+        for (int tx = lx; tx < 22; tx += 16) {
+            int sx = clamp(baseX - 3 + tx, 0, w - 1);
+            tileA[ty][tx] = inTex.read(uint2(sx, sy)).r;
         }
     }
-
-    // 禁止在 barrier 之前对越界线程提前 return
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (int(gid.x) >= w || int(gid.y) >= h) return;
-
-    float4 c = inTex.read(gid);
-    float rTop = tile[ly    ][lx] + 2.0f * tile[ly    ][lx + 1] + tile[ly    ][lx + 2];
-    float rMid = tile[ly + 1][lx] + 2.0f * tile[ly + 1][lx + 1] + tile[ly + 1][lx + 2];
-    float rBot = tile[ly + 2][lx] + 2.0f * tile[ly + 2][lx + 1] + tile[ly + 2][lx + 2];
-    c.r = (rTop + 2.0f * rMid + rBot) * 0.0625f;
-    outTex.write(c, gid);
-}
-
-// MARK: - Compute Pass 3: 耳尖锐利度恢复 + 尾巴平滑并集
-
-kernel void sdf_merge_tail(
-    texture2d<float, access::read> inTex [[texture(0)]],
-    texture2d<float, access::write> outTex [[texture(1)]],
-    constant SDFUniforms &u [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    int w = u.counts.z, h = u.counts.w;
-    if (int(gid.x) >= w || int(gid.y) >= h) return;
-    float4 c = inTex.read(gid);
-    float2 p = u.gridBounds.xy + (float2(gid) + 0.5f) * u.gridBounds.z;
-    float dL = length(p - u.earTips.xy);
-    float dR = length(p - u.earTips.zw);
-    float dTip = min(dL, dR);
-    float rVal = c.r;
-    if (dTip < 12.0f) {
-        rVal = mix(c.a, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
+    // 2. 第 1 次 3×3 卷积（22×22 -> 20×20）
+    for (int ty = ly; ty < 20; ty += 16) {
+        for (int tx = lx; tx < 20; tx += 16) {
+            float rTop = tileA[ty    ][tx] + 2.0f * tileA[ty    ][tx + 1] + tileA[ty    ][tx + 2];
+            float rMid = tileA[ty + 1][tx] + 2.0f * tileA[ty + 1][tx + 1] + tileA[ty + 1][tx + 2];
+            float rBot = tileA[ty + 2][tx] + 2.0f * tileA[ty + 2][tx + 1] + tileA[ty + 2][tx + 2];
+            tileB[ty][tx] = (rTop + 2.0f * rMid + rBot) * 0.0625f;
+        }
     }
-    rVal = sminPoly(rVal, c.g, 5.0f);
-    c.r = rVal;
-    outTex.write(c, gid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. 第 2 次 3×3 卷积 + 耳尖锐利度恢复 + 尾巴平滑并集（20×20 -> 18×18）
+    for (int ty = ly; ty < 18; ty += 16) {
+        int cgY = clamp(baseY - 1 + ty, 0, h - 1);
+        for (int tx = lx; tx < 18; tx += 16) {
+            int cgX = clamp(baseX - 1 + tx, 0, w - 1);
+            float rTop = tileB[ty    ][tx] + 2.0f * tileB[ty    ][tx + 1] + tileB[ty    ][tx + 2];
+            float rMid = tileB[ty + 1][tx] + 2.0f * tileB[ty + 1][tx + 1] + tileB[ty + 1][tx + 2];
+            float rBot = tileB[ty + 2][tx] + 2.0f * tileB[ty + 2][tx + 1] + tileB[ty + 2][tx + 2];
+            float rVal = (rTop + 2.0f * rMid + rBot) * 0.0625f;
+
+            // tileA[ty + 2][tx + 2] 与 (baseX - 1 + tx, baseY - 1 + ty) 精确对齐
+            float origR = tileA[ty + 2][tx + 2];
+            float tailVal = inTex.read(uint2(cgX, cgY)).g;
+            float2 p = u.gridBounds.xy + (float2(cgX, cgY) + 0.5f) * u.gridBounds.z;
+            float dTip = min(length(p - u.earTips.xy), length(p - u.earTips.zw));
+            if (dTip < 12.0f) {
+                rVal = mix(origR, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
+            }
+            tileC[ty][tx] = sminPoly(rVal, tailVal, 5.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. 全部 barrier 已结束，越界线程可安全退出
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    float rTop = tileC[ly    ][lx] + 2.0f * tileC[ly    ][lx + 1] + tileC[ly    ][lx + 2];
+    float rMid = tileC[ly + 1][lx] + 2.0f * tileC[ly + 1][lx + 1] + tileC[ly + 1][lx + 2];
+    float rBot = tileC[ly + 2][lx] + 2.0f * tileC[ly + 2][lx + 1] + tileC[ly + 2][lx + 2];
+    float finalD = (rTop + 2.0f * rMid + rBot) * 0.0625f;
+    float shadowCov = inTex.read(gid).b;
+    outTex.write(float4(finalD, shadowCov, 0.0f, 0.0f), gid);
 }
 
-// MARK: - Render Pass: 全屏紧致窗口解析合成
+// MARK: - Render Pass: 紧致 AABB Quad 合成（裁掉 70%~85% 空白片元，VS 插值 sdfUV）
 
 struct QuadOut {
     float4 pos [[position]];
-    float2 logicPos;
+    float2 sdfUV;
 };
 
-vertex QuadOut cat_composite_vs(uint vid [[vertex_id]], constant SDFUniforms &u [[buffer(0)]]) {
-    float2 corners[3] = {
-        float2(-1.0f, -1.0f),
-        float2( 3.0f, -1.0f),
-        float2(-1.0f,  3.0f)
-    };
-    float2 ndc = corners[vid];
+inline QuadOut makeTightQuad(uint vid, float4 logicBox, constant SDFUniforms &u) {
+    float minX = max(logicBox.x, u.viewScale.z - u.viewScale.x);
+    float maxX = min(logicBox.z, u.viewScale.z + u.viewScale.x);
+    float minY = max(logicBox.y, u.viewScale.w - u.viewScale.y);
+    float maxY = min(logicBox.w, u.viewScale.w + u.viewScale.y);
+    if (minX >= maxX || minY >= maxY) {
+        QuadOut empty;
+        empty.pos = float4(2.0f, 2.0f, 0.0f, 1.0f);
+        empty.sdfUV = float2(-1.0f);
+        return empty;
+    }
+
+    // triangleStrip 四角：0=(minX,minY), 1=(maxX,minY), 2=(minX,maxY), 3=(maxX,maxY)
+    float lx = (vid & 1u) ? maxX : minX;
+    float ly = (vid & 2u) ? maxY : minY;
+
+    float2 ndc;
+    ndc.x = (lx - u.viewScale.z) / u.viewScale.x;
+    ndc.y = -(ly - u.viewScale.w) / u.viewScale.y;
+
+    float2 gridSize = float2(u.counts.zw) * u.gridBounds.z;
     QuadOut o;
     o.pos = float4(ndc, 0.0f, 1.0f);
-    // ndc.y = +1 -> 屏幕顶部（逻辑 Y 负方向）
-    o.logicPos = float2(
-        ndc.x * u.viewScale.x + u.viewScale.z,
-        -ndc.y * u.viewScale.y + u.viewScale.w
-    );
+    o.sdfUV = (float2(lx, ly) - u.gridBounds.xy) / gridSize;
     return o;
 }
 
-// 1) 仅输出柔和地面投影 + 微弱外晕（供 backFX 夹在阴影与贴纸本体之间）
+vertex QuadOut cat_shadow_vs(uint vid [[vertex_id]], constant SDFUniforms &u [[buffer(0)]]) {
+    float sinE = max(0.1f, u.shadowOrigin.w);
+    float padBody = u.blendParams.z + 5.0f;
+    float4 bodyBox = float4(
+        u.totalBounds.x - padBody, u.totalBounds.y - padBody,
+        u.totalBounds.z + padBody, u.totalBounds.w + padBody
+    );
+    float4 shBox = float4(
+        u.shadowBounds.x - 6.5f, u.shadowBounds.y * sinE - 6.5f,
+        u.shadowBounds.z + 6.5f, u.shadowBounds.w * sinE + 6.5f
+    );
+    float4 box = float4(
+        min(bodyBox.x, shBox.x), min(bodyBox.y, shBox.y),
+        max(bodyBox.z, shBox.z), max(bodyBox.w, shBox.w)
+    );
+    return makeTightQuad(vid, box, u);
+}
+
+vertex QuadOut cat_body_vs(uint vid [[vertex_id]], constant SDFUniforms &u [[buffer(0)]]) {
+    float padBody = u.blendParams.z + 4.0f;
+    float4 bodyBox = float4(
+        u.totalBounds.x - padBody, u.totalBounds.y - padBody,
+        u.totalBounds.z + padBody, u.totalBounds.w + padBody
+    );
+    return makeTightQuad(vid, bodyBox, u);
+}
+
+// 1) 柔和地面投影 + 微弱外晕（rg16Float: r=finalD, g=shadowCov）
 fragment float4 cat_shadow_fs(
     QuadOut in [[stage_in]],
     constant SDFUniforms &u [[buffer(0)]],
     texture2d<float, access::sample> sdfTex [[texture(0)]]
 ) {
+    float2 uv = in.sdfUV;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) discard_fragment();
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 gridSize = float2(u.counts.zw) * u.gridBounds.z;
-    float2 uv = (in.logicPos - u.gridBounds.xy) / gridSize;
-    bool inBounds = (uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f);
-    float4 sampleVal = inBounds ? sdfTex.sample(s, uv) : float4(SDF_MAX_DIST, SDF_MAX_DIST, 0.0f, SDF_MAX_DIST);
-
+    float2 sampleVal = sdfTex.sample(s, uv).rg;
     float d = sampleVal.r;
     float outlineW = u.blendParams.z;
-    float shAlpha = clamp(sampleVal.b * u.blendParams.w, 0.0f, 1.0f);
+    float shAlpha = clamp(sampleVal.g * u.blendParams.w, 0.0f, 1.0f);
     float halo = 0.09f * smoothstep_fast(outlineW + 3.5f, outlineW, d);
-    return float4(0.0f, 0.0f, 0.0f, max(shAlpha, halo));
+    float a = max(shAlpha, halo);
+    if (a <= 0.002f) discard_fragment();
+    return float4(0.0f, 0.0f, 0.0f, a);
 }
 
-// 2) 输出纯白贴纸外描边 + 猫本体毛色（预乘 Alpha 混合于 backFX 之上）
+// 2) 纯白贴纸外描边 + 猫本体毛色（预乘 Alpha 混合于 backFX 之上）
 fragment float4 cat_body_fs(
     QuadOut in [[stage_in]],
     constant SDFUniforms &u [[buffer(0)]],
     texture2d<float, access::sample> sdfTex [[texture(0)]]
 ) {
+    float2 uv = in.sdfUV;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) discard_fragment();
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 gridSize = float2(u.counts.zw) * u.gridBounds.z;
-    float2 uv = (in.logicPos - u.gridBounds.xy) / gridSize;
-    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return float4(0.0f);
-
     float d = sdfTex.sample(s, uv).r;
     float aa = max(0.08f, fwidth(d) * 0.75f);
     float outlineW = u.blendParams.z;
 
     float rim = 1.0f - smoothstep_fast(outlineW - aa, outlineW + aa, d);
+    if (rim <= 0.001f) discard_fragment();
     float inside = 1.0f - smoothstep_fast(-aa, aa, d);
-    if (rim <= 0.001f) return float4(0.0f);
 
     float3 rgb = mix(u.colorsSticker.rgb, u.colorsFur.rgb, inside);
     return float4(rgb * rim, rim);
 }
 
-// 内轮廓边叠加（置于条纹与五官绘制之后，保持清晰立体层次）
+// 3) 内轮廓边叠加（先采样 r8Unorm rimTex，早退 discard_fragment 免读 sdfTex）
 fragment float4 cat_rim_fs(
     QuadOut in [[stage_in]],
     constant SDFUniforms &u [[buffer(0)]],
     texture2d<float, access::sample> sdfTex [[texture(0)]],
     texture2d<float, access::sample> rimTex [[texture(1)]]
 ) {
+    float2 uv = in.sdfUV;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) discard_fragment();
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 gridSize = float2(u.counts.zw) * u.gridBounds.z;
-    float2 uv = (in.logicPos - u.gridBounds.xy) / gridSize;
-    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return float4(0.0f);
-
-    float d = sdfTex.sample(s, uv).r;
     float r = rimTex.sample(s, uv).r;
-    if (d >= 0.0f || r <= 0.01f) return float4(0.0f);
+    if (r <= 0.01f) discard_fragment();
+    float d = sdfTex.sample(s, uv).r;
+    if (d >= 0.0f) discard_fragment();
 
     float a = clamp(r * 0.85f, 0.0f, 1.0f) * (1.0f - smoothstep_fast(-0.4f, 0.1f, d));
     return float4(u.colorsRim.rgb * a, a);
