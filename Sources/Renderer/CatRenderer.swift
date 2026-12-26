@@ -147,35 +147,39 @@ final class CatRenderer {
         return device.makeTexture(descriptor: td)
     }
 
+    private func setSharedBuffersPurgeableLocked(_ mode: MTLPurgeableState) {
+        for b in bufEllipsoids { _ = b.setPurgeableState(mode) }
+        for b in bufSegments { _ = b.setPurgeableState(mode) }
+        for b in bufVertices { _ = b.setPurgeableState(mode) }
+    }
+
     /// 暂停/隐藏时请求将全部私有纹理与共享缓冲标为 `.empty` 退页；恢复时立即解除 `wantPurged`
     func setPurgeable(empty: Bool) {
         purgeState.withLock { st in
             st.wantPurged = empty
-        }
-        if !empty {
-            ensureSharedNonVolatile()
+            if !empty && st.sharedPurged {
+                setSharedBuffersPurgeableLocked(.nonVolatile)
+                st.sharedPurged = false
+            } else if empty && !st.sharedPurged && slotPool.isAllFree {
+                setSharedBuffersPurgeableLocked(.empty)
+                st.sharedPurged = true
+            }
         }
         renderQueue.async {
             self.applyPurgeIfIdleOnRenderQueue()
         }
     }
 
-    /// 主线程写 `buf*.contents()` 前确保共享缓冲非 `.empty`
-    @discardableResult
-    private func ensureSharedNonVolatile() -> Bool {
-        let needRestore: Bool = purgeState.withLock { st in
-            if st.wantPurged { return false }
-            let wasPurged = st.sharedPurged
-            st.sharedPurged = false
-            return wasPurged
+    /// 原子化校验未暂停、恢复共享缓冲 `.nonVolatile` 并借出上传槽位（消除跨线程 .empty/memcpy 踩踏）
+    private func acquireSlotAndEnsureSharedNonVolatile() -> Int? {
+        purgeState.withLock { st in
+            guard !st.wantPurged else { return nil }
+            if st.sharedPurged {
+                setSharedBuffersPurgeableLocked(.nonVolatile)
+                st.sharedPurged = false
+            }
+            return slotPool.tryAcquire()
         }
-        guard needRestore else {
-            return purgeState.withLock { !$0.wantPurged }
-        }
-        for b in bufEllipsoids { _ = b.setPurgeableState(.nonVolatile) }
-        for b in bufSegments { _ = b.setPurgeableState(.nonVolatile) }
-        for b in bufVertices { _ = b.setPurgeableState(.nonVolatile) }
-        return true
     }
 
     private func ensurePrivateNonVolatileOnRenderQueue() -> Bool {
@@ -205,12 +209,15 @@ final class CatRenderer {
                 return 0
             }
             guard slotPool.isAllFree else { return 0 }
-            let doPriv = !st.privatePurged
-            let doShared = !st.sharedPurged
-            if !doPriv && !doShared { return 0 }
-            st.privatePurged = true
-            st.sharedPurged = true
-            return 2 // purge all to .empty
+            if !st.sharedPurged {
+                setSharedBuffersPurgeableLocked(.empty)
+                st.sharedPurged = true
+            }
+            if !st.privatePurged {
+                st.privatePurged = true
+                return 2 // purge private to .empty
+            }
+            return 0
         }
         if action == 1 {
             _ = texA.setPurgeableState(.nonVolatile)
@@ -222,9 +229,6 @@ final class CatRenderer {
             _ = texOut.setPurgeableState(.empty)
             _ = texRim.setPurgeableState(.empty)
             _ = bufSegSupports.setPurgeableState(.empty)
-            for b in bufEllipsoids { _ = b.setPurgeableState(.empty) }
-            for b in bufSegments { _ = b.setPurgeableState(.empty) }
-            for b in bufVertices { _ = b.setPurgeableState(.empty) }
         }
     }
 
@@ -413,10 +417,9 @@ final class CatRenderer {
         return cb
     }
 
-    func draw(_ frame: SolvedCatFrame, in layer: CAMetalLayer, canRender: (() -> Bool)? = nil) {
-        guard ensureSharedNonVolatile() else { return }
+    func draw(_ frame: SolvedCatFrame, in layer: CAMetalLayer, renderGate: RenderGate? = nil) {
         guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return }
-        guard let slot = slotPool.tryAcquire() else { return }
+        guard let slot = acquireSlotAndEnsureSharedNonVolatile() else { return }
         guard let job = Self.packFrame(
             frame,
             gridRes: gridRes,
@@ -434,7 +437,7 @@ final class CatRenderer {
 
         renderQueue.async {
             autoreleasepool {
-                if let canRender, !canRender() {
+                if let renderGate, !renderGate.isOpen {
                     self.releaseSlotAndPurgeIfNeededOnRenderQueue(slot)
                     return
                 }
@@ -593,5 +596,13 @@ final class CatRenderer {
     /// 供回归测试检查回收意图标志与已回收态
     var purgeFlagsForTest: (wantPurged: Bool, privatePurged: Bool, sharedPurged: Bool) {
         purgeState.withLock { ($0.wantPurged, $0.privatePurged, $0.sharedPurged) }
+    }
+
+    /// 供回归测试核验 Metal 共享缓冲底层页状态是否与 `sharedPurged` 严格一致
+    /// （注：Apple Silicon 16KB 页下 < 16384B 的共享缓冲由 sub-pool 分配，忽略 .empty；bufVertices 为 131072B 独立页）
+    var actualSharedPurgeableForTest: Bool {
+        purgeState.withLock { _ in
+            bufVertices[0].setPurgeableState(.keepCurrent) == .empty
+        }
     }
 }

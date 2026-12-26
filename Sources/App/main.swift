@@ -10,6 +10,9 @@ if let idx = args.firstIndex(of: "--actions-dump"), args.count > idx + 1 {
 if let idx = args.firstIndex(of: "--icon-dump"), args.count > idx + 1 {
     exit(DiagnosticsRunner.dumpIcon(to: args[idx + 1]))
 }
+if let idx = args.firstIndex(of: "--avatars-dump"), args.count > idx + 1 {
+    exit(DiagnosticsRunner.dumpAvatars(to: args[idx + 1]))
+}
 if args.contains("--selftest") || args.contains("--logictest") {
     exit(DiagnosticsRunner.runSelfTest())
 }

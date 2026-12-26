@@ -26,7 +26,7 @@ enum AppTheme: String, CaseIterable {
 }
 
 /// 用户偏好持久化（使用 OSAllocatedUnfairLock 固定地址锁 + 支持滑块内存暂存防抖落盘）
-final class Preferences {
+final class Preferences: OverlayPreferencesProviding {
     static let shared = Preferences()
 
     private struct State {

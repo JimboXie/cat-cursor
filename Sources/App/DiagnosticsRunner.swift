@@ -256,7 +256,30 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 56 项断言：第 1~24 组含 28 项，#29~#56 各 1 项，覆盖核心状态机、并发锁、节能、WindowServer 解析、CoreAudio 与显存回收）
+    /// 离线预渲染 4 张静态头像 PNG 至指定目录（构建期打包，暂停态启动零触碰 MetalContext）
+    static func dumpAvatars(to dir: String) -> Int32 {
+        let specs: [(name: String, coat: CoatId, px: Int, highDetail: Bool, viewScale: V4)] = [
+            ("avatar_status_black.png",  .black,  44,  false, V4(42, 42, 0, -48)),
+            ("avatar_status_orange.png", .orange, 44,  false, V4(42, 42, 0, -48)),
+            ("avatar_about_black.png",   .black,  176, true,  V4(46, 46, 0, -48)),
+            ("avatar_about_orange.png",  .orange, 176, true,  V4(46, 46, 0, -48)),
+        ]
+        for sp in specs {
+            guard let cg = CatAvatarRenderer.renderIcon(coat: sp.coat, pixelSize: sp.px, highDetail: sp.highDetail, viewScale: sp.viewScale) else {
+                print("[FAIL] 无法渲染头像: \(sp.name)")
+                return 1
+            }
+            let outPath = (dir as NSString).appendingPathComponent(sp.name)
+            guard savePNG(cg, to: outPath) else {
+                print("[FAIL] 无法保存头像: \(outPath)")
+                return 1
+            }
+        }
+        print("已预渲染 4 张静态头像 PNG 至: \(dir)")
+        return 0
+    }
+
+    /// 自动化全链路自检（共 62 项断言：第 1~24 组含 28 项，#29~#62 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -638,15 +661,18 @@ enum DiagnosticsRunner {
         check(prefRaceOk, "Preferences 2000 次多线程并发读写无崩溃且值域有效（隔离套件）")
         let prefs = Preferences.shared
 
-        // 21. SoundEngine 0Hz 空闲挂起与冷启动自动恢复验证
+        // 21. SoundEngine 按需淡变定时器（短音 0Hz 零唤醒、循环淡入启用、完成后即挂起）与 WorkItem 调度验证
         SoundEngine.shared.evictCachesForTest()
-        let suspendedOk = !SoundEngine.shared.isIdleTimerRunningForTest
+        let offFadeOk = !SoundEngine.shared.isFadeTimerRunningForTest && !SoundEngine.shared.hasScheduledIdleWorkForTest
         SoundEngine.shared.playPaw(.left)
         Thread.sleep(forTimeInterval: 0.08)
-        let resumedOk = SoundEngine.shared.isIdleTimerRunningForTest
+        let shortZeroHzOk = !SoundEngine.shared.isFadeTimerRunningForTest && SoundEngine.shared.hasScheduledIdleWorkForTest
+        SoundEngine.shared.syncLoops(state: .purr360, coat: .black)
+        Thread.sleep(forTimeInterval: 0.05)
+        let loopFadeOnOk = SoundEngine.shared.isFadeTimerRunningForTest
         SoundEngine.shared.evictCachesForTest()
-        let reSuspendedOk = !SoundEngine.shared.isIdleTimerRunningForTest
-        check(suspendedOk && resumedOk && reSuspendedOk, "SoundEngine 空闲定时器 0Hz 挂起与恢复通过 (off=\(suspendedOk), on=\(resumedOk), reOff=\(reSuspendedOk))")
+        let reOffOk = !SoundEngine.shared.isFadeTimerRunningForTest && !SoundEngine.shared.hasScheduledIdleWorkForTest
+        check(offFadeOk && shortZeroHzOk && loopFadeOnOk && reOffOk, "SoundEngine 短音0Hz/淡变按需启用与回收通过 (off=\(offFadeOk), short0Hz=\(shortZeroHzOk), fadeOn=\(loopFadeOnOk), reOff=\(reOffOk))")
 
         // 22. CatRenderer 离屏 renderToCGImage 并发零竞态 + 中心非透明像素验证
         let imgGroup = DispatchGroup()
@@ -868,11 +894,16 @@ enum DiagnosticsRunner {
         let regAfterRace = SystemVolumeWatcher.activeRegistryCountForTest
         check(!raceWatcher.isWatching && regAfterRace == regBeforeRace, "SystemVolumeWatcher 并发启停与重绑 160 次无崩溃无死锁且注册表零残留 (before=\(regBeforeRace), after=\(regAfterRace))")
 
-        // 34. SoundEngine 禁用清理试听循环态 + 全 16 动作 GPU 阴影预计算字段校验
+        // 34. SoundEngine 先起循环试听再禁用校验清理 + 全 16 动作 GPU 阴影预计算字段校验
         let savedSE = prefs.soundEnabled
         let savedSV = prefs.volume
+        SoundEngine.shared.applyConfig(enabled: true, volume: 0.0)
+        SoundEngine.shared.previewSound(.purr, coat: .black)
+        Thread.sleep(forTimeInterval: 0.08)
+        let previewStarted = SoundEngine.shared.isPreviewLoopActiveForTest
         SoundEngine.shared.applyConfig(enabled: false, volume: 0)
-        let previewCleared = !SoundEngine.shared.isPreviewLoopActiveForTest && !SoundEngine.shared.isIdleTimerRunningForTest
+        Thread.sleep(forTimeInterval: 0.05)
+        let previewCleared = previewStarted && !SoundEngine.shared.isPreviewLoopActiveForTest && !SoundEngine.shared.isFadeTimerRunningForTest && !SoundEngine.shared.isEngineAllocatedForTest
         SoundEngine.shared.applyConfig(enabled: savedSE, volume: savedSV)
 
         var shadowPrecompOk = true
@@ -1182,13 +1213,13 @@ enum DiagnosticsRunner {
         let orangePixelsOk = hasNonTransparentCenter(.orange)
         check(stride16 && blackPixelsOk && orangePixelsOk, "VectorVertex 16B 对齐且融合 Pass 双猫渲染像素饱满 (stride=\(MemoryLayout<VectorVertex>.stride), black=\(blackPixelsOk), orange=\(orangePixelsOk))")
 
-        // 47. WindowStateProbe 刘海屏全屏高度容差校验 (<= 44pt)
-        let notchSizes = [CGSize(width: 1512, height: 982)]
-        let exactFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 0, width: 1512, height: 982), matching: notchSizes)
-        let notchFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 38, width: 1512, height: 944), matching: notchSizes)
-        let maxTolFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 44, width: 1512, height: 938), matching: notchSizes)
-        let notFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 60, width: 1512, height: 922), matching: notchSizes)
-        let narrowNotFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 0, width: 1400, height: 982), matching: notchSizes)
+        // 47. WindowStateProbe 刘海屏全屏高度容差校验 (<= 44pt，需同屏无常驻菜单栏)
+        let notchFrames = [CGRect(x: 0, y: 0, width: 1512, height: 982)]
+        let exactFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 0, width: 1512, height: 982), matching: notchFrames, hasVisibleMenubar: [false])
+        let notchFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 38, width: 1512, height: 944), matching: notchFrames, hasVisibleMenubar: [false])
+        let maxTolFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 44, width: 1512, height: 938), matching: notchFrames, hasVisibleMenubar: [false])
+        let notFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 60, width: 1512, height: 922), matching: notchFrames, hasVisibleMenubar: [false])
+        let narrowNotFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 0, width: 1400, height: 982), matching: notchFrames, hasVisibleMenubar: [false])
         check(exactFS && notchFS && maxTolFS && notFS && narrowNotFS, "WindowStateProbe 刘海屏全屏高度兼容 (<=44pt) 校验通过")
 
         // 48. 设置页预览/关于头像按 Tab 懒加载销毁 + 关闭音效开关复位试听状态
@@ -1232,8 +1263,8 @@ enum DiagnosticsRunner {
             kCGWindowOwnerName as String: "Safari",
             kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
         ]
-        let menuParsed = WindowStateProbe.parseWindowDict(menuDict as CFDictionary, myPID: 1, screenSizes: [CGSize(width: 1512, height: 982)], checkFullscreen: true)
-        let fsParsed = WindowStateProbe.parseWindowDict(fsDict as CFDictionary, myPID: 1, screenSizes: [CGSize(width: 1512, height: 982)], checkFullscreen: true)
+        let menuParsed = WindowStateProbe.parseWindowDict(menuDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
+        let fsParsed = WindowStateProbe.parseWindowDict(fsDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
         let ignoredOwnerDict: [String: Any] = [
             kCGWindowLayer as String: Int32(0),
             kCGWindowOwnerPID as String: Int32(99999),
@@ -1241,7 +1272,7 @@ enum DiagnosticsRunner {
             kCGWindowOwnerName as String: "Finder",
             kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
         ]
-        let finderIgnored = !WindowStateProbe.parseWindowDict(ignoredOwnerDict as CFDictionary, myPID: 1, screenSizes: [CGSize(width: 1512, height: 982)], checkFullscreen: true).isFullscreen
+        let finderIgnored = !WindowStateProbe.parseWindowDict(ignoredOwnerDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true).isFullscreen
         check(menuParsed.isMenu && !menuParsed.isFullscreen && !fsParsed.isMenu && fsParsed.isFullscreen && finderIgnored, "WindowStateProbe Int32 层级解析(101菜单/0全屏/忽略Finder)通过")
 
         // 50. SystemVolumeWatcher C 函数指针监听器多次启停后全局注册表零残留
@@ -1257,21 +1288,23 @@ enum DiagnosticsRunner {
         let regAfter = SystemVolumeWatcher.activeRegistryCountForTest
         check(regAfter == regBase && !volW.isWatching, "SystemVolumeWatcher 5 轮启停后弱引用注册表零残留 (base=\(regBase), after=\(regAfter))")
 
-        // 51. CatRenderer.setPurgeable(empty: true) 不被旧帧覆写且释放后标 .empty
+        // 51. CatRenderer.setPurgeable(empty: true) 含在飞帧竞态且底层 shared 页状态与标志位严格一致
         let testRenderer = CatRenderer(inflightCount: 1)
         let dummyLayer = CAMetalLayer()
         dummyLayer.device = MetalContext.shared.device
         dummyLayer.drawableSize = CGSize(width: 64, height: 64)
-        testRenderer.setPurgeable(empty: true)
         testRenderer.draw(vFrame, in: dummyLayer)
-        Thread.sleep(forTimeInterval: 0.08)
+        testRenderer.setPurgeable(empty: true)
+        Thread.sleep(forTimeInterval: 0.12)
         let purgedFlags = testRenderer.purgeFlagsForTest
+        let actualPurged = testRenderer.actualSharedPurgeableForTest
         testRenderer.setPurgeable(empty: false)
-        Thread.sleep(forTimeInterval: 0.05)
+        Thread.sleep(forTimeInterval: 0.08)
         let restoredFlags = testRenderer.purgeFlagsForTest
+        let actualRestored = !testRenderer.actualSharedPurgeableForTest
         check(
-            purgedFlags.wantPurged && purgedFlags.privatePurged && purgedFlags.sharedPurged && !restoredFlags.wantPurged,
-            "CatRenderer setPurgeable 回收意图不被 draw() 覆写且状态转换准确 (purged=\(purgedFlags), restored=\(restoredFlags))"
+            purgedFlags.wantPurged && purgedFlags.privatePurged && purgedFlags.sharedPurged && actualPurged && !restoredFlags.wantPurged && !restoredFlags.privatePurged && !restoredFlags.sharedPurged && actualRestored,
+            "CatRenderer setPurgeable 状态位与底层共享缓冲页严格一致 (purged=\(purgedFlags), actualP=\(actualPurged), restored=\(restoredFlags), actualR=\(actualRestored))"
         )
 
         // 52. SoundEngine 禁用/stopAll 立即 teardown 且 fall.m4a 时长不被 1.8s 截断
@@ -1368,15 +1401,21 @@ enum DiagnosticsRunner {
         let jitterKeptIdle = (fJitter.state == .sleep && fJitter.idleDuration >= idleBeforeJitter)
         check(ringOrderOk && pawClearedOnSpin && animDtOk && jitterKeptIdle, "Follower 正序波纹/spin清队列/5Hz animDt/微抖保眠通过 (ring=\(ringOrderOk), spinQ=\(pawClearedOnSpin), animDt=\(animDtOk), jitter=\(jitterKeptIdle))")
 
-        // 55. ScreenPanelManager 暂停态不预热副屏且清理/刷新元数据正常
+        // 55. ScreenPanelManager 暂停态不预热副屏且真实刷新活跃屏元数据
         let spm = ScreenPanelManager(defaultSize: CGSize(width: 260, height: 260))
+        let liveScreens = ScreenPanelManager.buildCachedScreens()
+        var staleUpdated = true
+        if let first = liveScreens.first {
+            let stale = ScreenPanelManager.CachedScreen(screen: nil, id: first.id, frame: CGRect(x: 0, y: 0, width: 1, height: 1), visibleFrame: .zero, scale: 1.0, maxHz: 30)
+            spm.setActiveScreen(stale)
+        }
         spm.syncPanels(targetSize: CGSize(width: 260, height: 260), isPaused: true)
         let noPrewarmPaused = spm.panelsByDisplay.isEmpty && spm.fallbackPanel == nil
-        let activeMatchesLive = spm.activeScreenInfo.map { active in
-            spm.cachedScreens.contains(where: { $0.id == active.id && $0.frame == active.frame && $0.scale == active.scale })
-        } ?? true
+        if let first = liveScreens.first {
+            staleUpdated = (spm.activeScreenInfo?.frame == first.frame && spm.activeScreenInfo?.scale == first.scale)
+        }
         spm.releasePausedResources(destroyPanels: true, clearScreenCache: true)
-        check(noPrewarmPaused && activeMatchesLive, "ScreenPanelManager 暂停态零面板预热且元数据同步一致")
+        check(noPrewarmPaused && staleUpdated, "ScreenPanelManager 暂停态零面板预热且真实刷新活跃屏元数据")
 
         // 56. Preferences 仅内存暂存防抖落盘 + SettingsWindowController 试听令牌防旧回调误复位
         let dbSuite = "local.catcursor.dbtest"
@@ -1411,6 +1450,119 @@ enum DiagnosticsRunner {
         }
         dbDefaults.removePersistentDomain(forName: dbSuite)
         check(memOnlyOk && persistedOk && tokenGuardOk, "Preferences 仅内存暂存防抖落盘与试听会话令牌防护通过")
+
+        // 57. PointerOverlay 像素哈希签名区分全部 11 款系统光标（含同尺寸碰撞组）
+        _ = NSApplication.shared
+        let allCursors: [NSCursor] = [
+            .arrow, .operationNotAllowed, .dragCopy, .contextualMenu, .disappearingItem,
+            .openHand, .closedHand, .resizeLeft, .resizeRight, .iBeam, .pointingHand
+        ]
+        let cursorSigs = allCursors.map { PointerOverlay.computeSignature(of: $0) }
+        let uniqueSigCount = Set(cursorSigs).count
+        check(uniqueSigCount == allCursors.count, "PointerOverlay 像素哈希区分全部 11 款系统光标零碰撞 (\(uniqueSigCount)/\(allCursors.count))")
+
+        // 58. WindowStateProbe 区分自动隐藏 Dock 最大化、异构大屏撞尺与真全屏
+        let dualCG = [CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 1512, y: 0, width: 2560, height: 1440)]
+        let maxWithMenubarNotFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 38, width: 1512, height: 944), matching: dualCG, hasVisibleMenubar: [true, true])
+        let wrongScreenNotFS = !WindowStateProbe.isFullscreenRect(CGRect(x: 1600, y: 38, width: 1512, height: 944), matching: dualCG, hasVisibleMenubar: [false, false])
+        let trueNotchFS = WindowStateProbe.isFullscreenRect(CGRect(x: 0, y: 38, width: 1512, height: 944), matching: dualCG, hasVisibleMenubar: [false, true])
+        let trueFullCoverFS = WindowStateProbe.isFullscreenRect(CGRect(x: 1512, y: 0, width: 2560, height: 1440), matching: dualCG, hasVisibleMenubar: [true, true])
+        check(maxWithMenubarNotFS && wrongScreenNotFS && trueNotchFS && trueFullCoverFS, "WindowStateProbe 菜单栏归属区分最大化/异构撞尺/真全屏通过")
+
+        // 59. OverlayCoordinator 异构 DPI 接缝钳制叠加偏移补偿验证（shiftPt > 0.5 强制紧贴防裁切）
+        let leftScr = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let rightScr = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+        let seamRes = OverlayCoordinator.clampedWindowOrigin(catPos: CGPoint(x: 1430, y: 500), windowSize: CGSize(width: 260, height: 260), effectiveScale: 1.16, screenFrame: leftScr, screenScale: 2.0, otherScreens: [(rightScr, 1.0)])
+        let seamVS = OverlayCoordinator.compensatedViewScale(windowWidth: 260, effectiveScale: 1.16, clampedShiftPt: seamRes.shiftPt)
+        let footLocalX = 130.0 + CGFloat(-seamVS.z / seamVS.x) * 130.0
+        check(seamRes.origin.x == 1180 && abs(seamRes.shiftPt.x) > 0.5 && footLocalX <= 251.0, "异构 DPI 接缝钳制触发紧贴防推出窗口边界 (ox=\(seamRes.origin.x), shift=\(seamRes.shiftPt.x), footX=\(String(format: "%.1f", footLocalX)))")
+
+        // 60. SoundEngine 路由变更实例校验（旧引擎不误杀新引擎，当前引擎立即 teardown）
+        let cfgSuite = "local.catcursor.cfgtest"
+        guard let cfgDefaults = makeIsolatedDefaults(cfgSuite) else {
+            print("[FAIL] 无法创建 cfg 测试 UserDefaults suite")
+            return 1
+        }
+        let cfgPrefs = Preferences(defaults: cfgDefaults)
+        cfgPrefs.soundEnabled = true
+        cfgPrefs.volume = 0.0
+        let cfgSnd = SoundEngine(initialConfig: cfgPrefs.audioSnapshot)
+        cfgSnd.playPaw(.left)
+        Thread.sleep(forTimeInterval: 0.08)
+        let alloc1 = cfgSnd.isEngineAllocatedForTest
+        cfgSnd.simulateConfigChangeForTest(staleEngine: true)
+        let keptOnStale = cfgSnd.isEngineAllocatedForTest
+        cfgSnd.simulateConfigChangeForTest(staleEngine: false)
+        let droppedOnCurrent = !cfgSnd.isEngineAllocatedForTest
+        cfgSnd.stopAll(wait: true)
+        cfgDefaults.removePersistentDomain(forName: cfgSuite)
+        check(alloc1 && keptOnStale && droppedOnCurrent, "SoundEngine 路由变更身份校验通过 (alloc=\(alloc1), staleKept=\(keptOnStale), curDropped=\(droppedOnCurrent))")
+
+        // 61. CatRenderer 共享缓冲并发交错压测一致性 + CatPreviewMetalView 无强引用环自动释放
+        let raceR = CatRenderer(inflightCount: 1)
+        let raceLayer = CAMetalLayer()
+        raceLayer.device = MetalContext.shared.device
+        raceLayer.drawableSize = CGSize(width: 64, height: 64)
+        let rGroup = DispatchGroup()
+        let rQ = DispatchQueue(label: "catcursor.test.purge.race", attributes: .concurrent)
+        rGroup.enter()
+        rQ.async {
+            for i in 0..<40 { raceR.setPurgeable(empty: i % 2 == 0) }
+            rGroup.leave()
+        }
+        rGroup.enter()
+        rQ.async {
+            for _ in 0..<40 { raceR.draw(vFrame, in: raceLayer) }
+            rGroup.leave()
+        }
+        rGroup.wait()
+        raceR.setPurgeable(empty: true)
+        Thread.sleep(forTimeInterval: 0.08)
+        let rPurgedOk = raceR.purgeFlagsForTest.sharedPurged && raceR.actualSharedPurgeableForTest
+        raceR.setPurgeable(empty: false)
+        Thread.sleep(forTimeInterval: 0.06)
+        let rRestoredOk = !raceR.purgeFlagsForTest.sharedPurged && !raceR.actualSharedPurgeableForTest
+
+        weak var weakPreview: CatPreviewMetalView?
+        autoreleasepool {
+            let pv = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 160, height: 120))
+            weakPreview = pv
+            pv.start()
+        }
+        let previewFreed = (weakPreview == nil)
+        check(rPurgedOk && rRestoredOk && previewFreed, "CatRenderer 交错压测状态一致且 CatPreviewMetalView 无循环引用释放 (p=\(rPurgedOk), r=\(rRestoredOk), pvFreed=\(previewFreed))")
+
+        // 62. Follower 打字锚点/睡眠微抖锁位 + YarnPhysics 重合拍击向 -Y 且双屏接缝可穿透
+        let fTyp = Follower()
+        fTyp.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for _ in 0..<240 {
+            fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: true)
+        }
+        let posBeforeMicro = fTyp.catPos
+        // 轻移 3pt（< wakePx=5pt）后静止 0.3s 使 pointerActive 归假，此时 restAnchorPos 仍滞留在 (400,400)
+        fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 403, y: 400)), scale: 1.16, hideTyping: true)
+        let microLocked = (fTyp.catPos == posBeforeMicro)
+        for _ in 0..<15 {
+            fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 403, y: 400)), scale: 1.16, hideTyping: true)
+        }
+        fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 403, y: 400), keyPresses: 1), scale: 1.16, hideTyping: true)
+        let typingAnchorOk = fTyp.typingHidden && fTyp.distanceFromTypingAnchor(CGPoint(x: 403, y: 400)) < 0.01 && fTyp.distanceFromRestAnchor(CGPoint(x: 403, y: 400)) > 2.5 && fTyp.distanceFromTypingAnchor(CGPoint(x: 406, y: 400)) > 2.5
+
+        let yOverlap = YarnPhysics()
+        yOverlap.spawn(at: CGPoint(x: 500, y: 500), scale: 1.0)
+        _ = yOverlap.hitByPaw(side: .left, from: CGPoint(x: 500, y: 500), catHeading: 0)
+        let overlapDirOk = (yOverlap.velocity.dy < -500.0)
+
+        let yCross = YarnPhysics()
+        let yScreens = [CGRect(x: 0, y: 0, width: 1000, height: 800), CGRect(x: 1000, y: 0, width: 1000, height: 800)]
+        yCross.spawn(at: CGPoint(x: 992, y: 400), scale: 1.0)
+        yCross.velocity = CGVector(dx: 800, dy: 0)
+        yCross.height = 0; yCross.vy = 0
+        for _ in 0..<10 {
+            yCross.step(dt: 0.016, pointer: CGPoint(x: 100, y: 100), leftHeld: false, screens: yScreens)
+        }
+        let seamCrossed = (yCross.center.x > 1020.0 && yCross.velocity.dx > 0)
+        check(typingAnchorOk && microLocked && overlapDirOk && seamCrossed, "Follower 打字锚点/睡眠锁位与 YarnPhysics 重合方向/接缝穿透通过 (typ=\(typingAnchorOk), lock=\(microLocked), dy=\(overlapDirOk), cross=\(seamCrossed))")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

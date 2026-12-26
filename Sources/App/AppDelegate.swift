@@ -6,18 +6,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isDuplicateInstance = false
     private lazy var preferences = Preferences.shared
     private lazy var soundEngine = SoundEngine.shared
-    private lazy var renderer = CatRenderer.shared
-    private lazy var coordinator = OverlayCoordinator(
-        preferences: preferences,
-        soundEngine: soundEngine,
-        renderer: renderer
-    )
+    private var coordinatorStorage: OverlayCoordinator?
     private var cachedStatusIcons: [CoatId: NSImage] = [:]
     private var settingsController: SettingsWindowController?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
+
+    private func ensureCoordinator() -> OverlayCoordinator {
+        if let existing = coordinatorStorage {
+            return existing
+        }
+        let created = OverlayCoordinator(
+            preferences: preferences,
+            soundEngine: soundEngine,
+            renderer: CatRenderer.shared
+        )
+        coordinatorStorage = created
+        return created
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bid = Bundle.main.bundleIdentifier,
@@ -27,11 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         installSignalHandlers()
+        soundEngine.applyConfig(enabled: preferences.soundEnabled, volume: preferences.volume)
         NSApp.appearance = preferences.theme.nsAppearance
         setupStatusItem()
         registerHotKey()
         if preferences.enabled {
-            coordinator.start()
+            ensureCoordinator().start()
         }
     }
 
@@ -45,7 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hotKeyHandlerRef = nil
         }
         guard !isDuplicateInstance else { return }
-        coordinator.stop(waitAudio: true)
+        settingsController?.flushPendingPreferences()
+        coordinatorStorage?.stop(waitAudio: true)
         SystemPointer.show()
     }
 
@@ -78,11 +88,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let cached = cachedStatusIcons[coat] {
             return cached
         }
-        guard let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: 44, highDetail: false, viewScale: V4(42, 42, 0, -48)) else {
+        guard let img = CatAvatarRenderer.loadBundledOrRender(
+            kind: "status",
+            coat: coat,
+            pixelSize: 44,
+            pointSize: NSSize(width: 22, height: 22),
+            highDetail: false,
+            viewScale: V4(42, 42, 0, -48)
+        ) else {
             return nil
         }
-        let img = NSImage(cgImage: cg, size: NSSize(width: 22, height: 22))
-        img.isTemplate = false
         cachedStatusIcons[coat] = img
         return img
     }
@@ -128,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         addItem(prefs.enabled ? "暂停猫咪" : "启用猫咪", #selector(toggleEnabled), key: "c", mods: [.control, .option, .command])
-        addItem(coordinator.isYarnPresent ? "收起毛线球" : "扔出毛线球", #selector(toggleYarn))
+        addItem((coordinatorStorage?.isYarnPresent ?? false) ? "收起毛线球" : "扔出毛线球", #selector(toggleYarn))
         menu.addItem(.separator())
         addItem("设置…", #selector(openSettings), key: ",", mods: [.command])
         menu.addItem(.separator())
@@ -141,7 +156,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setEnabled(_ enabled: Bool) {
         preferences.enabled = enabled
-        if enabled { coordinator.start() } else { coordinator.stop(waitAudio: false) }
+        if enabled {
+            ensureCoordinator().start()
+        } else {
+            coordinatorStorage?.stop(waitAudio: false)
+        }
         refreshStatusIcon()
         settingsController?.syncEnabledState(enabled)
     }
@@ -154,7 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !preferences.enabled {
             setEnabled(true)
         }
-        coordinator.toggleYarn()
+        ensureCoordinator().toggleYarn()
     }
 
     @objc private func openSettings() {
@@ -173,20 +192,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         sc.onCoatChanged = { [weak self] in
             self?.refreshStatusIcon()
-            self?.coordinator.refreshCoat()
+            self?.coordinatorStorage?.refreshCoat()
         }
         sc.onScaleChanged = { [weak self] in
-            self?.coordinator.refreshScale()
+            self?.coordinatorStorage?.refreshScale()
         }
         sc.onCursorHideChanged = { [weak self] in
-            self?.coordinator.refreshCursorHide()
+            self?.coordinatorStorage?.refreshCursorHide()
         }
         sc.onPauseFullscreenChanged = { [weak self] in
-            self?.coordinator.refreshFullscreenPause()
+            self?.coordinatorStorage?.refreshFullscreenPause()
         }
         sc.onSoundEnabledChanged = { [weak self] enabled in
             if enabled {
-                self?.coordinator.resetLoopSync()
+                self?.coordinatorStorage?.resetLoopSync()
             }
         }
         sc.onThemeChanged = { theme in
@@ -199,7 +218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
-        coordinator.stop(waitAudio: true)
+        settingsController?.flushPendingPreferences()
+        coordinatorStorage?.stop(waitAudio: true)
         SystemPointer.show()
         NSApp.terminate(nil)
     }

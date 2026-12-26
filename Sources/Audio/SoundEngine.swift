@@ -6,9 +6,9 @@ enum SoundPreviewKind: Equatable {
     case meowLoud, meowSoft, pat, pats, purr, roll, sleep, rub, drop, fall
 }
 
-/// 14 段内置音效引擎（无 Preferences 反向依赖、无冗余 masterMixer、直连切片解码、三段式 1.5s pause / 10s stop / 60s teardown）
+/// 14 段内置音效引擎（零 Preferences 反向依赖、按需淡变定时器 0Hz 稳态、三段式 1.5s pause / 10s stop / 25s teardown）
 final class SoundEngine {
-    static let shared = SoundEngine(initialConfig: Preferences.shared.audioSnapshot)
+    static let shared = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.8))
 
     private struct ManifestFile: Decodable {
         let sounds: [String: SoundMeta]
@@ -58,8 +58,10 @@ final class SoundEngine {
     private var lastActivityTime: TimeInterval = 0
     private var sleepEnteredAt: TimeInterval = 0
     private var meowIndex = 0
-    private var idleTimer: DispatchSourceTimer?
-    private var timerRunning = false
+    private var fadeTimer: DispatchSourceTimer?
+    private var fadeTimerRunning = false
+    private var pauseWork: DispatchWorkItem?
+    private var stopWork: DispatchWorkItem?
     private var teardownWork: DispatchWorkItem?
     private var restoreVolumeWork: DispatchWorkItem?
     private var cfgSoundEnabled: Bool
@@ -80,10 +82,10 @@ final class SoundEngine {
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
         }
-        teardownWork?.cancel()
+        cancelIdleLifecycleLocked()
         restoreVolumeWork?.cancel()
-        if let t = idleTimer {
-            if !timerRunning { t.resume() }
+        if let t = fadeTimer {
+            if !fadeTimerRunning { t.resume() }
             t.cancel()
         }
     }
@@ -131,33 +133,41 @@ final class SoundEngine {
         lp.volume = 0
 
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.setEventHandler { [weak self] in self?.tickLocked() }
-        idleTimer = t
-        timerRunning = false
+        t.setEventHandler { [weak self] in self?.tickFadeLocked() }
+        fadeTimer = t
+        fadeTimerRunning = false
 
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: eng,
             queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.queue.async { [weak self] in
-                guard let self, self.isSetup else { return }
-                self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: true)
-                self.stopAllNodesLocked()
-                self.engineNeedsStop = false
-                // 无论是否处于 pause 态，配置变更后均强制 stop 并释放非常驻缓存
-                self.engine?.stop()
-                self.evictNonResidentCachesLocked()
-                self.suspendTimerIfNeededLocked()
+        ) { [weak self, weak eng] _ in
+            guard let self, let eng else { return }
+            self.queue.async { [weak self, weak eng] in
+                guard let self, let eng else { return }
+                self.handleConfigChangeLocked(for: eng)
             }
         }
     }
 
-    /// 彻底卸载 AVAudioEngine 与全部 AudioUnit 节点（释放 ~0.8~2.0 MB 常驻内存）
-    private func teardownEngineLocked() {
+    /// 校验通知来源确实是当前活跃引擎，防止旧引擎迟到通知误杀新建引擎
+    private func handleConfigChangeLocked(for notifiedEngine: AVAudioEngine) {
+        guard isSetup, engine === notifiedEngine else { return }
+        teardownEngineLocked()
+    }
+
+    private func cancelIdleLifecycleLocked() {
+        pauseWork?.cancel()
+        pauseWork = nil
+        stopWork?.cancel()
+        stopWork = nil
         teardownWork?.cancel()
         teardownWork = nil
+    }
+
+    /// 彻底卸载 AVAudioEngine 与全部 AudioUnit 节点（释放 ~1.5~3.0 MB 常驻内存）
+    private func teardownEngineLocked() {
+        cancelIdleLifecycleLocked()
         restoreVolumeWork?.cancel()
         restoreVolumeWork = nil
         finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
@@ -179,44 +189,85 @@ final class SoundEngine {
         isSetup = false
         engineNeedsStop = false
         evictNonResidentCachesLocked(includeResident: true)
-        suspendTimerIfNeededLocked()
-        if let t = idleTimer {
-            if !timerRunning { t.resume() }
+        suspendFadeTimerIfNeededLocked()
+        if let t = fadeTimer {
+            if !fadeTimerRunning { t.resume() }
             t.cancel()
-            idleTimer = nil
-            timerRunning = false
+            fadeTimer = nil
+            fadeTimerRunning = false
         }
     }
 
-    private func scheduleDeferredTeardownLocked(after seconds: TimeInterval = 50.0) {
-        teardownWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
+    /// 按可取消 DispatchWorkItem 排程三段式空闲回收（1.5s pause -> 10s stop -> 25s teardown），稳态期 0Hz 零唤醒
+    private func scheduleIdleLifecycleLocked(extraDelay: TimeInterval = 0) {
+        cancelIdleLifecycleLocked()
+        guard isSetup, !loopPlaying, !previewLoopActive, previewStopWork == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shortRem = max(0, shortActiveUntil - now)
+        let baseWait = max(extraDelay, shortRem)
+
+        let pw = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            guard self.isSetup, !self.loopPlaying, !self.previewLoopActive, self.previewStopWork == nil else { return }
-            let now = ProcessInfo.processInfo.systemUptime
-            guard now >= self.shortActiveUntil, (now - self.lastActivityTime) >= 10.0 else { return }
+            self.pauseWork = nil
+            guard self.isSetup, let eng = self.engine,
+                  !self.loopPlaying, !self.previewLoopActive, self.previewStopWork == nil else { return }
+            let cur = ProcessInfo.processInfo.systemUptime
+            guard cur >= self.shortActiveUntil, (cur - self.lastActivityTime) >= 1.4 else { return }
+            if eng.isRunning {
+                for i in self.shortNodes.indices {
+                    self.shortNodes[i].player.stop()
+                    self.shortNodes[i].playToken = 0
+                }
+                self.shortActiveUntil = 0
+                eng.pause()
+            }
+        }
+        let sw = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stopWork = nil
+            guard self.isSetup, let eng = self.engine,
+                  !self.loopPlaying, !self.previewLoopActive, self.previewStopWork == nil else { return }
+            let cur = ProcessInfo.processInfo.systemUptime
+            guard cur >= self.shortActiveUntil, (cur - self.lastActivityTime) >= 9.5 else { return }
+            let hasEvictable = !self.loopBuffers.isEmpty || self.buffers.keys.contains(where: { !Self.residentKeys.contains($0) })
+            if self.engineNeedsStop || eng.isRunning || hasEvictable {
+                eng.stop()
+                self.engineNeedsStop = false
+                self.evictNonResidentCachesLocked()
+            }
+        }
+        let tw = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.teardownWork = nil
+            guard self.isSetup,
+                  !self.loopPlaying, !self.previewLoopActive, self.previewStopWork == nil else { return }
+            let cur = ProcessInfo.processInfo.systemUptime
+            guard cur >= self.shortActiveUntil, (cur - self.lastActivityTime) >= 24.5 else { return }
             self.teardownEngineLocked()
         }
-        teardownWork = work
-        queue.asyncAfter(deadline: .now() + seconds, execute: work)
+        pauseWork = pw
+        stopWork = sw
+        teardownWork = tw
+        queue.asyncAfter(deadline: .now() + baseWait + 1.5, execute: pw)
+        queue.asyncAfter(deadline: .now() + baseWait + 10.0, execute: sw)
+        queue.asyncAfter(deadline: .now() + baseWait + 25.0, execute: tw)
     }
 
-    private func resumeTimerIfNeededLocked() {
-        guard let t = idleTimer, !timerRunning else { return }
-        t.schedule(deadline: .now() + 0.05, repeating: 0.05)
+    private func resumeFadeTimerIfNeededLocked() {
+        guard let t = fadeTimer, !fadeTimerRunning else { return }
+        t.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
         t.resume()
-        timerRunning = true
+        fadeTimerRunning = true
     }
 
-    private func suspendTimerIfNeededLocked() {
-        guard let t = idleTimer, timerRunning else { return }
+    private func suspendFadeTimerIfNeededLocked() {
+        guard let t = fadeTimer, fadeTimerRunning else { return }
         t.suspend()
-        timerRunning = false
+        fadeTimerRunning = false
     }
 
     private func startEngineIfNeededLocked() -> Bool {
-        teardownWork?.cancel()
-        teardownWork = nil
+        cancelIdleLifecycleLocked()
         restoreVolumeWork?.cancel()
         restoreVolumeWork = nil
         ensureSetupLocked()
@@ -232,12 +283,12 @@ final class SoundEngine {
         guard eng.isRunning else { return false }
         engineNeedsStop = true
         lastActivityTime = ProcessInfo.processInfo.systemUptime
-        resumeTimerIfNeededLocked()
         return true
     }
 
-    /// 置于 scheduleBuffer 之后、`play()` 紧前一行，最小化热插拔异常窗口并确保唤醒定时器
+    /// 置于 scheduleBuffer 之后、`play()` 紧前一行，最小化热插拔异常窗口
     private func ensureEngineRunningBeforePlayLocked() -> Bool {
+        cancelIdleLifecycleLocked()
         guard isSetup, let eng = engine else { return false }
         if !eng.isRunning {
             do {
@@ -249,7 +300,6 @@ final class SoundEngine {
         guard eng.isRunning else { return false }
         engineNeedsStop = true
         lastActivityTime = ProcessInfo.processInfo.systemUptime
-        resumeTimerIfNeededLocked()
         return true
     }
 
@@ -430,22 +480,29 @@ final class SoundEngine {
             activeFallSlotIdx = idx
             activeFallToken = token
         }
+        scheduleIdleLifecycleLocked()
     }
 
     private func setLoopLocked(_ desiredKey: String?, rate: Float = 1.0, fadeIn: Float = 0.35, fadeOut: Float = 0.6) {
         guard let key = desiredKey, cfgSoundEnabled else {
             if loopPlaying {
+                cancelIdleLifecycleLocked()
                 loopTargetGain = 0.0
                 loopFadeSpeed = 1.0 / max(0.05, fadeOut)
+                resumeFadeTimerIfNeededLocked()
             }
             return
         }
 
         if loopPlaying && activeLoopKey == key, let lv = loopVarispeed {
+            cancelIdleLifecycleLocked()
             loopTargetGain = 1.0
             loopFadeSpeed = 1.0 / max(0.05, fadeIn)
             lv.rate = max(0.5, min(2.0, rate))
             lastActivityTime = ProcessInfo.processInfo.systemUptime
+            if abs(loopCurrentGain - loopTargetGain) > 1e-4 {
+                resumeFadeTimerIfNeededLocked()
+            }
             return
         }
 
@@ -465,66 +522,47 @@ final class SoundEngine {
         loopPlaying = true
         lp.play()
         lastActivityTime = ProcessInfo.processInfo.systemUptime
+        resumeFadeTimerIfNeededLocked()
     }
 
-    private func tickLocked() {
+    private func tickFadeLocked() {
         autoreleasepool {
-            guard isSetup, let eng = engine else {
-                suspendTimerIfNeededLocked()
+            guard isSetup, let eng = engine, loopPlaying, let lp = loopPlayer else {
+                suspendFadeTimerIfNeededLocked()
                 return
             }
             let dt: Float = 0.05
-            var anyLoopActive = false
-            if loopPlaying, let lp = loopPlayer {
-                let step = loopFadeSpeed * dt
-                if loopCurrentGain < loopTargetGain {
-                    loopCurrentGain = min(loopTargetGain, loopCurrentGain + step)
-                } else if loopCurrentGain > loopTargetGain {
-                    loopCurrentGain = max(loopTargetGain, loopCurrentGain - step)
-                }
+            let step = loopFadeSpeed * dt
+            if loopCurrentGain < loopTargetGain {
+                loopCurrentGain = min(loopTargetGain, loopCurrentGain + step)
                 lp.volume = loopCurrentGain
-                if loopTargetGain <= 0 && loopCurrentGain <= 0.005 {
-                    lp.stop()
-                    loopPlaying = false
-                    activeLoopKey = nil
-                    if previewStopWork == nil && !previewLoopActive {
-                        eng.mainMixerNode.outputVolume = cfgSoundEnabled ? cfgVolume : 0
+            } else if loopCurrentGain > loopTargetGain {
+                loopCurrentGain = max(loopTargetGain, loopCurrentGain - step)
+                lp.volume = loopCurrentGain
+            }
+            if loopTargetGain <= 0.001 && loopCurrentGain <= 0.005 {
+                lp.stop()
+                loopPlaying = false
+                activeLoopKey = nil
+                loopCurrentGain = 0
+                suspendFadeTimerIfNeededLocked()
+                if previewStopWork == nil && !previewLoopActive {
+                    if !cfgSoundEnabled {
+                        teardownEngineLocked()
+                        return
                     }
-                } else {
-                    anyLoopActive = true
+                    eng.mainMixerNode.outputVolume = cfgVolume
                 }
-            }
-
-            let now = ProcessInfo.processInfo.systemUptime
-            if anyLoopActive {
-                lastActivityTime = now
-                return
-            }
-
-            let anyShort = now < shortActiveUntil
-            if anyShort || previewLoopActive {
-                lastActivityTime = now
-                return
-            }
-
-            let idleSec = now - lastActivityTime
-            if eng.isRunning && idleSec > 1.5 {
-                for i in shortNodes.indices {
-                    shortNodes[i].player.stop()
-                    shortNodes[i].playToken = 0
-                }
-                shortActiveUntil = 0
-                eng.pause()
-            }
-            if idleSec > 10.0 {
-                let hasEvictable = !loopBuffers.isEmpty || buffers.keys.contains(where: { !Self.residentKeys.contains($0) })
-                if engineNeedsStop || eng.isRunning || hasEvictable {
-                    eng.stop()
-                    engineNeedsStop = false
-                    evictNonResidentCachesLocked()
-                }
-                suspendTimerIfNeededLocked()
-                scheduleDeferredTeardownLocked(after: 50.0)
+                lastActivityTime = ProcessInfo.processInfo.systemUptime
+                scheduleIdleLifecycleLocked()
+            } else if abs(loopCurrentGain - loopTargetGain) <= 1e-4 {
+                loopCurrentGain = loopTargetGain
+                lp.volume = loopCurrentGain
+                // 到达目标增益立即挂起定时器，循环稳态期 0Hz 零唤醒
+                suspendFadeTimerIfNeededLocked()
+                lastActivityTime = ProcessInfo.processInfo.systemUptime
+            } else {
+                lastActivityTime = ProcessInfo.processInfo.systemUptime
             }
         }
     }
@@ -628,7 +666,7 @@ final class SoundEngine {
         queue.async { [weak self] in
             autoreleasepool {
                 guard let self else { return }
-                self.finishPreviewStateLocked(stopLoop: true, stopShorts: false, restoreVolume: false)
+                self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
 
                 guard self.startEngineIfNeededLocked(), let eng = self.engine else {
                     if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
@@ -688,6 +726,7 @@ final class SoundEngine {
                     self.previewOnFinish = onFinish
                     lp.play()
                     self.lastActivityTime = ProcessInfo.processInfo.systemUptime
+                    self.resumeFadeTimerIfNeededLocked()
 
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
@@ -697,8 +736,12 @@ final class SoundEngine {
                         // 延后 0.38s 待淡出归零再恢复主音量，防静音态硬切爆音
                         let rv = DispatchWorkItem { [weak self] in
                             guard let self, self.previewStopWork == nil, !self.previewLoopActive else { return }
-                            self.engine?.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
                             self.restoreVolumeWork = nil
+                            if !self.cfgSoundEnabled && !self.loopPlaying {
+                                self.teardownEngineLocked()
+                            } else {
+                                self.engine?.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                            }
                         }
                         self.restoreVolumeWork?.cancel()
                         self.restoreVolumeWork = rv
@@ -745,7 +788,12 @@ final class SoundEngine {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.previewStopWork = nil
-                        self.engine?.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        if !self.cfgSoundEnabled && !self.loopPlaying {
+                            self.teardownEngineLocked()
+                        } else {
+                            self.engine?.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                            self.scheduleIdleLifecycleLocked()
+                        }
                         if let cb = self.previewOnFinish {
                             self.previewOnFinish = nil
                             DispatchQueue.main.async(execute: cb)
@@ -761,6 +809,11 @@ final class SoundEngine {
     func stopPreview() {
         queue.async {
             self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: true)
+            if !self.cfgSoundEnabled && !self.loopPlaying {
+                self.teardownEngineLocked()
+            } else {
+                self.scheduleIdleLifecycleLocked()
+            }
         }
     }
 
@@ -779,7 +832,15 @@ final class SoundEngine {
     // MARK: - 测试探针
 
     var isIdleTimerRunningForTest: Bool {
-        queue.sync { timerRunning }
+        queue.sync { fadeTimerRunning }
+    }
+
+    var isFadeTimerRunningForTest: Bool {
+        queue.sync { fadeTimerRunning }
+    }
+
+    var hasScheduledIdleWorkForTest: Bool {
+        queue.sync { pauseWork != nil || stopWork != nil || teardownWork != nil }
     }
 
     var isPreviewLoopActiveForTest: Bool {
@@ -798,15 +859,38 @@ final class SoundEngine {
         queue.sync { engineNeedsStop }
     }
 
+    func simulateConfigChangeForTest(staleEngine: Bool) {
+        queue.sync {
+            if staleEngine {
+                let fake = AVAudioEngine()
+                handleConfigChangeLocked(for: fake)
+            } else if let eng = engine {
+                handleConfigChangeLocked(for: eng)
+            }
+        }
+    }
+
     func simulateIdleTickForTest(idleSeconds: Double) {
         queue.sync {
-            guard isSetup else { return }
-            let now = ProcessInfo.processInfo.systemUptime
+            guard isSetup, let eng = engine else { return }
             shortActiveUntil = 0
-            lastActivityTime = now - 2.0
-            tickLocked()
-            lastActivityTime = now - idleSeconds
-            tickLocked()
+            lastActivityTime = ProcessInfo.processInfo.systemUptime - idleSeconds
+            if idleSeconds >= 1.5 && eng.isRunning && !loopPlaying && !previewLoopActive {
+                for i in shortNodes.indices {
+                    shortNodes[i].player.stop()
+                    shortNodes[i].playToken = 0
+                }
+                eng.pause()
+            }
+            if idleSeconds >= 10.0 && !loopPlaying && !previewLoopActive {
+                eng.stop()
+                engineNeedsStop = false
+                evictNonResidentCachesLocked()
+                suspendFadeTimerIfNeededLocked()
+            }
+            if idleSeconds >= 25.0 && !loopPlaying && !previewLoopActive {
+                teardownEngineLocked()
+            }
         }
     }
 

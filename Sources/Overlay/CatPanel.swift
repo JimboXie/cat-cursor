@@ -1,5 +1,4 @@
 import AppKit
-import os
 import QuartzCore
 
 /// 紧致透明金属画布视图（直接返回 CAMetalLayer，销毁/释放时清空 contents 并缩至 1×1）
@@ -55,19 +54,19 @@ final class CatMetalView: NSView {
     }
 }
 
-/// 紧致透明猫主浮窗（使用 OSAllocatedUnfairLock 保护 `isRenderable` 防拔屏/隐藏卡住 renderQueue）
+/// 紧致透明猫主浮窗（持有独立 `RenderGate` 供后台 `renderQueue` 安全读取，零 AppKit 跨线程持有）
 final class CatPanel: OverlayPanelBase {
     let metalView = CatMetalView(frame: .zero)
     private(set) var cachedSize: CGSize
     private var lastAppliedOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
-    private let renderState = OSAllocatedUnfairLock(initialState: true)
+    let renderGate = RenderGate(true)
 
     var isRenderable: Bool {
-        renderState.withLock { $0 }
+        renderGate.isOpen
     }
 
     func setRenderable(_ flag: Bool) {
-        renderState.withLock { $0 = flag }
+        renderGate.set(flag)
     }
 
     init(size: CGSize, initialScale: CGFloat? = nil) {

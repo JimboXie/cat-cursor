@@ -60,6 +60,10 @@ final class Follower {
         hypot(Float(point.x - restAnchorPos.x), Float(point.y - restAnchorPos.y))
     }
 
+    func distanceFromTypingAnchor(_ point: CGPoint) -> Float {
+        hypot(Float(point.x - typingAnchorPos.x), Float(point.y - typingAnchorPos.y))
+    }
+
     private var lastEffectiveScale: Float = 1.16
 
     var onHit: ((PawSide, CGPoint) -> Void)?
@@ -75,6 +79,7 @@ final class Follower {
     private var pointerStillSec: Double = 10.0
     private var idleMoveAccum: Float = 0
     private var restAnchorPos: CGPoint = .zero
+    private var typingAnchorPos: CGPoint = .zero
     private var ptrVelGx: Float = 0
     private var ptrVelGz: Float = 0
     private struct CatchupDash {
@@ -124,6 +129,7 @@ final class Follower {
         pointerStillSec = 10.0
         idleMoveAccum = 0
         restAnchorPos = pointer
+        typingAnchorPos = pointer
         ptrVelGx = 0
         ptrVelGz = 0
         heading = -45 * CatMath.deg
@@ -318,8 +324,11 @@ final class Follower {
             }
         }
 
-        // 打字自动淡出避让
+        // 打字自动淡出避让（首次进入隐藏时独立锁存 typingAnchorPos）
         if s.keyPresses > 0 && hideTyping && idleDuration > 0.3 {
+            if !typingHidden {
+                typingAnchorPos = s.position
+            }
             typingHidden = true
         }
         if pointerActive || s.leftClicks > 0 || s.rightClicks > 0 || s.otherClicks > 0 || abs(s.scrollDelta) > 0.5 {
@@ -458,7 +467,8 @@ final class Follower {
         }
 
         // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随拉拽
-        let locked = (state == .spinFall || state == .purr360)
+        // 睡眠/趴卧微抖未达唤醒阈值时锁定位姿，杜绝睡梦中轻微平移 1~2pt
+        let locked = (state == .spinFall || state == .purr360 || ((state == .sleep || state == .lieDown) && wakeDist <= Self.wakePx))
         let subSteps = max(1, Int(ceil(dtF / 0.005)))
         let sdt = dtF / Float(subSteps)
         let omega: Float = 21.0

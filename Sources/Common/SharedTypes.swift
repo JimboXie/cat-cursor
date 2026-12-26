@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import simd
 
 /// 全局桌面浮窗层级常量（猫本体与毛线球严格同层 2001，动态 order(.above/.below) 才能生效）
@@ -10,6 +11,32 @@ enum OverlayWindowLevel {
 
     static let catAndYarnLevel = NSWindow.Level(rawValue: catAndYarn)
     static let pointerLevel = NSWindow.Level(rawValue: pointer)
+}
+
+/// 线程安全轻量渲染门控（隔离后台 renderQueue 与 AppKit NSWindow/NSView，避免跨线程析构与隔离违例）
+final class RenderGate: @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<Bool>
+
+    init(_ initial: Bool = true) {
+        self.lock = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    var isOpen: Bool {
+        lock.withLock { $0 }
+    }
+
+    func set(_ open: Bool) {
+        lock.withLock { $0 = open }
+    }
+}
+
+/// Overlay 层只读偏好协议（解除 Overlay -> App 反向依赖）
+protocol OverlayPreferencesProviding: AnyObject {
+    var coat: CoatId { get }
+    var hideNativeCursor: Bool { get }
+    var hideTyping: Bool { get }
+    var scale: Float { get }
+    var pauseInFullscreen: Bool { get }
 }
 
 /// 跨线程只读音频偏好快照（值类型，消除 Audio -> App 反向依赖）

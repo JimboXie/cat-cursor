@@ -119,7 +119,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         teardownPreviewView()
     }
 
-    private func flushPendingPreferences() {
+    func flushPendingPreferences() {
         scalePersistWork?.cancel()
         scalePersistWork = nil
         if let s = pendingScaleValue {
@@ -194,9 +194,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func updateAboutIconState() {
         guard let iv = aboutIconView else { return }
         if currentTab == 3 {
-            if iv.image == nil,
-               let cg = CatAvatarRenderer.renderIcon(coat: preferences.coat, pixelSize: Self.aboutAvatarPixelSize, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
-                iv.image = NSImage(cgImage: cg, size: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize))
+            if iv.image == nil {
+                iv.image = CatAvatarRenderer.loadBundledOrRender(
+                    kind: "about",
+                    coat: preferences.coat,
+                    pixelSize: Self.aboutAvatarPixelSize,
+                    pointSize: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize),
+                    highDetail: true,
+                    viewScale: V4(46, 46, 0, -48)
+                )
             }
         } else {
             iv.image = nil
@@ -473,9 +479,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         blackCard?.setSelected(coat == .black)
         orangeCard?.setSelected(coat == .orange)
         previewView?.coat = coat
-        if currentTab == 3, let iv = aboutIconView,
-           let cg = CatAvatarRenderer.renderIcon(coat: coat, pixelSize: Self.aboutAvatarPixelSize, highDetail: true, viewScale: V4(46, 46, 0, -48)) {
-            iv.image = NSImage(cgImage: cg, size: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize))
+        if currentTab == 3, let iv = aboutIconView {
+            iv.image = CatAvatarRenderer.loadBundledOrRender(
+                kind: "about",
+                coat: coat,
+                pixelSize: Self.aboutAvatarPixelSize,
+                pointSize: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize),
+                highDetail: true,
+                viewScale: V4(46, 46, 0, -48)
+            )
         }
         onCoatChanged?()
     }

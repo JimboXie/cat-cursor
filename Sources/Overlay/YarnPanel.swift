@@ -6,11 +6,15 @@ final class YarnPanel {
     let physics = YarnPhysics()
     private var panel: OverlayPanelBase?
     private var view: YarnView?
-    private let panelSize: CGFloat = 180.0
+    private var panelSize: CGFloat = 180.0
     private var lastOrderedAboveCat: Bool?
     private var lastRelativeWindowNumber = 0
     private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var lastScale: CGFloat = 0
+
+    private static func targetPanelSide(for scale: Float) -> CGFloat {
+        max(180.0, (250.0 * CGFloat(scale / 1.16)).rounded(.up))
+    }
 
     var isPresent: Bool { panel != nil }
     var isMoving: Bool { physics.moving }
@@ -25,8 +29,10 @@ final class YarnPanel {
     }
 
     func spawn(at pos: CGPoint, scale: Float, screenScale: CGFloat = 2.0) {
+        let side = Self.targetPanelSide(for: scale)
+        panelSize = side
+        let sz = CGSize(width: side, height: side)
         if panel == nil {
-            let sz = CGSize(width: panelSize, height: panelSize)
             let w = OverlayPanelBase(size: sz, level: OverlayWindowLevel.catAndYarnLevel, ignoresMouseEvents: false)
             let yv = YarnView(frame: CGRect(origin: .zero, size: sz))
             yv.wantsLayer = true
@@ -34,6 +40,9 @@ final class YarnPanel {
             w.contentView = yv
             panel = w
             view = yv
+        } else {
+            panel?.setContentSize(sz)
+            view?.frame = CGRect(origin: .zero, size: sz)
         }
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
@@ -60,6 +69,15 @@ final class YarnPanel {
     func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, screenScale: CGFloat, catPos: CGPoint, catWindowNumber: Int, visibleScreenFrames: [CGRect]) {
         guard let panel, let view else { return }
         physics.scale = scale
+        let side = Self.targetPanelSide(for: scale)
+        if abs(side - panelSize) > 0.5 {
+            panelSize = side
+            let sz = CGSize(width: side, height: side)
+            panel.setContentSize(sz)
+            view.frame = CGRect(origin: .zero, size: sz)
+            lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+            view.needsDisplay = true
+        }
         let bs = max(1.0, screenScale)
         if abs(bs - lastScale) >= 0.01 {
             lastScale = bs

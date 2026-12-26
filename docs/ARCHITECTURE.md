@@ -15,7 +15,7 @@
 | SDF 离屏纹理 | `160×160` 私有存储纹理：`texA`（`rgba16Float`）、`texOut`（`rg16Float`）、`texRim`（`r8Unorm`）；暂停时连同共享上传缓冲一并标为 `.empty` |
 | 共享环形 `MTLBuffer` | 预分配 2 槽共享上传缓冲（`storageModeShared`）+ `RenderSlotPool`（`OSAllocatedUnfairLock`）零每帧堆分配 |
 | 光标点 / 语义光标小窗 | `96×96 pt` 紧致透明浮窗，仅在启用「隐藏原生箭头」时按需创建，恢复时销毁 `contentView` |
-| 音频子系统 | `22.05kHz` 单声道 PCM 懒加载（无冗余 `masterMixer` 直连 `mainMixerNode`）；空闲 `1.5s` `pause()`、`10s` `stop()`、`60s` 彻底 `teardownEngine`；禁用或 `stopAll` 立即 teardown |
+| 音频子系统 | `22.05kHz` 单声道 PCM 懒加载（直连 `mainMixerNode`）；按需 `fadeTimer` 淡变完即 `0Hz` 挂起，`DispatchWorkItem` 三段式 `1.5s` `pause()`、`10s` `stop()`、`25s` 彻底 `teardownEngine`；路由变更校验来源引擎后立即 teardown |
 | 毛线球浮窗 | 仅投放毛线球时按需创建，`dismiss()` 时清空 `contentView` 彻底释放 |
 
 ---
@@ -47,7 +47,7 @@ cat-cursor/
 │   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与防双开
 │   │   ├── CatAvatarRenderer.swift         # 无状态离屏小猫头像渲染辅助
 │   │   ├── Preferences.swift               # OSAllocatedUnfairLock 偏好存储与滑块防抖接口
-│   │   ├── DiagnosticsRunner.swift         # 离线视觉导图与 56 项自动化回归测试
+│   │   ├── DiagnosticsRunner.swift         # 离线视觉导图、静态头像预渲染与 62 项自动化回归测试
 │   │   └── Settings/
 │   │       ├── SettingsWindowController.swift      # 设置面板主控制器、按 Tab 懒加载与试听令牌
 │   │       ├── SettingsWindowController+Tabs.swift # 通用/外观/音效/关于四页视图构造
@@ -70,6 +70,7 @@ cat-cursor/
 │   │   └── OverlayCoordinator.swift        # 总调度器、±14pt 死区、0.3s 滞回降档与 5Hz 深睡
 │   ├── Physics/
 │   │   ├── Follower.swift                  # 16 动作状态机、拍爪叠加层、摇晃识别与渐进追回
+│   │   ├── ShakeDetector.swift             # 轻/重往复摇晃折返识别器
 │   │   ├── InputMonitor.swift              # 零权限输入监听（按需 .mouseMoved 与全屏摘除）
 │   │   └── YarnPhysics.swift               # 毛线球重力、弹性反弹与 15 节拖尾物理
 │   ├── Renderer/
@@ -113,7 +114,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **`CatPanel`** | `260×260 pt`（随缩放自适应） | `2001` | 恒穿透；活跃态仅在当前屏按需创建，**±14pt 滞回死区**配合 GPU `compensatedViewScale` 反向补偿，显著降低 `setFrameOrigin` IPC；非活跃副屏 10s 后彻底销毁释放 IOSurface |
 | **`PointerOverlay`** | `96×96 pt` | `2002` | 恒穿透；仅隐藏原生箭头时按需显示，±20pt 滞回死区；语义光标按真实 `backingScaleFactor` 抓图，限频 `65ms` 且高速移动 `>350pt/s` 暂缓，字典缓存上限 `24` |
-| **`YarnPanel`** | `160×160 pt` | `2001` | 仅命中球体区域接收拖动；`dismiss()` 时立即清空 `contentView` |
+| **`YarnPanel`** | `180 pt` 起（随缩放自适应至 `~324 pt`） | `2001` | 仅命中球体区域接收拖动；`dismiss()` 时立即清空 `contentView` |
 
 ---
 
@@ -132,7 +133,7 @@ flowchart LR
 
 ### 5.3 多显示器、自适应帧率与防阻塞保护
 - 跨屏时刷新 `activeScreenInfo` 元数据并 `60ms` 异步防抖重绑 `CADisplayLink`；
-- 帧率阶梯：活跃交互 `60–120 Hz` → 轻度闲置 `30 Hz` → 浅睡/趴卧 `15 Hz` → **深睡 `5 Hz`**（进入 `lowRateTimer` 前设置 `0.3s` 滞回防乒乓震荡，并调用 `shrinkToBaseline()` 收缩顶点缓冲）→ 锁屏/息屏/全屏 `0 Hz`；
+- 帧率阶梯：活跃交互 `60–120 Hz` → 轻度闲置 `20 Hz` → 浅睡/趴卧 `10 Hz` → **深睡 `5 Hz`**（进入 `lowRateTimer` 前设置 `0.3s` 滞回防乒乓震荡，并调用 `shrinkToBaseline()` 收缩顶点缓冲）→ 打字全透明稳态 `2 Hz` → 锁屏/息屏/全屏 `0 Hz`；
 - 物理 `dt` 与动画 `animDt` 解耦，保证低频 `5 Hz` 深睡呼吸节奏真实平滑；
 - 所有 `CAMetalLayer` 设置 `allowsNextDrawableTimeout = true`（超时返回 `nil`，避免 GPU 繁忙时主线程无限等待）。
 

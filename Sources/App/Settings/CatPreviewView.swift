@@ -1,5 +1,4 @@
 import AppKit
-import os
 import QuartzCore
 
 /// 外观预览舞台的随机动作洗牌调度器（覆盖全部 16 个动作，每个固定演示 30s 且相邻不重复）
@@ -184,7 +183,7 @@ final class CatPreviewMetalView: NSView {
     private var lastCountdownSec: Int = -1
     private var lastPose: CatPose = CatClips.idle(0)
     private var lastRings: [HitRingEffect] = []
-    private let renderableFlag = OSAllocatedUnfairLock(initialState: false)
+    private let renderGate = RenderGate(false)
 
     init(frame: NSRect, initialCoat: CoatId = .black) {
         self.coat = initialCoat
@@ -247,21 +246,24 @@ final class CatPreviewMetalView: NSView {
     func start() {
         guard displayLink == nil else { return }
         syncDrawable()
-        renderableFlag.withLock { $0 = true }
+        renderGate.set(true)
         previewRenderer.setPurgeable(empty: false)
         lastTimestamp = 0
         lastCountdownSec = sequencer.remainingSeconds
         onClipChanged?(sequencer.currentClip, sequencer.chineseName, sequencer.triggerDescription)
         onCountdownChanged?(lastCountdownSec)
         renderStep(dt: 0.016)
-        let dl = self.displayLink(target: self, selector: #selector(onTick(_:)))
+        let proxy = WeakDisplayLinkProxy { [weak self] link in
+            self?.onTick(link)
+        }
+        let dl = self.displayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.onTick(_:)))
         dl.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         dl.add(to: .main, forMode: .common)
         displayLink = dl
     }
 
     func stop() {
-        renderableFlag.withLock { $0 = false }
+        renderGate.set(false)
         displayLink?.invalidate()
         displayLink = nil
         lastTimestamp = 0
@@ -290,7 +292,7 @@ final class CatPreviewMetalView: NSView {
         CATransaction.commit()
     }
 
-    @objc private func onTick(_ link: CADisplayLink) {
+    private func onTick(_ link: CADisplayLink) {
         let dt = lastTimestamp == 0 ? (1.0 / 60.0) : min(0.05, max(0.001, link.timestamp - lastTimestamp))
         lastTimestamp = link.timestamp
         renderStep(dt: dt)
@@ -329,9 +331,7 @@ final class CatPreviewMetalView: NSView {
                 hitRings: lastRings,
                 out: frameData
             )
-            previewRenderer.draw(frameData, in: metalLayer) { [weak self] in
-                self?.renderableFlag.withLock { $0 } ?? false
-            }
+            previewRenderer.draw(frameData, in: metalLayer, renderGate: renderGate)
         }
     }
 }

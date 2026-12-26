@@ -61,7 +61,7 @@ final class InputMonitor {
         var menuOpen = false
         var fullscreenActive = false
         var fullscreenCheckEnabled = false
-        var screenSizes: [CGSize] = []
+        var screenFramesCG: [CGRect] = []
         var lastActivityUptime: CFTimeInterval = 0
     }
 
@@ -106,7 +106,8 @@ final class InputMonitor {
     }
 
     func updateScreenFrames(_ frames: [CGRect]) {
-        shared.withLock { $0.screenSizes = frames.map(\.size) }
+        let cgFrames = WindowStateProbe.toCGScreenFrames(frames)
+        shared.withLock { $0.screenFramesCG = cgFrames }
     }
 
     func setFullscreenCheckEnabled(_ enabled: Bool) {
@@ -396,9 +397,9 @@ final class InputMonitor {
 
     private func backgroundSlowPoll(expectedGen gen: UInt64) {
         autoreleasepool {
-            let params = shared.withLock { st -> (sizes: [CGSize], checkFS: Bool, wasMenu: Bool, lastAct: CFTimeInterval)? in
+            let params = shared.withLock { st -> (framesCG: [CGRect], checkFS: Bool, wasMenu: Bool, lastAct: CFTimeInterval)? in
                 guard st.pollGeneration == gen else { return nil }
-                return (st.screenSizes, st.fullscreenCheckEnabled, st.menuOpen, st.lastActivityUptime)
+                return (st.screenFramesCG, st.fullscreenCheckEnabled, st.menuOpen, st.lastActivityUptime)
             }
             guard let params else { return }
 
@@ -414,7 +415,7 @@ final class InputMonitor {
             )
 
             let result: WindowProbeResult? = shouldQuery
-                ? WindowStateProbe.probe(myPID: myPID, screenSizes: params.sizes, checkFullscreen: params.checkFS)
+                ? WindowStateProbe.probe(myPID: myPID, screenFramesCG: params.framesCG, checkFullscreen: params.checkFS)
                 : nil
 
             let fullscreenChanged: Bool? = shared.withLock { st in

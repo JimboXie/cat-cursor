@@ -128,13 +128,15 @@ final class PointerOverlay {
     private var dotLayer: CALayer?
     private var glyphLayer: CALayer?
 
-    private let arrowSignature: String
+    private var arrowSignature: String
     private var glyphCache: [String: CachedCursorGlyph] = [:]
     private var lastSignature = ""
     private var lastScale: CGFloat = 0
     private var lastCursorSeed: Int32 = Int32.min
     private var lastSeedPollTime: CFTimeInterval = -10
+    private var lastCursorPollTime: CFTimeInterval = -10
     private var lastCursorRefreshTime: CFTimeInterval = -10
+    private var deferredCursorCheck = false
     private var rapidSeedBurstCount = 0
     private var rapidSeedWindowStart: CFTimeInterval = 0
     private var pollAccum: Double = 0
@@ -142,6 +144,7 @@ final class PointerOverlay {
     private var wasTypingHidden = false
     private var currentPanelOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var lastPointerPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var lastLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var lastAlpha: CGFloat = -1
     private var activeGlyphSize: CGSize = .zero
     private var activeGlyphHotSpot: CGPoint = .zero
@@ -149,7 +152,7 @@ final class PointerOverlay {
     var windowOriginForTest: CGPoint { currentPanelOrigin }
 
     init() {
-        arrowSignature = Self.signature(NSCursor.arrow)
+        arrowSignature = Self.computeSignature(of: NSCursor.arrow)
     }
 
     private func ensurePanel() -> (OverlayPanelBase, CALayer, CALayer) {
@@ -194,8 +197,30 @@ final class PointerOverlay {
         return (p, d, g)
     }
 
-    private static func signature(_ c: NSCursor) -> String {
-        "\(Int(c.image.size.width))x\(Int(c.image.size.height))@\(Int(c.hotSpot.x)),\(Int(c.hotSpot.y))"
+    /// 尺寸 + 热点 + 图像抽样 FNV-1a 64-bit 哈希，消除多款同尺寸系统光标签名碰撞
+    static func computeSignature(of c: NSCursor) -> String {
+        let img = c.image
+        let sz = img.size
+        let hs = c.hotSpot
+        var hash: UInt64 = 14695981039346656037
+        var rect = CGRect(origin: .zero, size: sz)
+        if sz.width > 0, sz.height > 0,
+           let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+           let data = cg.dataProvider?.data {
+            let len = CFDataGetLength(data)
+            if let ptr = CFDataGetBytePtr(data), len > 0 {
+                let step = max(1, len / 128)
+                var i = 0
+                while i < len {
+                    hash ^= UInt64(ptr[i])
+                    hash &*= 1099511628211
+                    i += step
+                }
+                hash ^= UInt64(len)
+                hash &*= 1099511628211
+            }
+        }
+        return "\(Int(sz.width.rounded()))x\(Int(sz.height.rounded()))@\(Int(hs.x.rounded())),\(Int(hs.y.rounded()))#\(String(hash, radix: 16))"
     }
 
     /// 供 App 激活/跨屏时立即补检系统光标隐藏状态
@@ -240,13 +265,24 @@ final class PointerOverlay {
 
         SystemPointer.hide(forceCheck: recoveredFromTyping || !shown)
 
-        // ±20pt 窗口滞回死区：死区内仅平移 CALayer，避开 AppKit/SkyLight 窗口定位 IPC
+        // ±20pt 窗口滞回死区 + 语义光标边界防裁切：仅越界时移动窗口
         let bs = max(1.0, screenScale)
         let idealOrigin = CGPoint(x: ((pointer.x - 48) * bs).rounded() / bs, y: ((pointer.y - 48) * bs).rounded() / bs)
-        let needMovePanel = !shown
+        var needMovePanel = !shown
             || currentPanelOrigin.x.isNaN
             || abs(pointer.x - (currentPanelOrigin.x + 48)) > Self.originDeadzone
             || abs(pointer.y - (currentPanelOrigin.y + 48)) > Self.originDeadzone
+        if !needMovePanel && !glyph.isHidden && activeGlyphSize.width > 0 {
+            let tlx = pointer.x - currentPanelOrigin.x
+            let tly = pointer.y - currentPanelOrigin.y
+            let minX = tlx - activeGlyphHotSpot.x
+            let minY = tly - (activeGlyphSize.height - activeGlyphHotSpot.y)
+            let maxX = minX + activeGlyphSize.width
+            let maxY = minY + activeGlyphSize.height
+            if minX < 2.0 || minY < 2.0 || maxX > Self.panelSide - 2.0 || maxY > Self.panelSide - 2.0 {
+                needMovePanel = true
+            }
+        }
         if needMovePanel {
             currentPanelOrigin = idealOrigin
             p.setFrameOrigin(currentPanelOrigin)
@@ -254,18 +290,21 @@ final class PointerOverlay {
 
         let localX = ((pointer.x - currentPanelOrigin.x) * bs).rounded() / bs
         let localY = ((pointer.y - currentPanelOrigin.y) * bs).rounded() / bs
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        dot.position = CGPoint(x: localX, y: localY)
-        if !glyph.isHidden && activeGlyphSize.width > 0 {
-            glyph.frame = CGRect(
-                x: localX - activeGlyphHotSpot.x,
-                y: localY - (activeGlyphSize.height - activeGlyphHotSpot.y),
-                width: activeGlyphSize.width,
-                height: activeGlyphSize.height
-            )
+        if lastLocalPos.x.isNaN || abs(localX - lastLocalPos.x) > 0.01 || abs(localY - lastLocalPos.y) > 0.01 {
+            lastLocalPos = CGPoint(x: localX, y: localY)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dot.position = lastLocalPos
+            if !glyph.isHidden && activeGlyphSize.width > 0 {
+                glyph.frame = CGRect(
+                    x: localX - activeGlyphHotSpot.x,
+                    y: localY - (activeGlyphSize.height - activeGlyphHotSpot.y),
+                    width: activeGlyphSize.width,
+                    height: activeGlyphSize.height
+                )
+            }
+            CATransaction.commit()
         }
-        CATransaction.commit()
 
         if targetAlpha != lastAlpha {
             lastAlpha = targetAlpha
@@ -276,16 +315,26 @@ final class PointerOverlay {
             shown = true
         }
 
-        // 三级节流语义光标：cursorSeed 限频 65ms + 高速甩动 (>350pt/s) 暂缓 RPC + 未移动跳过
+        // 严格三级节流：高速甩动 (>350pt/s) 硬阻断不旁路，减速补检；静止仅 0.5s 轻量探测 seed
         let movedDist = lastPointerPos.x.isNaN ? 99.0 : hypot(pointer.x - lastPointerPos.x, pointer.y - lastPointerPos.y)
         lastPointerPos = pointer
         let scaleChanged = abs(screenScale - lastScale) >= 0.01
-        guard recoveredFromTyping || scaleChanged || (movedDist >= 0.5 && pointerSpeedPtPerSec <= 350.0) || (now - lastCursorRefreshTime) >= 0.25 else {
+
+        if pointerSpeedPtPerSec > 350.0 && !scaleChanged && !recoveredFromTyping {
+            deferredCursorCheck = true
             return
         }
 
-        if (now - lastSeedPollTime) >= 0.065 || scaleChanged || recoveredFromTyping {
+        let hasSeedFn = (SystemPointer.cursorSeed != nil)
+        let shouldForceCheck = recoveredFromTyping || scaleChanged || deferredCursorCheck
+        if !shouldForceCheck && movedDist < 0.5 {
+            guard hasSeedFn && (now - lastCursorPollTime) >= 0.50 else { return }
+        }
+
+        if (now - lastSeedPollTime) >= 0.065 || shouldForceCheck {
             lastSeedPollTime = now
+            lastCursorPollTime = now
+            deferredCursorCheck = false
             if let seed = SystemPointer.cursorSeed {
                 if seed != lastCursorSeed || scaleChanged || recoveredFromTyping {
                     if seed != lastCursorSeed {
@@ -319,13 +368,17 @@ final class PointerOverlay {
     private func refreshSemanticCursor(scale: CGFloat, localX: CGFloat, localY: CGFloat) {
         guard let dotLayer, let glyphLayer else { return }
         autoreleasepool {
+            if arrowSignature.hasPrefix("0x0@") {
+                arrowSignature = Self.computeSignature(of: NSCursor.arrow)
+            }
             guard let cur = NSCursor.currentSystem else { return }
             let sz = cur.image.size
             let isMagnifiedArrow = (sz.width > 42.0 || sz.height > 42.0)
-            let sig = isMagnifiedArrow ? arrowSignature : Self.signature(cur)
+            let sig = isMagnifiedArrow ? arrowSignature : Self.computeSignature(of: cur)
             guard sig != lastSignature || abs(scale - lastScale) >= 0.01 else { return }
             lastSignature = sig
             lastScale = scale
+            lastLocalPos = CGPoint(x: localX, y: localY)
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -397,12 +450,15 @@ final class PointerOverlay {
         lastScale = 0
         lastCursorSeed = Int32.min
         lastSeedPollTime = -10
+        lastCursorPollTime = -10
         lastCursorRefreshTime = -10
+        deferredCursorCheck = false
         rapidSeedBurstCount = 0
         rapidSeedWindowStart = 0
         pollAccum = 0
         currentPanelOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         lastPointerPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        lastLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         lastAlpha = -1
         activeGlyphSize = .zero
         activeGlyphHotSpot = .zero

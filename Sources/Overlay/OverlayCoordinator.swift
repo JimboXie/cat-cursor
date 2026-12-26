@@ -11,7 +11,7 @@ final class OverlayCoordinator {
     static let baseCenterOffsetY: Float = -42.0
     static let windowMoveDeadzone: CGFloat = 14.0
 
-    private let preferences: Preferences
+    private let preferences: OverlayPreferencesProviding
     private let soundEngine: SoundEngine
     private let renderer: CatRenderer
     let screenManager = ScreenPanelManager(defaultSize: CGSize(width: baseWindowSize, height: baseWindowSize))
@@ -68,7 +68,7 @@ final class OverlayCoordinator {
     }
 
     init(
-        preferences: Preferences = .shared,
+        preferences: OverlayPreferencesProviding = Preferences.shared,
         soundEngine: SoundEngine = .shared,
         renderer: CatRenderer = .shared
     ) {
@@ -495,7 +495,12 @@ final class OverlayCoordinator {
     private func handleUrgentInput(isClick: Bool) {
         guard running && !isSystemSuspended && !pausedForFullscreen else { return }
         if !isClick && displayLink != nil { return }
-        if !isClick && follower.isDeepIdleOrSleeping {
+        if !isClick && follower.typingHidden {
+            let ptr = NSEvent.mouseLocation
+            if follower.distanceFromTypingAnchor(ptr) <= 2.0 {
+                return
+            }
+        } else if !isClick && follower.isDeepIdleOrSleeping {
             let ptr = NSEvent.mouseLocation
             if follower.distanceFromRestAnchor(ptr) < Follower.wakePx {
                 return
@@ -532,6 +537,8 @@ final class OverlayCoordinator {
         let needTight = forceTight
             || lastOriginPanelNum != panel.windowNumber
             || currentPanelOrigin.x.isNaN
+            || abs(ideal.shiftPt.x) > 0.5
+            || abs(ideal.shiftPt.y) > 0.5
             || !follower.hitRings.isEmpty
             || follower.currentPose.fx.meow > 0.01
 
@@ -548,7 +555,7 @@ final class OverlayCoordinator {
         }
     }
 
-    private func renderCurrentFrame(into panel: CatPanel, prefs: Preferences) {
+    private func renderCurrentFrame(into panel: CatPanel, prefs: OverlayPreferencesProviding) {
         let effScale = prefs.scale * follower.shrinkFactor
         let viewScale = Self.compensatedViewScale(
             windowWidth: panel.cachedSize.width,
@@ -566,9 +573,7 @@ final class OverlayCoordinator {
             hitRings: follower.hitRings,
             out: solvedFrame
         )
-        renderer.draw(solvedFrame, in: panel.metalView.metalLayer, canRender: { [weak panel] in
-            panel?.isRenderable ?? false
-        })
+        renderer.draw(solvedFrame, in: panel.metalView.metalLayer, renderGate: panel.renderGate)
     }
 
     private func stepAndRender(now: CFTimeInterval, fromLowRateTimer: Bool) {
@@ -579,7 +584,7 @@ final class OverlayCoordinator {
             lastTime = max(lastTime, now)
 
             let prefs = preferences
-            let shouldPollTyping = prefs.hideTyping && (follower.typingHidden || follower.idleDuration > 0.2)
+            let shouldPollTyping = prefs.hideTyping && !follower.typingHidden && follower.idleDuration > 0.2
             let sample = inputMonitor.sample(dt: dt, shouldPollTyping: shouldPollTyping)
 
             var switchedScreen: ScreenPanelManager.CachedScreen?
@@ -607,7 +612,7 @@ final class OverlayCoordinator {
             // 打字全透明稳态快捷路径：2Hz 低功耗仅侦测恢复输入，跳过骨骼与物理子步
             let alreadyFullyHidden = follower.typingHidden && follower.typingAlpha <= 0.01 && !yarnPanel.isMoving && switchedScreen == nil
             if alreadyFullyHidden && sample.leftClicks == 0 && sample.rightClicks == 0 && sample.otherClicks == 0 && abs(sample.scrollDelta) < 0.5 && sample.volumeChanged == nil {
-                let wakeMove = follower.distanceFromRestAnchor(sample.position) > 2.0
+                let wakeMove = follower.distanceFromTypingAnchor(sample.position) > 2.0
                 if !wakeMove {
                     pointerOverlay.update(
                         dt: animDt,

@@ -70,7 +70,7 @@ final class YarnPhysics {
         let l = hypot(dx, dy)
         if l < 2.0 {
             dx = sin(catHeading)
-            dy = cos(catHeading)
+            dy = -cos(catHeading)
         } else {
             dx /= l; dy /= l
         }
@@ -162,17 +162,29 @@ final class YarnPhysics {
                 }
             }
 
-            // 多屏 visibleFrame 四壁弹性反弹
+            // 多屏 visibleFrame 四壁弹性反弹（共享接缝边放行穿越，消除空气墙与跳变）
             let scr = screens.first(where: { $0.contains(center) })
                 ?? screens.min(by: { hypot($0.midX - center.x, $0.midY - center.y) < hypot($1.midX - center.x, $1.midY - center.y) })
                 ?? .zero
             if scr != .zero {
                 let rCG = CGFloat(radius)
                 let b = scr.insetBy(dx: rCG, dy: rCG)
-                if center.x < b.minX { center.x = b.minX; velocity.dx = abs(velocity.dx) * CGFloat(Self.wallBounce) }
-                if center.x > b.maxX { center.x = b.maxX; velocity.dx = -abs(velocity.dx) * CGFloat(Self.wallBounce) }
-                if center.y < b.minY { center.y = b.minY; velocity.dy = abs(velocity.dy) * CGFloat(Self.wallBounce) }
-                if center.y > b.maxY { center.y = b.maxY; velocity.dy = -abs(velocity.dy) * CGFloat(Self.wallBounce) }
+                let hasLeftNeighbor = screens.contains { other in
+                    other != scr && abs(other.maxX - scr.minX) <= 4.0 && center.y >= other.minY && center.y <= other.maxY
+                }
+                let hasRightNeighbor = screens.contains { other in
+                    other != scr && abs(other.minX - scr.maxX) <= 4.0 && center.y >= other.minY && center.y <= other.maxY
+                }
+                let hasBottomNeighbor = screens.contains { other in
+                    other != scr && abs(other.maxY - scr.minY) <= 4.0 && center.x >= other.minX && center.x <= other.maxX
+                }
+                let hasTopNeighbor = screens.contains { other in
+                    other != scr && abs(other.minY - scr.maxY) <= 4.0 && center.x >= other.minX && center.x <= other.maxX
+                }
+                if center.x < b.minX && !hasLeftNeighbor { center.x = b.minX; velocity.dx = abs(velocity.dx) * CGFloat(Self.wallBounce) }
+                if center.x > b.maxX && !hasRightNeighbor { center.x = b.maxX; velocity.dx = -abs(velocity.dx) * CGFloat(Self.wallBounce) }
+                if center.y < b.minY && !hasBottomNeighbor { center.y = b.minY; velocity.dy = abs(velocity.dy) * CGFloat(Self.wallBounce) }
+                if center.y > b.maxY && !hasTopNeighbor { center.y = b.maxY; velocity.dy = -abs(velocity.dy) * CGFloat(Self.wallBounce) }
             }
         }
 
