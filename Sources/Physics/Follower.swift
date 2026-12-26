@@ -146,6 +146,18 @@ final class Follower {
         pawQueue.removeAll()
         clipTime = 0
         idleDuration = 0
+        typingHidden = false
+        typingAlpha = 1.0
+        shrinkFactor = 1.0
+        isDragging = false
+        leftDownTime = -1
+        leftDownPos = .zero
+        scrollUntil = 0
+        scrollRate = 0
+        scrollAccum = 0
+        rollAccum = 0
+        demoHoldUntil = -1
+        meowTimer = -1
         currentLocalPose = Self.cachedRestStand
         var p = currentLocalPose
         p.root.yaw = CatMath.wrapAngle(p.root.yaw + heading)

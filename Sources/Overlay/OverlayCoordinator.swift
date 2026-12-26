@@ -67,8 +67,12 @@ final class OverlayCoordinator {
         (running, isDisplayAsleep, isSessionLocked, pausedForFullscreen, lastFullscreenDetected)
     }
 
+    private var resolvedPanelAlpha: CGFloat {
+        (follower.typingHidden && follower.typingAlpha <= 0.01) ? 0.0 : CGFloat(follower.typingAlpha)
+    }
+
     init(
-        preferences: OverlayPreferencesProviding = Preferences.shared,
+        preferences: OverlayPreferencesProviding,
         soundEngine: SoundEngine = .shared,
         renderer: CatRenderer = .shared
     ) {
@@ -224,7 +228,7 @@ final class OverlayCoordinator {
         renderer.setPurgeable(empty: false)
         renderCurrentFrame(into: cur, prefs: preferences)
         lastRenderTimestamp = CACurrentMediaTime()
-        let alpha = CGFloat(follower.typingAlpha)
+        let alpha = resolvedPanelAlpha
         cur.alphaValue = alpha
         lastAppliedPanelAlpha = alpha
         lastSyncLoopState = nil
@@ -300,7 +304,7 @@ final class OverlayCoordinator {
         renderer.setPurgeable(empty: false)
         renderCurrentFrame(into: cur, prefs: preferences)
         lastRenderTimestamp = CACurrentMediaTime()
-        let alpha = CGFloat(follower.typingAlpha)
+        let alpha = resolvedPanelAlpha
         cur.alphaValue = alpha
         lastAppliedPanelAlpha = alpha
         rebuildDisplayLink(for: scrInfo)
@@ -369,7 +373,7 @@ final class OverlayCoordinator {
             self.renderer.setPurgeable(empty: false)
             self.renderCurrentFrame(into: cur, prefs: self.preferences)
             self.lastRenderTimestamp = CACurrentMediaTime()
-            let alpha = CGFloat(self.follower.typingAlpha)
+            let alpha = self.resolvedPanelAlpha
             cur.alphaValue = alpha
             self.lastAppliedPanelAlpha = alpha
             self.rebuildDisplayLink(for: scrInfo)
@@ -514,6 +518,43 @@ final class OverlayCoordinator {
         }
     }
 
+    /// 结合 ±14pt 窗口滞回死区与接缝钳制紧贴规则（shiftPt > 0.5 强制紧贴防推出窗口边界）
+    static func resolveWindowOriginWithDeadzone(
+        catPos: CGPoint,
+        windowSize: CGSize,
+        effectiveScale: Float,
+        screenFrame: CGRect,
+        screenScale: CGFloat,
+        otherScreens: [(frame: CGRect, scale: CGFloat)],
+        currentOrigin: CGPoint,
+        forceTight: Bool
+    ) -> (origin: CGPoint, shiftPt: CGPoint, moved: Bool) {
+        let ideal = clampedWindowOrigin(
+            catPos: catPos,
+            windowSize: windowSize,
+            effectiveScale: effectiveScale,
+            screenFrame: screenFrame,
+            screenScale: screenScale,
+            otherScreens: otherScreens
+        )
+        let eff = CGFloat(max(0.30, effectiveScale))
+        let rawX = catPos.x - windowSize.width * 0.5
+        let rawY = catPos.y - (windowSize.height * 0.5 + CGFloat(baseCenterOffsetY) * eff)
+
+        let needTight = forceTight
+            || currentOrigin.x.isNaN
+            || abs(ideal.shiftPt.x) > 0.5
+            || abs(ideal.shiftPt.y) > 0.5
+
+        let dx = abs(ideal.origin.x - currentOrigin.x)
+        let dy = abs(ideal.origin.y - currentOrigin.y)
+        if needTight || dx > windowMoveDeadzone || dy > windowMoveDeadzone {
+            return (ideal.origin, ideal.shiftPt, true)
+        } else {
+            return (currentOrigin, CGPoint(x: currentOrigin.x - rawX, y: currentOrigin.y - rawY), false)
+        }
+    }
+
     private func updateWindowOrigin(panel: CatPanel, screen: ScreenPanelManager.CachedScreen?, forceTight: Bool) {
         let sz = panel.cachedSize
         guard let info = screen else {
@@ -522,36 +563,25 @@ final class OverlayCoordinator {
         }
         let others = screenManager.otherScreensByDisplay[info.id] ?? []
         let effScale = preferences.scale * follower.shrinkFactor
-        let ideal = Self.clampedWindowOrigin(
+        let tightForFX = forceTight
+            || lastOriginPanelNum != panel.windowNumber
+            || !follower.hitRings.isEmpty
+            || follower.currentPose.fx.meow > 0.01
+        let resolved = Self.resolveWindowOriginWithDeadzone(
             catPos: follower.catPos,
             windowSize: sz,
             effectiveScale: effScale,
             screenFrame: info.frame,
             screenScale: info.scale,
-            otherScreens: others
+            otherScreens: others,
+            currentOrigin: currentPanelOrigin,
+            forceTight: tightForFX
         )
-        let eff = CGFloat(max(0.30, effScale))
-        let rawX = follower.catPos.x - sz.width * 0.5
-        let rawY = follower.catPos.y - (sz.height * 0.5 + CGFloat(Self.baseCenterOffsetY) * eff)
-
-        let needTight = forceTight
-            || lastOriginPanelNum != panel.windowNumber
-            || currentPanelOrigin.x.isNaN
-            || abs(ideal.shiftPt.x) > 0.5
-            || abs(ideal.shiftPt.y) > 0.5
-            || !follower.hitRings.isEmpty
-            || follower.currentPose.fx.meow > 0.01
-
-        let dx = abs(ideal.origin.x - currentPanelOrigin.x)
-        let dy = abs(ideal.origin.y - currentPanelOrigin.y)
-        if needTight || dx > Self.windowMoveDeadzone || dy > Self.windowMoveDeadzone {
-            currentPanelOrigin = ideal.origin
+        clampedShiftPt = resolved.shiftPt
+        if resolved.moved {
+            currentPanelOrigin = resolved.origin
             lastOriginPanelNum = panel.windowNumber
-            clampedShiftPt = ideal.shiftPt
-            panel.applyOriginIfNeeded(ideal.origin)
-        } else {
-            // 死区内跳过 setFrameOrigin IPC，靠 GPU Shader 偏移补偿保持零视觉延迟
-            clampedShiftPt = CGPoint(x: currentPanelOrigin.x - rawX, y: currentPanelOrigin.y - rawY)
+            panel.applyOriginIfNeeded(resolved.origin)
         }
     }
 
@@ -609,11 +639,23 @@ final class OverlayCoordinator {
             let curPanel = activePanel
             let screenScale = screenManager.activeScreenInfo?.scale ?? 2.0
 
-            // 打字全透明稳态快捷路径：2Hz 低功耗仅侦测恢复输入，跳过骨骼与物理子步
+            // 打字全透明稳态快捷路径：精确归零主浮窗 alphaValue（触发 WindowServer 剔除）并停止音频循环
             let alreadyFullyHidden = follower.typingHidden && follower.typingAlpha <= 0.01 && !yarnPanel.isMoving && switchedScreen == nil
             if alreadyFullyHidden && sample.leftClicks == 0 && sample.rightClicks == 0 && sample.otherClicks == 0 && abs(sample.scrollDelta) < 0.5 && sample.volumeChanged == nil {
                 let wakeMove = follower.distanceFromTypingAnchor(sample.position) > 2.0
                 if !wakeMove {
+                    if lastAppliedPanelAlpha != 0 {
+                        lastAppliedPanelAlpha = 0
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        curPanel.alphaValue = 0
+                        CATransaction.commit()
+                    }
+                    if lastSyncLoopState != .idle || lastSyncSleepWithin14s {
+                        lastSyncLoopState = .idle
+                        lastSyncSleepWithin14s = false
+                        soundEngine.syncLoops(state: .idle, coat: prefs.coat, allowSleepLoop: false)
+                    }
                     pointerOverlay.update(
                         dt: animDt,
                         pointer: sample.position,
@@ -652,16 +694,17 @@ final class OverlayCoordinator {
                     screenScale: screenScale,
                     catPos: follower.catPos,
                     catWindowNumber: curPanel.windowNumber,
-                    visibleScreenFrames: screenManager.cachedVisibleFrames
+                    screenBounds: screenManager.cachedScreenBounds
                 )
             }
 
-            let sleepWithin14s = (follower.state == .sleep) && ((now - sleepEnteredAt) < 14.0)
-            if lastSyncLoopState != follower.state || lastSyncLoopCoat != prefs.coat || lastSyncSleepWithin14s != sleepWithin14s {
-                lastSyncLoopState = follower.state
+            let desiredLoopState: ClipId = follower.typingHidden ? .idle : follower.state
+            let sleepWithin14s = (desiredLoopState == .sleep) && ((now - sleepEnteredAt) < 14.0)
+            if lastSyncLoopState != desiredLoopState || lastSyncLoopCoat != prefs.coat || lastSyncSleepWithin14s != sleepWithin14s {
+                lastSyncLoopState = desiredLoopState
                 lastSyncLoopCoat = prefs.coat
                 lastSyncSleepWithin14s = sleepWithin14s
-                soundEngine.syncLoops(state: follower.state, coat: prefs.coat, allowSleepLoop: sleepWithin14s)
+                soundEngine.syncLoops(state: desiredLoopState, coat: prefs.coat, allowSleepLoop: sleepWithin14s)
             }
 
             updateWindowOrigin(panel: curPanel, screen: screenManager.activeScreenInfo, forceTight: switchedScreen != nil)
@@ -710,8 +753,8 @@ final class OverlayCoordinator {
                 renderCurrentFrame(into: curPanel, prefs: prefs)
                 lastRenderTimestamp = now
             }
-            let targetAlpha = CGFloat(follower.typingAlpha)
-            if abs(targetAlpha - lastAppliedPanelAlpha) > 0.002 {
+            let targetAlpha = resolvedPanelAlpha
+            if (targetAlpha == 0 && lastAppliedPanelAlpha != 0) || abs(targetAlpha - lastAppliedPanelAlpha) > 0.002 {
                 lastAppliedPanelAlpha = targetAlpha
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -748,5 +791,17 @@ final class OverlayCoordinator {
                 }
             }
         }
+    }
+
+    /// 供回归测试驱动真实打字隐身快捷路径，检验 `CatPanel.alphaValue` 精确归零与循环音终止
+    func runTypingHiddenShortcutCheckForTest(now: CFTimeInterval) -> (panelAlpha: CGFloat, loopState: ClipId?) {
+        let cur = activePanel
+        cur.alphaValue = 0.011
+        lastAppliedPanelAlpha = 0.011
+        lastSyncLoopState = .sleep
+        lastSyncSleepWithin14s = true
+        sleepEnteredAt = now - 2.0
+        stepAndRender(now: now, fromLowRateTimer: true)
+        return (cur.alphaValue, lastSyncLoopState)
     }
 }

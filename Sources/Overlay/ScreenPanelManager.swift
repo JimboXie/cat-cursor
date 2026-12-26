@@ -17,6 +17,7 @@ final class ScreenPanelManager {
     private let defaultSize: CGSize
     private(set) var cachedScreens: [CachedScreen] = []
     private(set) var cachedVisibleFrames: [CGRect] = []
+    private(set) var cachedScreenBounds: [(frame: CGRect, visibleFrame: CGRect)] = []
     private(set) var otherScreensByDisplay: [CGDirectDisplayID: [(frame: CGRect, scale: CGFloat)]] = [:]
     private(set) var panelsByDisplay: [CGDirectDisplayID: CatPanel] = [:]
     private(set) var fallbackPanel: CatPanel?
@@ -99,6 +100,7 @@ final class ScreenPanelManager {
         if cachedScreens.isEmpty {
             cachedScreens = Self.buildCachedScreens()
             cachedVisibleFrames = cachedScreens.map(\.visibleFrame)
+            cachedScreenBounds = cachedScreens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
             cachedMainDisplayID = NSScreen.main.map(Self.displayID(of:)) ?? 0
         }
         return Self.resolveScreen(
@@ -118,6 +120,7 @@ final class ScreenPanelManager {
     func syncPanels(targetSize: CGSize, isPaused: Bool) {
         cachedScreens = Self.buildCachedScreens()
         cachedVisibleFrames = cachedScreens.map(\.visibleFrame)
+        cachedScreenBounds = cachedScreens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
         cachedMainDisplayID = NSScreen.main.map(Self.displayID(of:)) ?? 0
         var aliveIDs = Set<CGDirectDisplayID>()
         var nextOthers: [CGDirectDisplayID: [(frame: CGRect, scale: CGFloat)]] = [:]
@@ -226,6 +229,7 @@ final class ScreenPanelManager {
         if clearScreenCache {
             cachedScreens.removeAll(keepingCapacity: false)
             cachedVisibleFrames.removeAll(keepingCapacity: false)
+            cachedScreenBounds.removeAll(keepingCapacity: false)
             otherScreensByDisplay.removeAll(keepingCapacity: false)
             activeScreenInfo = nil
             activeDisplayID = 0

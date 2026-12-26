@@ -19,6 +19,8 @@ final class YarnPanel {
     var isPresent: Bool { panel != nil }
     var isMoving: Bool { physics.moving }
     var windowLevelRawForTest: Int { panel?.level.rawValue ?? OverlayWindowLevel.catAndYarn }
+    var windowOriginForTest: CGPoint { lastOrigin }
+    var panelSizeForTest: CGFloat { panelSize }
 
     func toggle(at pos: CGPoint, scale: Float, screenScale: CGFloat = 2.0) {
         if isPresent {
@@ -66,17 +68,18 @@ final class YarnPanel {
         view = nil
     }
 
-    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, screenScale: CGFloat, catPos: CGPoint, catWindowNumber: Int, visibleScreenFrames: [CGRect]) {
+    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, screenScale: CGFloat, catPos: CGPoint, catWindowNumber: Int, screenBounds: [(frame: CGRect, visibleFrame: CGRect)]) {
         guard let panel, let view else { return }
         physics.scale = scale
         let side = Self.targetPanelSide(for: scale)
+        var needsPlace = false
         if abs(side - panelSize) > 0.5 {
             panelSize = side
             let sz = CGSize(width: side, height: side)
             panel.setContentSize(sz)
             view.frame = CGRect(origin: .zero, size: sz)
             lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
-            view.needsDisplay = true
+            needsPlace = true
         }
         let bs = max(1.0, screenScale)
         if abs(bs - lastScale) >= 0.01 {
@@ -85,9 +88,9 @@ final class YarnPanel {
             view.needsDisplay = true
         }
         let wasMoving = physics.moving
-        physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screens: visibleScreenFrames)
+        physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screenBounds: screenBounds)
 
-        if wasMoving || physics.moving {
+        if needsPlace || wasMoving || physics.moving {
             placeWindow(screenScale: bs)
             view.needsDisplay = true
         }

@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 62 项断言：第 1~24 组含 28 项，#29~#62 各 1 项）
+    /// 自动化全链路自检（共 66 项断言：第 1~24 组含 28 项，#29~#66 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -760,7 +760,7 @@ enum DiagnosticsRunner {
             && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: nil)
         check(shrinkOk && previewOk && filterOk, "缓冲容量收缩 + 预览防阻塞释放 + 本地设置窗过滤通过 (shrink=\(shrinkOk), preview=\(previewOk), filter=\(filterOk))")
 
-        // 注：上述 1~24 组共含 28 项 check 断言，以下按全局断言序号从 #29 顺排至 #56
+        // 注：上述 1~24 组共含 28 项 check 断言，以下按全局断言序号从 #29 顺排至 #66
         // 29. SkeletonSolver.depthAt 9 部位 AABB 剪枝与暴力全扫描等价性校验（16 动作多点 + 多种 skipMask）
         var depthEquivOk = true
         var maxDepthErr: Float = 0
@@ -1469,13 +1469,22 @@ enum DiagnosticsRunner {
         let trueFullCoverFS = WindowStateProbe.isFullscreenRect(CGRect(x: 1512, y: 0, width: 2560, height: 1440), matching: dualCG, hasVisibleMenubar: [true, true])
         check(maxWithMenubarNotFS && wrongScreenNotFS && trueNotchFS && trueFullCoverFS, "WindowStateProbe 菜单栏归属区分最大化/异构撞尺/真全屏通过")
 
-        // 59. OverlayCoordinator 异构 DPI 接缝钳制叠加偏移补偿验证（shiftPt > 0.5 强制紧贴防裁切）
+        // 59. OverlayCoordinator 真实死区+接缝钳制逻辑验证（dx=13<=14 但 shiftPt>0.5 必须 moved=true 紧贴接缝防推出窗口）
         let leftScr = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let rightScr = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
-        let seamRes = OverlayCoordinator.clampedWindowOrigin(catPos: CGPoint(x: 1430, y: 500), windowSize: CGSize(width: 260, height: 260), effectiveScale: 1.16, screenFrame: leftScr, screenScale: 2.0, otherScreens: [(rightScr, 1.0)])
-        let seamVS = OverlayCoordinator.compensatedViewScale(windowWidth: 260, effectiveScale: 1.16, clampedShiftPt: seamRes.shiftPt)
+        let resolvedSeam = OverlayCoordinator.resolveWindowOriginWithDeadzone(
+            catPos: CGPoint(x: 1430, y: 500),
+            windowSize: CGSize(width: 260, height: 260),
+            effectiveScale: 1.16,
+            screenFrame: leftScr,
+            screenScale: 2.0,
+            otherScreens: [(rightScr, 1.0)],
+            currentOrigin: CGPoint(x: 1167, y: 418),
+            forceTight: false
+        )
+        let seamVS = OverlayCoordinator.compensatedViewScale(windowWidth: 260, effectiveScale: 1.16, clampedShiftPt: resolvedSeam.shiftPt)
         let footLocalX = 130.0 + CGFloat(-seamVS.z / seamVS.x) * 130.0
-        check(seamRes.origin.x == 1180 && abs(seamRes.shiftPt.x) > 0.5 && footLocalX <= 251.0, "异构 DPI 接缝钳制触发紧贴防推出窗口边界 (ox=\(seamRes.origin.x), shift=\(seamRes.shiftPt.x), footX=\(String(format: "%.1f", footLocalX)))")
+        check(resolvedSeam.moved && resolvedSeam.origin.x == 1180 && abs(resolvedSeam.shiftPt.x) > 0.5 && footLocalX <= 251.0, "异构 DPI 接缝钳制覆盖死区紧贴防推出窗口边界 (moved=\(resolvedSeam.moved), ox=\(resolvedSeam.origin.x), shift=\(resolvedSeam.shiftPt.x), footX=\(String(format: "%.1f", footLocalX)))")
 
         // 60. SoundEngine 路由变更实例校验（旧引擎不误杀新引擎，当前引擎立即 teardown）
         let cfgSuite = "local.catcursor.cfgtest"
@@ -1563,6 +1572,91 @@ enum DiagnosticsRunner {
         }
         let seamCrossed = (yCross.center.x > 1020.0 && yCross.velocity.dx > 0)
         check(typingAnchorOk && microLocked && overlapDirOk && seamCrossed, "Follower 打字锚点/睡眠锁位与 YarnPhysics 重合方向/接缝穿透通过 (typ=\(typingAnchorOk), lock=\(microLocked), dy=\(overlapDirOk), cross=\(seamCrossed))")
+
+        // 63. 打字全透明 2Hz 快捷路径精确归零 CatPanel.alphaValue 并停止进行中的 .sleep 呼噜循环
+        let t63Suite = "local.catcursor.t63"
+        guard let t63Defaults = makeIsolatedDefaults(t63Suite) else {
+            print("[FAIL] 无法创建 t63 测试 UserDefaults suite")
+            return 1
+        }
+        let t63Prefs = Preferences(defaults: t63Defaults)
+        t63Prefs.hideTyping = true
+        t63Prefs.hideNativeCursor = false
+        t63Prefs.soundEnabled = true
+        t63Prefs.volume = 0.0
+        let t63Snd = SoundEngine(initialConfig: t63Prefs.audioSnapshot)
+        let t63OC = OverlayCoordinator(preferences: t63Prefs, soundEngine: t63Snd, renderer: CatRenderer.shared)
+        t63OC.start()
+        let curPtr = NSEvent.mouseLocation
+        t63OC.follower.reset(at: curPtr, scale: 1.16)
+        for _ in 0..<240 {
+            t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr), scale: 1.16, hideTyping: true)
+        }
+        t63Snd.syncLoops(state: .sleep, coat: .black, allowSleepLoop: true)
+        Thread.sleep(forTimeInterval: 0.06)
+        t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr, keyPresses: 1), scale: 1.16, hideTyping: true)
+        for _ in 0..<60 {
+            t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr), scale: 1.16, hideTyping: true)
+        }
+        let shortcutRes = t63OC.runTypingHiddenShortcutCheckForTest(now: CACurrentMediaTime())
+        Thread.sleep(forTimeInterval: 0.12)
+        let alphaZeroed = (shortcutRes.panelAlpha == 0.0)
+        let loopTurnedOff = (shortcutRes.loopState == .idle)
+        t63OC.stop(waitAudio: true)
+        t63Defaults.removePersistentDomain(forName: t63Suite)
+        check(alphaZeroed && loopTurnedOff, "打字全透明 2Hz 快捷路径精确归零 alpha 并停呼噜循环 (alpha=\(shortcutRes.panelAlpha), loop=\(String(describing: shortcutRes.loopState)))")
+
+        // 64. Follower.reset 完整清零 typingHidden/typingAlpha/shrinkFactor 等全部瞬态字段
+        let fRst = Follower()
+        fRst.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for _ in 0..<30 {
+            fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), menuOpen: true), scale: 1.16, hideTyping: true)
+        }
+        fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), keyPresses: 1, menuOpen: true), scale: 1.16, hideTyping: true)
+        for _ in 0..<60 {
+            fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), menuOpen: true), scale: 1.16, hideTyping: true)
+        }
+        let dirtyBeforeReset = fRst.typingHidden && fRst.typingAlpha < 0.05 && fRst.shrinkFactor < 0.7
+        fRst.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        let cleanAfterReset = !fRst.typingHidden && fRst.typingAlpha == 1.0 && fRst.shrinkFactor == 1.0
+        check(dirtyBeforeReset && cleanAfterReset, "Follower.reset 完整清零 typingHidden/typingAlpha/shrinkFactor (dirty=\(dirtyBeforeReset), clean=\(cleanAfterReset))")
+
+        // 65. YarnPhysics 39pt 菜单栏间隙上下拼屏穿透 + 大小错位屏最短距回退 + YarnPanel 静止缩放重定位
+        let realMain = (frame: CGRect(x: 0, y: 0, width: 2056, height: 1329), visibleFrame: CGRect(x: 0, y: 51, width: 2056, height: 1239))
+        let realTop = (frame: CGRect(x: -92, y: 1329, width: 1920, height: 1080), visibleFrame: CGRect(x: -92, y: 1329, width: 1920, height: 1050))
+        let yVert = YarnPhysics()
+        yVert.spawn(at: CGPoint(x: 500, y: 1265), scale: 1.0)
+        yVert.velocity = CGVector(dx: 0, dy: 900)
+        yVert.height = 0; yVert.vy = 0
+        for _ in 0..<12 {
+            yVert.step(dt: 0.016, pointer: CGPoint(x: 100, y: 100), leftHeld: false, screenBounds: [realMain, realTop])
+        }
+        let crossedMenuGap = (yVert.center.y > 1345.0 && yVert.velocity.dy > 0)
+
+        let smallL = (frame: CGRect(x: 0, y: 0, width: 800, height: 800), visibleFrame: CGRect(x: 0, y: 0, width: 800, height: 800))
+        let bigR = (frame: CGRect(x: 800, y: 0, width: 2560, height: 1440), visibleFrame: CGRect(x: 800, y: 0, width: 2560, height: 1440))
+        let yStagger = YarnPhysics()
+        yStagger.spawn(at: CGPoint(x: 810, y: 1000), scale: 1.0)
+        yStagger.velocity = CGVector(dx: -800, dy: 0)
+        yStagger.height = 0; yStagger.vy = 0
+        yStagger.step(dt: 0.016, pointer: CGPoint(x: 100, y: 100), leftHeld: false, screenBounds: [smallL, bigR])
+        let stayedOnRightBig = (yStagger.center.y > 950.0 && yStagger.center.x >= 800.0)
+
+        let yp = YarnPanel()
+        yp.spawn(at: CGPoint(x: 500, y: 500), scale: 1.0, screenScale: 2.0)
+        yp.physics.velocity = .zero; yp.physics.height = 0; yp.physics.vy = 0
+        yp.step(dt: 0.016, pointer: CGPoint(x: 100, y: 100), leftHeld: false, scale: 1.5, screenScale: 2.0, catPos: CGPoint(x: 300, y: 300), catWindowNumber: 0, screenBounds: [bigR])
+        let centerAfterZoomX = yp.windowOriginForTest.x + yp.panelSizeForTest * 0.5
+        let centerAfterZoomY = yp.windowOriginForTest.y + yp.panelSizeForTest * 0.5
+        let zoomCentered = abs(centerAfterZoomX - yp.physics.center.x) <= 1.0 && abs(centerAfterZoomY - yp.physics.center.y) <= 1.0
+        yp.dismiss()
+        check(crossedMenuGap && stayedOnRightBig && zoomCentered, "YarnPhysics 菜单栏间隙穿透/错位防传送与静止缩放重定位通过 (gap=\(crossedMenuGap), right=\(stayedOnRightBig), zoom=\(zoomCentered))")
+
+        // 66. PointerOverlay 固定 1x 像素哈希跨 DPI 稳定一致且 11 款光标零碰撞
+        let sigArrow1 = PointerOverlay.computeSignature(of: .arrow)
+        let sigArrow2 = PointerOverlay.computeSignature(of: .arrow)
+        let sigSet = Set(allCursors.map { PointerOverlay.computeSignature(of: $0) })
+        check(sigArrow1 == sigArrow2 && !sigArrow1.hasPrefix("0x0@") && sigSet.count == allCursors.count, "PointerOverlay 固定 1x 像素哈希稳定且 11 款零碰撞 (\(sigSet.count)/\(allCursors.count))")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

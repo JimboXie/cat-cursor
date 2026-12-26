@@ -90,7 +90,18 @@ final class YarnPhysics {
         }
     }
 
+    /// 计算点到矩形边界的 clamped 最短距离（消除大小错位屏越界按中心距错选邻屏传送）
+    private static func distanceToRect(_ pt: CGPoint, _ rect: CGRect) -> CGFloat {
+        let cx = min(max(pt.x, rect.minX), rect.maxX)
+        let cy = min(max(pt.y, rect.minY), rect.maxY)
+        return hypot(pt.x - cx, pt.y - cy)
+    }
+
     func step(dt rawDt: Double, pointer: CGPoint, leftHeld: Bool, screens: [CGRect]) {
+        step(dt: rawDt, pointer: pointer, leftHeld: leftHeld, screenBounds: screens.map { (frame: $0, visibleFrame: $0) })
+    }
+
+    func step(dt rawDt: Double, pointer: CGPoint, leftHeld: Bool, screenBounds: [(frame: CGRect, visibleFrame: CGRect)]) {
         guard active else { return }
         let dt = Float(min(0.05, max(0.001, rawDt)))
         let d = CGFloat(dt)
@@ -162,24 +173,34 @@ final class YarnPhysics {
                 }
             }
 
-            // 多屏 visibleFrame 四壁弹性反弹（共享接缝边放行穿越，消除空气墙与跳变）
-            let scr = screens.first(where: { $0.contains(center) })
-                ?? screens.min(by: { hypot($0.midX - center.x, $0.midY - center.y) < hypot($1.midX - center.x, $1.midY - center.y) })
-                ?? .zero
-            if scr != .zero {
+            // 多屏物理接缝穿透 + 可见区弹性反弹（以物理 frame 判共享边，免疫菜单栏/Dock 间隙）
+            if let cur = screenBounds.first(where: { $0.frame.contains(center) })
+                ?? screenBounds.min(by: { Self.distanceToRect(center, $0.frame) < Self.distanceToRect(center, $1.frame) }) {
                 let rCG = CGFloat(radius)
-                let b = scr.insetBy(dx: rCG, dy: rCG)
-                let hasLeftNeighbor = screens.contains { other in
-                    other != scr && abs(other.maxX - scr.minX) <= 4.0 && center.y >= other.minY && center.y <= other.maxY
+                let b = cur.visibleFrame.insetBy(dx: rCG, dy: rCG)
+                let hasLeftNeighbor = screenBounds.contains { other in
+                    other.frame != cur.frame
+                        && abs(other.frame.maxX - cur.frame.minX) <= 4.0
+                        && center.y >= other.visibleFrame.minY + rCG
+                        && center.y <= other.visibleFrame.maxY - rCG
                 }
-                let hasRightNeighbor = screens.contains { other in
-                    other != scr && abs(other.minX - scr.maxX) <= 4.0 && center.y >= other.minY && center.y <= other.maxY
+                let hasRightNeighbor = screenBounds.contains { other in
+                    other.frame != cur.frame
+                        && abs(other.frame.minX - cur.frame.maxX) <= 4.0
+                        && center.y >= other.visibleFrame.minY + rCG
+                        && center.y <= other.visibleFrame.maxY - rCG
                 }
-                let hasBottomNeighbor = screens.contains { other in
-                    other != scr && abs(other.maxY - scr.minY) <= 4.0 && center.x >= other.minX && center.x <= other.maxX
+                let hasBottomNeighbor = screenBounds.contains { other in
+                    other.frame != cur.frame
+                        && abs(other.frame.maxY - cur.frame.minY) <= 4.0
+                        && center.x >= other.visibleFrame.minX + rCG
+                        && center.x <= other.visibleFrame.maxX - rCG
                 }
-                let hasTopNeighbor = screens.contains { other in
-                    other != scr && abs(other.minY - scr.maxY) <= 4.0 && center.x >= other.minX && center.x <= other.maxX
+                let hasTopNeighbor = screenBounds.contains { other in
+                    other.frame != cur.frame
+                        && abs(other.frame.minY - cur.frame.maxY) <= 4.0
+                        && center.x >= other.visibleFrame.minX + rCG
+                        && center.x <= other.visibleFrame.maxX - rCG
                 }
                 if center.x < b.minX && !hasLeftNeighbor { center.x = b.minX; velocity.dx = abs(velocity.dx) * CGFloat(Self.wallBounce) }
                 if center.x > b.maxX && !hasRightNeighbor { center.x = b.maxX; velocity.dx = -abs(velocity.dx) * CGFloat(Self.wallBounce) }

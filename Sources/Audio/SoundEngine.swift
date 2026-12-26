@@ -266,6 +266,14 @@ final class SoundEngine {
         fadeTimerRunning = false
     }
 
+    private func recoverFromAbortedPlayLocked() {
+        if !cfgSoundEnabled && !loopPlaying {
+            teardownEngineLocked()
+        } else {
+            scheduleIdleLifecycleLocked()
+        }
+    }
+
     private func startEngineIfNeededLocked() -> Bool {
         cancelIdleLifecycleLocked()
         restoreVolumeWork?.cancel()
@@ -277,10 +285,14 @@ final class SoundEngine {
             do {
                 try eng.start()
             } catch {
+                teardownEngineLocked()
                 return false
             }
         }
-        guard eng.isRunning else { return false }
+        guard eng.isRunning else {
+            teardownEngineLocked()
+            return false
+        }
         engineNeedsStop = true
         lastActivityTime = ProcessInfo.processInfo.systemUptime
         return true
@@ -294,10 +306,14 @@ final class SoundEngine {
             do {
                 try eng.start()
             } catch {
+                teardownEngineLocked()
                 return false
             }
         }
-        guard eng.isRunning else { return false }
+        guard eng.isRunning else {
+            teardownEngineLocked()
+            return false
+        }
         engineNeedsStop = true
         lastActivityTime = ProcessInfo.processInfo.systemUptime
         return true
@@ -447,9 +463,11 @@ final class SoundEngine {
         let checkNow = ProcessInfo.processInfo.systemUptime
         let gKey = group ?? key
         if let last = lastPlayedAt[gKey], checkNow - last < gap { return }
-        guard startEngineIfNeededLocked(),
-              let buf = loadBufferLocked(key),
-              !shortNodes.isEmpty else { return }
+        guard startEngineIfNeededLocked() else { return }
+        guard let buf = loadBufferLocked(key), !shortNodes.isEmpty else {
+            recoverFromAbortedPlayLocked()
+            return
+        }
 
         let idx = shortIdx
         shortIdx = (shortIdx + 1) % shortNodes.count
@@ -506,10 +524,13 @@ final class SoundEngine {
             return
         }
 
-        guard startEngineIfNeededLocked(),
-              let lp = loopPlayer,
+        guard startEngineIfNeededLocked() else { return }
+        guard let lp = loopPlayer,
               let lv = loopVarispeed,
-              let buf = loadLoopBufferLocked(key) else { return }
+              let buf = loadLoopBufferLocked(key) else {
+            recoverFromAbortedPlayLocked()
+            return
+        }
         lp.stop()
         lv.rate = max(0.5, min(2.0, rate))
         lp.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
@@ -704,7 +725,7 @@ final class SoundEngine {
                     guard let lp = self.loopPlayer,
                           let lv = self.loopVarispeed,
                           let buf = self.loadLoopBufferLocked(key) else {
-                        eng.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        self.recoverFromAbortedPlayLocked()
                         if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                         return
                     }
@@ -755,7 +776,7 @@ final class SoundEngine {
                     self.queue.asyncAfter(deadline: .now() + 3.0, execute: work)
                 } else {
                     guard let buf = self.loadBufferLocked(key), !self.shortNodes.isEmpty else {
-                        eng.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        self.recoverFromAbortedPlayLocked()
                         if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                         return
                     }

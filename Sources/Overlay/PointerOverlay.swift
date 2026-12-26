@@ -204,8 +204,12 @@ final class PointerOverlay {
         let hs = c.hotSpot
         var hash: UInt64 = 14695981039346656037
         var rect = CGRect(origin: .zero, size: sz)
+        // 固定按 1x 提取代表图像，杜绝合盖/跨 DPI 切换后 arrowSignature 与 currentSystem 永久失配
+        let hints: [NSImageRep.HintKey: Any] = [
+            .ctm: NSAffineTransform(transform: AffineTransform(scale: 1.0))
+        ]
         if sz.width > 0, sz.height > 0,
-           let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+           let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: hints),
            let data = cg.dataProvider?.data {
             let len = CFDataGetLength(data)
             if let ptr = CFDataGetBytePtr(data), len > 0 {

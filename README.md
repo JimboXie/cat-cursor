@@ -129,7 +129,7 @@
 | GPU Compute 管线 | **`3 Pass`** | `160×160` 预处理支撑表 + 距离场 + `16×16` 线程组融合平滑卷积（紧致 AABB Quad） |
 | 睡眠 / 锁屏 / 全屏能耗 | **`5 Hz / 0 Hz`** | 深度睡眠降至 `5Hz`（带 `0.3s` 降档滞回）；锁屏与全屏应用彻底停帧并摘除监听；`allowsNextDrawableTimeout = true` 防主线程无限等待 |
 | 音频内存与后台唤醒 | 空闲 **`0 Hz` 零唤醒 + `25s` teardown** | `22.05kHz` 单声道直连 `mainMixerNode` 懒加载；按需 `fadeTimer` 淡变完即挂起，`DispatchWorkItem` 三段式 `1.5s` `pause()` / `10s` `stop()` / `25s` 彻底释放引擎 |
-| 自动化回归测试 | **`62 / 62 PASS`** | 覆盖 16 动作、14 音频、并发锁/共享缓冲压测、像素哈希光标签名、菜单栏归属全屏判定、0Hz 淡变定时器与毛线球穿透 |
+| 自动化回归测试 | **`66 / 66 PASS`** | 覆盖 16 动作、14 音频、并发锁/共享缓冲压测、1x 像素哈希光标签名、菜单栏归属全屏判定、打字归零停呼噜与毛线球多屏拓扑 |
 
 > 注：打开设置面板后，macOS 27 系统 AppKit 控件框架会动态加载界面渲染组件缓存；关闭设置面板会立即停帧并释放预览显存与顶点缓冲。
 
@@ -162,7 +162,7 @@ SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE="my-profile" ./buil
 ### 自动化测试与离线导出
 
 ```zsh
-# 运行全部 62 项核心逻辑、并发安全、能耗与物理回归测试
+# 运行全部 66 项核心逻辑、并发安全、能耗与物理回归测试
 "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
 
 # 导出 8 方向双猫轮廓与条纹视觉验收图（1920×480）
@@ -193,7 +193,7 @@ cat-cursor/
 │   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与防双开
 │   │   ├── CatAvatarRenderer.swift         # 无状态离屏头像渲染辅助
 │   │   ├── Preferences.swift               # OSAllocatedUnfairLock 偏好存储与防抖落盘接口
-│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 62 项自动化回归测试
+│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 66 项自动化回归测试
 │   │   └── Settings/
 │   │       ├── SettingsWindowController.swift      # 4 Tab 卡片式设置面板、按 Tab 懒加载与试听令牌
 │   │       ├── SettingsWindowController+Tabs.swift # 各标签页视图构造扩展
