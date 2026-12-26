@@ -10,11 +10,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onScaleChanged: (() -> Void)?
     var onCursorHideChanged: (() -> Void)?
     var onPauseFullscreenChanged: (() -> Void)?
+    var onThemeChanged: ((AppTheme) -> Void)?
 
     private let preferences: Preferences
     private let soundEngine: SoundEngine
     private let renderer: CatRenderer
 
+    private weak var rootSurfaceView: DynamicSurfaceView?
     private var tabButtons: [HeaderTabButton] = []
     private var tabViews: [NSView] = []
     private var windowObservers: [NSObjectProtocol] = []
@@ -24,6 +26,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var enabledSwitch: NSSwitch?
     private var loginItemSwitch: NSSwitch?
     private var loginItemSubtitle: NSTextField?
+    private var themeControl: ThemeSegmentedControl?
     private var hideCursorSwitch: NSSwitch?
 
     // 外观 tab 控件
@@ -69,12 +72,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         win.isReleasedWhenClosed = false
         win.standardWindowButton(.miniaturizeButton)?.isHidden = true
         win.standardWindowButton(.zoomButton)?.isHidden = true
+        win.appearance = preferences.theme.nsAppearance
         win.center()
         super.init(window: win)
         win.delegate = self
         buildUI(in: win)
         registerWindowObservers(for: win)
         selectTab(0)
+        handleAppearanceDidChange()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -138,9 +143,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - 界面搭建
 
     private func buildUI(in win: NSWindow) {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 650))
-        root.wantsLayer = true
-        root.layer?.backgroundColor = SettingsTheme.bgColor.cgColor
+        let root = DynamicSurfaceView(frame: NSRect(x: 0, y: 0, width: 500, height: 650))
+        root.fillColor = SettingsTheme.bgColor
+        root.onAppearanceChange = { [weak self] in
+            self?.handleAppearanceDidChange()
+        }
+        rootSurfaceView = root
         win.contentView = root
 
         let tabs: [(String, String)] = [
@@ -232,6 +240,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             SettingsUI.makeRow(title: "全局快捷键", subtitle: "随时快速暂停或启用猫咪", right: keyBadge).view,
         ]))
 
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader("界面外观"))
+        let tc = ThemeSegmentedControl(initial: preferences.theme)
+        tc.onChange = { [weak self] theme in
+            self?.applyTheme(theme)
+        }
+        themeControl = tc
+        stack.addArrangedSubview(SettingsUI.makeCard(rows: [
+            SettingsUI.makeRow(title: "主题", subtitle: "跟随系统自动切换，或手动固定浅色 / 暗黑模式", right: tc).view,
+        ]))
+
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("桌面交互"))
         let hideSw = SettingsUI.makeSwitch(preferences.hideNativeCursor && SystemPointer.isAvailable, target: self, action: #selector(onHideCursorSwitch(_:)))
         hideSw.isEnabled = SystemPointer.isAvailable
@@ -245,7 +263,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             SettingsUI.makeRow(title: "全屏应用时自动暂停", subtitle: "看全屏视频或游戏时彻底停帧（0 Hz）", right: fsSw).view,
         ]))
 
-        return SettingsUI.wrapPage(stack)
+        return makeScrollContainer(stack)
     }
 
     // MARK: - 外观 Tab
@@ -255,19 +273,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("实时动作展示"))
 
-        let showcaseCard = NSView()
+        let showcaseCard = DynamicSurfaceView()
         showcaseCard.translatesAutoresizingMaskIntoConstraints = false
-        showcaseCard.wantsLayer = true
-        showcaseCard.layer?.cornerRadius = 14
-        showcaseCard.layer?.masksToBounds = true
-        showcaseCard.layer?.backgroundColor = SettingsTheme.cardColor.cgColor
-        showcaseCard.layer?.borderWidth = 1
-        showcaseCard.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
+        showcaseCard.fillColor = SettingsTheme.cardColor
+        showcaseCard.borderColor = SettingsTheme.cardBorderColor
+        showcaseCard.borderWidth = 1
+        showcaseCard.cornerRadius = 14
+        showcaseCard.clipsContent = true
 
-        let stage = NSView()
+        let stage = DynamicSurfaceView()
         stage.translatesAutoresizingMaskIntoConstraints = false
-        stage.wantsLayer = true
-        stage.layer?.backgroundColor = SettingsTheme.stageBgColor.cgColor
+        stage.fillColor = SettingsTheme.stageBgColor
 
         let pv = CatPreviewMetalView(frame: NSRect(x: 0, y: 0, width: 452, height: 192), initialCoat: preferences.coat)
         pv.translatesAutoresizingMaskIntoConstraints = false
@@ -363,11 +379,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(showcaseCard)
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("全部动作（点击立即切换，每个固定演示 30s）"))
-        let gridCard = NSView()
+        let gridCard = DynamicSurfaceView()
         gridCard.translatesAutoresizingMaskIntoConstraints = false
-        gridCard.wantsLayer = true
-        gridCard.layer?.cornerRadius = 12
-        gridCard.layer?.backgroundColor = SettingsTheme.cardColor.cgColor
+        gridCard.fillColor = SettingsTheme.cardColor
+        gridCard.borderColor = SettingsTheme.cardBorderColor
+        gridCard.borderWidth = 0.75
+        gridCard.cornerRadius = 12
+        gridCard.clipsContent = true
 
         let gridRowsStack = NSStackView()
         gridRowsStack.orientation = .vertical
@@ -473,23 +491,51 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshActionPillSelection(active: ClipId) {
-        let isDark = (window?.effectiveAppearance ?? NSApp.effectiveAppearance).bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        for (clip, btn) in actionPillButtons {
-            let selected = (clip == active)
-            if selected {
-                btn.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-                btn.attributedTitle = NSAttributedString(
-                    string: PreviewActionSequencer.chineseName(for: clip),
-                    attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11.8, weight: .semibold)]
-                )
-            } else {
-                btn.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.05)).cgColor
-                btn.attributedTitle = NSAttributedString(
-                    string: PreviewActionSequencer.chineseName(for: clip),
-                    attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11.8, weight: .medium)]
-                )
+        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        appearance.performAsCurrentDrawingAppearance {
+            for (clip, btn) in actionPillButtons {
+                let selected = (clip == active)
+                if selected {
+                    btn.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+                    btn.attributedTitle = NSAttributedString(
+                        string: PreviewActionSequencer.chineseName(for: clip),
+                        attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11.8, weight: .semibold)]
+                    )
+                } else {
+                    btn.layer?.backgroundColor = SettingsTheme.pillNormalBgColor.cgColor
+                    btn.attributedTitle = NSAttributedString(
+                        string: PreviewActionSequencer.chineseName(for: clip),
+                        attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11.8, weight: .medium)]
+                    )
+                }
             }
         }
+    }
+
+    private func handleAppearanceDidChange() {
+        for (i, b) in tabButtons.enumerated() { b.setSelected(i == currentTab) }
+        blackCard?.setSelected(preferences.coat == .black)
+        orangeCard?.setSelected(preferences.coat == .orange)
+        themeControl?.refreshAppearance()
+        if let active = previewView?.sequencer.currentClip {
+            refreshActionPillSelection(active: active)
+        }
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        preferences.theme = theme
+        themeControl?.setSelectedTheme(theme)
+        window?.appearance = theme.nsAppearance
+        onThemeChanged?(theme)
+        rootSurfaceView?.needsDisplay = true
+        rootSurfaceView?.updateLayer()
+        handleAppearanceDidChange()
+    }
+
+    /// 供自检校验根动态表面在当前外观下的实际背景 CGColor
+    var rootBackgroundColorForTest: CGColor? {
+        rootSurfaceView?.updateLayer()
+        return rootSurfaceView?.layer?.backgroundColor
     }
 
     @objc private func onActionPillClicked(_ sender: NSButton) {

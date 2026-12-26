@@ -2,20 +2,233 @@ import AppKit
 
 /// 设置面板深浅色动态主题色表
 enum SettingsTheme {
-    static let bgColor = NSColor(name: nil) { app in
-        app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.118, green: 0.118, blue: 0.122, alpha: 1)
-            : NSColor.white
+    private static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { app in
+            app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        }
     }
-    static let cardColor = NSColor(name: nil) { app in
-        app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor.white.withAlphaComponent(0.06)
-            : NSColor(srgbRed: 0.962, green: 0.962, blue: 0.968, alpha: 1)
+
+    static let bgColor = dynamic(
+        light: .white,
+        dark: NSColor(srgbRed: 0.110, green: 0.110, blue: 0.118, alpha: 1)
+    )
+    static let cardColor = dynamic(
+        light: NSColor(srgbRed: 0.961, green: 0.961, blue: 0.969, alpha: 1),
+        dark: NSColor(srgbRed: 0.160, green: 0.160, blue: 0.172, alpha: 1)
+    )
+    static let cardBorderColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.05),
+        dark: NSColor.white.withAlphaComponent(0.08)
+    )
+    static let stageBgColor = dynamic(
+        light: NSColor(srgbRed: 0.933, green: 0.933, blue: 0.922, alpha: 1),
+        dark: NSColor(srgbRed: 0.145, green: 0.145, blue: 0.141, alpha: 1)
+    )
+    static let hairlineColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.08),
+        dark: NSColor.white.withAlphaComponent(0.10)
+    )
+    static let shortcutBgColor = dynamic(
+        light: .white,
+        dark: NSColor.white.withAlphaComponent(0.08)
+    )
+    static let shortcutBorderColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.16),
+        dark: NSColor.white.withAlphaComponent(0.22)
+    )
+    static let tabSelectedBgColor = dynamic(
+        light: NSColor(srgbRed: 0.941, green: 0.945, blue: 0.957, alpha: 1),
+        dark: NSColor.white.withAlphaComponent(0.12)
+    )
+    static let pillNormalBgColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.05),
+        dark: NSColor.white.withAlphaComponent(0.09)
+    )
+    static let coatNormalBorderColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.09),
+        dark: NSColor.white.withAlphaComponent(0.12)
+    )
+    static let themeTrackBgColor = dynamic(
+        light: NSColor(srgbRed: 0.910, green: 0.914, blue: 0.925, alpha: 1),
+        dark: NSColor(srgbRed: 0.095, green: 0.095, blue: 0.105, alpha: 1)
+    )
+    static let themeTrackBorderColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.08),
+        dark: NSColor.white.withAlphaComponent(0.14)
+    )
+    static let themeKnobBgColor = dynamic(
+        light: .white,
+        dark: NSColor(srgbRed: 0.195, green: 0.200, blue: 0.220, alpha: 1)
+    )
+    static let themeKnobBorderColor = dynamic(
+        light: NSColor.black.withAlphaComponent(0.10),
+        dark: NSColor.white.withAlphaComponent(0.22)
+    )
+    static let themeActiveIconColor = dynamic(
+        light: NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1),
+        dark: NSColor(srgbRed: 0.96, green: 0.96, blue: 0.98, alpha: 1)
+    )
+}
+
+/// 跟随窗口有效外观实时重绘 `CALayer` 的动态背景视图（彻底消除静态 CGColor 阴阳配色）
+final class DynamicSurfaceView: NSView {
+    var fillColor: NSColor? { didSet { needsDisplay = true } }
+    var borderColor: NSColor? { didSet { needsDisplay = true } }
+    var cornerRadius: CGFloat = 0 { didSet { layer?.cornerRadius = cornerRadius } }
+    var borderWidth: CGFloat = 0 { didSet { layer?.borderWidth = borderWidth } }
+    var clipsContent: Bool = false { didSet { layer?.masksToBounds = clipsContent } }
+    var onAppearanceChange: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
     }
-    static let stageBgColor = NSColor(name: nil) { app in
-        app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.155, green: 0.155, blue: 0.148, alpha: 1)
-            : NSColor(srgbRed: 0.935, green: 0.935, blue: 0.924, alpha: 1)
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.cornerRadius = cornerRadius
+        layer.borderWidth = borderWidth
+        layer.masksToBounds = clipsContent
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer.backgroundColor = fillColor?.cgColor
+            layer.borderColor = borderColor?.cgColor
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        onAppearanceChange?()
+    }
+}
+
+/// 三态胶囊主题切换器（跟随系统 / 浅色 / 暗黑）
+final class ThemeSegmentedControl: NSView {
+    private(set) var selectedTheme: AppTheme
+    var onChange: ((AppTheme) -> Void)?
+
+    private let knobLayer = CALayer()
+    private var buttons: [NSButton] = []
+    private let options: [(theme: AppTheme, symbol: String, tip: String)] = [
+        (.system, "display", "跟随系统"),
+        (.light,  "sun.max", "浅色模式"),
+        (.dark,   "moon",    "暗黑模式"),
+    ]
+
+    init(initial: AppTheme) {
+        self.selectedTheme = initial
+        super.init(frame: NSRect(x: 0, y: 0, width: 108, height: 32))
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        knobLayer.cornerRadius = 13
+        knobLayer.borderWidth = 1
+        knobLayer.actions = ["bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "borderColor": NSNull()]
+        layer?.addSublayer(knobLayer)
+
+        for (idx, opt) in options.enumerated() {
+            let btn = NSButton(frame: .zero)
+            btn.isBordered = false
+            btn.bezelStyle = .inline
+            btn.title = ""
+            btn.tag = idx
+            btn.toolTip = opt.tip
+            btn.target = self
+            btn.action = #selector(onSegmentClicked(_:))
+            btn.image = NSImage(systemSymbolName: opt.symbol, accessibilityDescription: opt.tip)?
+                .withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium))
+            btn.imagePosition = .imageOnly
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(btn)
+            buttons.append(btn)
+        }
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 108),
+            heightAnchor.constraint(equalToConstant: 32),
+        ])
+        for (idx, btn) in buttons.enumerated() {
+            NSLayoutConstraint.activate([
+                btn.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+                btn.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+                btn.widthAnchor.constraint(equalToConstant: 34),
+                btn.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3 + CGFloat(idx) * 34),
+            ])
+        }
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        refreshAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        updateKnobFrame()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    func setSelectedTheme(_ theme: AppTheme) {
+        selectedTheme = theme
+        updateKnobFrame()
+        refreshAppearance()
+    }
+
+    private func updateKnobFrame() {
+        let idx = options.firstIndex(where: { $0.theme == selectedTheme }) ?? 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        knobLayer.frame = CGRect(x: 3 + CGFloat(idx) * 34, y: 3, width: 34, height: 26)
+        CATransaction.commit()
+    }
+
+    func refreshAppearance() {
+        guard let layer else { return }
+        layer.cornerRadius = 16
+        layer.borderWidth = 1
+        updateKnobFrame()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer.backgroundColor = SettingsTheme.themeTrackBgColor.cgColor
+            layer.borderColor = SettingsTheme.themeTrackBorderColor.cgColor
+            knobLayer.backgroundColor = SettingsTheme.themeKnobBgColor.cgColor
+            knobLayer.borderColor = SettingsTheme.themeKnobBorderColor.cgColor
+            for (idx, btn) in buttons.enumerated() {
+                let active = (options[idx].theme == selectedTheme)
+                btn.contentTintColor = active ? SettingsTheme.themeActiveIconColor : .secondaryLabelColor
+            }
+        }
+    }
+
+    @objc private func onSegmentClicked(_ sender: NSButton) {
+        guard options.indices.contains(sender.tag) else { return }
+        let next = options[sender.tag].theme
+        selectedTheme = next
+        updateKnobFrame()
+        refreshAppearance()
+        onChange?(next)
     }
 }
 
@@ -116,6 +329,11 @@ final class CoatChoiceCard: NSView {
         onSelect?(coat)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        setSelected(isSelected)
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         setSelected(isSelected)
@@ -124,14 +342,16 @@ final class CoatChoiceCard: NSView {
     func setSelected(_ selected: Bool) {
         isSelected = selected
         checkView.isHidden = !selected
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer?.borderWidth = selected ? 2.0 : 1.0
-        if selected {
-            layer?.borderColor = NSColor.controlAccentColor.cgColor
-            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.16 : 0.08).cgColor
-        } else {
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
-            layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.06) : NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1)).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.borderWidth = selected ? 2.0 : 1.0
+            if selected {
+                layer?.borderColor = NSColor.controlAccentColor.cgColor
+                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.18 : 0.08).cgColor
+            } else {
+                layer?.borderColor = SettingsTheme.coatNormalBorderColor.cgColor
+                layer?.backgroundColor = SettingsTheme.cardColor.cgColor
+            }
         }
     }
 }
@@ -178,6 +398,11 @@ final class HeaderTabButton: NSView {
         onClick?(tabIndex)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        setSelected(selected)
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         setSelected(selected)
@@ -185,15 +410,16 @@ final class HeaderTabButton: NSView {
 
     func setSelected(_ active: Bool) {
         selected = active
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if active {
-            layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.11) : NSColor(srgbRed: 0.945, green: 0.948, blue: 0.956, alpha: 1)).cgColor
-            iconView.contentTintColor = .systemBlue
-            label.textColor = .systemBlue
-        } else {
-            layer?.backgroundColor = NSColor.clear.cgColor
-            iconView.contentTintColor = .secondaryLabelColor
-            label.textColor = .secondaryLabelColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if active {
+                layer?.backgroundColor = SettingsTheme.tabSelectedBgColor.cgColor
+                iconView.contentTintColor = .systemBlue
+                label.textColor = .systemBlue
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+                iconView.contentTintColor = .secondaryLabelColor
+                label.textColor = .secondaryLabelColor
+            }
         }
     }
 }
@@ -232,11 +458,13 @@ enum SettingsUI {
     }
 
     static func makeCard(rows: [NSView]) -> NSView {
-        let card = NSView()
+        let card = DynamicSurfaceView()
         card.translatesAutoresizingMaskIntoConstraints = false
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 12
-        card.layer?.backgroundColor = SettingsTheme.cardColor.cgColor
+        card.fillColor = SettingsTheme.cardColor
+        card.borderColor = SettingsTheme.cardBorderColor
+        card.borderWidth = 0.75
+        card.cornerRadius = 12
+        card.clipsContent = true
 
         let inner = NSStackView()
         inner.orientation = .vertical
@@ -321,14 +549,14 @@ enum SettingsUI {
     }
 
     static func makeShortcutBadge(_ text: String) -> NSView {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 7
-        box.layer?.borderWidth = 1
-        box.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-        box.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        let box = DynamicSurfaceView()
+        box.fillColor = SettingsTheme.shortcutBgColor
+        box.borderColor = SettingsTheme.shortcutBorderColor
+        box.borderWidth = 1
+        box.cornerRadius = 7
         let l = NSTextField(labelWithString: text)
         l.font = .monospacedSystemFont(ofSize: 12.5, weight: .medium)
+        l.textColor = .labelColor
         l.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(l)
         NSLayoutConstraint.activate([
@@ -341,10 +569,9 @@ enum SettingsUI {
     }
 
     static func makeHairline() -> NSView {
-        let v = NSView()
+        let v = DynamicSurfaceView()
         v.translatesAutoresizingMaskIntoConstraints = false
-        v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.28).cgColor
+        v.fillColor = SettingsTheme.hairlineColor
         return v
     }
 

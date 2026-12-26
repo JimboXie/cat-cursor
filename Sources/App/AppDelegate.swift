@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         installSignalHandlers()
+        NSApp.appearance = preferences.theme.nsAppearance
         setupStatusItem()
         registerHotKey()
         if preferences.enabled {
@@ -163,6 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         sc.onPauseFullscreenChanged = { [weak self] in
             self?.coordinator.refreshFullscreenPause()
+        }
+        sc.onThemeChanged = { theme in
+            NSApp.appearance = theme.nsAppearance
         }
         settingsController = sc
         NSApp.activate(ignoringOtherApps: true)

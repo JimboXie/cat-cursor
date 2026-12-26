@@ -1,5 +1,29 @@
+import AppKit
 import Foundation
 import os
+
+/// 应用界面主题模式（跟随系统 / 浅色 / 暗黑）
+enum AppTheme: String, CaseIterable {
+    case system
+    case light
+    case dark
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light:  return NSAppearance(named: .aqua)
+        case .dark:   return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light:  return "浅色模式"
+        case .dark:   return "暗黑模式"
+        }
+    }
+}
 
 /// 跨线程只读音频偏好快照（值类型，避免后台线程与主线程竞争）
 struct AudioSettingsSnapshot: Equatable {
@@ -23,6 +47,7 @@ final class Preferences {
         static let volume = "catcursor.volume"
         static let scale = "catcursor.scale"
         static let pauseInFullscreen = "catcursor.pauseInFullscreen"
+        static let theme = "catcursor.theme"
     }
 
     private var _enabled: Bool
@@ -33,6 +58,7 @@ final class Preferences {
     private var _volume: Float
     private var _scale: Float
     private var _pauseInFullscreen: Bool
+    private var _theme: AppTheme
 
     var enabled: Bool {
         get {
@@ -152,6 +178,21 @@ final class Preferences {
         }
     }
 
+    /// 应用界面主题模式（默认跟随系统）
+    var theme: AppTheme {
+        get {
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+            return _theme
+        }
+        set {
+            os_unfair_lock_lock(&lock)
+            _theme = newValue
+            os_unfair_lock_unlock(&lock)
+            defaults.set(newValue.rawValue, forKey: Key.theme)
+        }
+    }
+
     /// 原子读取音频开关与音量快照
     var audioSnapshot: AudioSettingsSnapshot {
         os_unfair_lock_lock(&lock)
@@ -173,5 +214,10 @@ final class Preferences {
         _volume = CatMath.clamp(defaults.object(forKey: Key.volume) as? Float ?? 0.8, 0.0, 1.0)
         _scale = CatMath.clamp(defaults.object(forKey: Key.scale) as? Float ?? 1.16, 0.5, 1.5)
         _pauseInFullscreen = defaults.object(forKey: Key.pauseInFullscreen) as? Bool ?? false
+        if let rawTheme = defaults.string(forKey: Key.theme), let t = AppTheme(rawValue: rawTheme) {
+            _theme = t
+        } else {
+            _theme = .system
+        }
     }
 }

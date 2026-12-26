@@ -963,6 +963,44 @@ enum DiagnosticsRunner {
         }
         check(zeroDriftOk && stripeRotOk && stripePeak >= 400 && nonEmptyClips >= 14, "睡眠静止零浮点漂移收敛且复数旋转条纹全 16 动作有效 (zeroDrift=\(zeroDriftOk), stripePeak=\(stripePeak), nonEmpty=\(nonEmptyClips)/16)")
 
+        // 39. AppTheme 偏好持久化 + DynamicSurfaceView 深浅色动态外观切换亮度与分层校验
+        let themeSuite = "local.catcursor.themetest"
+        let themeDefaults = UserDefaults(suiteName: themeSuite)!
+        themeDefaults.removePersistentDomain(forName: themeSuite)
+        let themePrefs = Preferences(defaults: themeDefaults)
+        let defaultThemeOk = (themePrefs.theme == .system && themePrefs.theme.nsAppearance == nil)
+        themePrefs.theme = .dark
+        let darkPersistOk = (Preferences(defaults: themeDefaults).theme == .dark)
+        themePrefs.theme = .light
+        let lightPersistOk = (Preferences(defaults: themeDefaults).theme == .light)
+
+        func srgbLuminance(_ cg: CGColor?) -> Double {
+            guard let cg, let c = NSColor(cgColor: cg)?.usingColorSpace(.sRGB) else { return -1 }
+            return 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
+        }
+        var themeSwitchOk = false
+        var lightBgL: Double = -1, darkBgL: Double = -1, darkCardL: Double = -1
+        autoreleasepool {
+            let sc = SettingsWindowController(preferences: themePrefs, soundEngine: SoundEngine.shared, renderer: CatRenderer.shared)
+            sc.applyTheme(.light)
+            let lightMatch = (sc.window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua)
+            lightBgL = srgbLuminance(sc.rootBackgroundColorForTest)
+
+            sc.applyTheme(.dark)
+            let darkMatch = (sc.window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+            darkBgL = srgbLuminance(sc.rootBackgroundColorForTest)
+            sc.window?.effectiveAppearance.performAsCurrentDrawingAppearance {
+                darkCardL = srgbLuminance(SettingsTheme.cardColor.cgColor)
+            }
+            themeSwitchOk = lightMatch && darkMatch && lightBgL > 0.90 && darkBgL >= 0.0 && darkBgL < 0.20 && darkCardL > darkBgL
+            sc.close()
+        }
+        themeDefaults.removePersistentDomain(forName: themeSuite)
+        check(
+            defaultThemeOk && darkPersistOk && lightPersistOk && themeSwitchOk,
+            String(format: "AppTheme 持久化与深浅色动态重绘校验通过 (lightBg=%.2f, darkBg=%.2f, darkCard=%.2f)", lightBgL, darkBgL, darkCardL)
+        )
+
         SoundEngine.shared.stopAll()
         return failed ? 1 : 0
     }
