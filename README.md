@@ -3,7 +3,7 @@
 **Cat Cursor** 是一款基于 **Swift 5 + 纯 AppKit + Metal GPU SDF + AVAudioEngine** 构建的 macOS 原生桌面伴随应用。它在你的鼠标指针旁饲养一只实时 3D 骨骼解算、带纯白贴纸描边与柔和地面投影的桌面猫咪，能够随你的点击、移动、摇晃、滚轮、拖拽、打字与系统音量变化做出自然生动的反馈，同时保持极低的 CPU、GPU 与内存占用。
 
 - **平台支持**：macOS 14.0+（Apple Silicon `arm64` / Intel `x86_64` Universal Binary）
-- **版本**：`0.1.2`
+- **版本**：`0.1.3`
 - **零重型框架**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit 或 Electron
 - **零权限与纯离线**：无需辅助功能或输入监控权限，完全本地运行，零网络请求
 
@@ -123,13 +123,13 @@
 
 | 指标 | 实测值 | 机制说明 |
 | :--- | :--- | :--- |
-| 应用二进制体积 | **`2.3 MB`**（Universal `arm64 + x86_64`） | 离线预编译 `default.metallib` 仅 `62 KB`；纯 Swift + AppKit，零重型框架 |
-| 常驻物理内存（Footprint） | 运行态稳态 **`31 MB`**（`IOAccelerator 3.7 MB`、`IOSurface 2.3 MB`）；暂停态 **`16 MB`** | 暂停态零触碰 Metal 栈，`IOSurface` 与图形显存池完全归零；双态双次 `leaks` 均为 **`0 bytes`** |
-| 桌面静置 / 深睡 CPU | 深睡 `5Hz` 稳态 **`0.4%`**（`POWER 0.4`）；暂停态 **`0.0%`** | `3s sample` 中 `PointerOverlay` 与 `InputMonitor` 均 **`0 / 2279` 样本**，活跃期关闭全局 `.mouseMoved` 监听 |
+| 应用二进制体积 | **`2.4 MB`**（Universal `arm64 + x86_64`） | 离线预编译 `default.metallib` 仅 `62 KB`；纯 Swift + AppKit，零重型框架 |
+| 常驻物理内存（Footprint） | 运行态稳态 **`30.8~32 MB`**（`IOAccelerator 3.7 MB`、`IOSurface 800 KB`）；暂停态 **`16.5 MB`** | 暂停态零触碰 Metal 栈，`IOSurface` 归零；双态 `leaks` 均为 **`0 bytes`** |
+| 桌面静置 / 深睡 CPU | 深睡 `5Hz` 稳态 **`0.4%`**（`POWER 0.4`）；暂停态 **`0.0%`** | 静止超 `2.5s` 后台 `pollTimer` 自动 `0Hz` 挂起，`PointerOverlay` 与 `InputMonitor` 均零空转，活跃期关闭全局 `.mouseMoved` 监听 |
 | GPU Compute 管线 | **`3 Pass`** | `160×160` 预处理支撑表 + 距离场 + `16×16` 线程组融合平滑卷积（紧致 AABB Quad） |
 | 睡眠 / 锁屏 / 全屏能耗 | **`5 Hz / 0 Hz`** | 深度睡眠降至 `5Hz`（带 `0.3s` 降档滞回）；锁屏与全屏应用彻底停帧并摘除监听；`allowsNextDrawableTimeout = true` 防主线程无限等待 |
 | 音频内存与后台唤醒 | 空闲 **`0 Hz` 零唤醒 + `25s` teardown** | `22.05kHz` 单声道直连 `mainMixerNode` 懒加载；按需 `fadeTimer` 淡变完即挂起，`DispatchWorkItem` 三段式 `1.5s` `pause()` / `10s` `stop()` / `25s` 彻底释放引擎 |
-| 自动化回归测试 | **`67 / 67 PASS`** | 覆盖 16 动作、14 音频、并发锁/共享缓冲压测、1x 像素哈希光标签名、菜单栏归属全屏判定、打字归零停呼噜、失败音量恢复与毛线球多屏拓扑 |
+| 自动化回归测试 | **`76 / 76 PASS`** | 覆盖 16 动作、14 音频、并发锁/共享缓冲压测、1x 像素哈希光标签名、多语言全屏白名单、后台 0Hz 挂起、毛线球 60Hz 节流与多屏拓扑、滑块去重、多类型偏好与预览首帧零甩头 |
 
 > 注：打开设置面板后，macOS 27 系统 AppKit 控件框架会动态加载界面渲染组件缓存；关闭设置面板会立即停帧并释放预览显存与顶点缓冲。
 
@@ -162,7 +162,7 @@ SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE="my-profile" ./buil
 ### 自动化测试与离线导出
 
 ```zsh
-# 运行全部 67 项核心逻辑、并发安全、能耗与物理回归测试
+# 运行全部 76 项核心逻辑、并发安全、能耗与物理回归测试
 "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
 
 # 导出 8 方向双猫轮廓与条纹视觉验收图（1920×480）
@@ -193,43 +193,42 @@ cat-cursor/
 │   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与防双开
 │   │   ├── CatAvatarRenderer.swift         # 无状态离屏头像渲染辅助
 │   │   ├── Preferences.swift               # OSAllocatedUnfairLock 偏好存储与防抖落盘接口
-│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 67 项自动化回归测试
+│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 76 项自动化回归测试
 │   │   └── Settings/
 │   │       ├── SettingsWindowController.swift      # 4 Tab 卡片式设置面板、按 Tab 懒加载与试听令牌
 │   │       ├── SettingsWindowController+Tabs.swift # 各标签页视图构造扩展
 │   │       ├── CatPreviewView.swift                # 独立 1 槽 Metal 预览画布与 30s 动作轮播器
 │   │       └── SettingsUIKit.swift                 # 动态深浅色主题色表、滚轮滑块与卡片控件工厂
 │   ├── Audio/
-│   │   ├── SoundEngine.swift               # 22.05kHz 单声道懒加载引擎与三段式休眠/teardown
-│   │   └── SystemVolumeWatcher.swift       # CoreAudio C 函数指针监听器（异步启停零泄漏）
+│   │   └── SoundEngine.swift               # 22.05kHz 单声道懒加载引擎与三段式休眠/teardown
 │   ├── Common/
 │   │   ├── MathTypes.swift                 # 向量/投影数学工具与 Swift/Metal 对齐结构体
-│   │   └── SharedTypes.swift               # 层级常量、音频快照、特效结构、单位圆 LUT 与弱代理
+│   │   └── SharedTypes.swift               # CoatId、层级常量、音频快照、特效结构、单位圆 LUT 与弱代理
 │   ├── Overlay/
-│   │   ├── OverlayWindowLevel.swift        # 层级模块占位说明（常量见 Common/SharedTypes.swift）
 │   │   ├── OverlayPanelBase.swift          # 无边框穿透透明浮窗基类
 │   │   ├── CatPanel.swift                  # 紧致透明金属画布浮窗
-│   │   ├── YarnPanel.swift                 # 按需创建的毛线球浮窗与深度排序
+│   │   ├── YarnPanel.swift                 # 按需创建的毛线球浮窗、60Hz 节流与深度排序
 │   │   ├── ScreenPanelManager.swift        # 多屏元数据缓存与按需懒建/10s 闲置销毁
-│   │   ├── WindowStateProbe.swift          # 零桥接 WindowServer 探针（Int32 层级与刘海屏兼容）
 │   │   ├── PointerOverlay.swift            # 原生光标智能隐藏退避与语义光标回显窗
 │   │   └── OverlayCoordinator.swift        # 多屏调度、±14pt 死区、0.3s 滞回与 5Hz 深睡
 │   ├── Physics/
 │   │   ├── Follower.swift                  # 16 动作状态机、摇晃识别、拍爪叠加层与渐进加速追回
 │   │   ├── ShakeDetector.swift             # 轻/重往复摇晃折返识别器
-│   │   ├── InputMonitor.swift              # 零权限按需输入监听与全屏暂停摘除
+│   │   ├── InputMonitor.swift              # 零权限按需输入监听、静止 0Hz 挂起与全屏暂停摘除
+│   │   ├── SystemVolumeWatcher.swift       # CoreAudio C 函数指针监听器（异步启停零泄漏）
+│   │   ├── WindowStateProbe.swift          # 零桥接 WindowServer 探针（多语言白名单与刘海屏兼容）
 │   │   └── YarnPhysics.swift               # 毛线球重力、弹性碰撞与 15 节拖尾物理
 │   ├── Renderer/
 │   │   ├── MetalContext.swift              # Metal 设备与 Compute/Render 管线加载
-│   │   ├── CatRenderer.swift               # 实例化双缓冲渲染器、.empty 退页与静态离屏导出
-│   │   └── VectorFXBuilder.swift           # 星星、Z z、爱心、呼噜波纹、拍击线与 MEOW! 气泡构建
+│   │   └── CatRenderer.swift               # 实例化双缓冲渲染器、.empty 退页与静态离屏导出
 │   └── Rig/
 │       ├── SpeciesConfig.swift             # 黑猫 / 橘猫配色与骨骼维度配置
 │       ├── Pose.swift                      # 骨骼姿态数据结构与插值
 │       ├── Clips.swift                     # 16 个动作关键帧（扁平连续存储）与精确 legCycle
 │       ├── SkeletonSolver.swift            # 3D 骨骼 IK、尾巴递推、椭球投影与特征值阴影
 │       ├── SkeletonSolver+Stripes.swift    # 橘猫虎斑条纹丝带
-│       └── SkeletonSolver+Face.swift       # 颅骨投影五官、加载圈与矢量三角化
+│       ├── SkeletonSolver+Face.swift       # 颅骨投影五官、加载圈与矢量三角化
+│       └── VectorFXBuilder.swift           # 星星、Z z、爱心、呼噜波纹、拍击线与 MEOW! 气泡构建
 └── docs/
     ├── ARCHITECTURE.md                     # 架构设计文档
     ├── ASSET_SPEC.md                       # 视觉与音频规格文档
