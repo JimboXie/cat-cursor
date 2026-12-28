@@ -48,6 +48,7 @@ protocol OverlayPreferencesProviding: AnyObject {
     var coat: CoatId { get }
     var hideNativeCursor: Bool { get }
     var hideTyping: Bool { get }
+    var shrinkOnMenu: Bool { get }
     var scale: Float { get }
     var pauseInFullscreen: Bool { get }
 }

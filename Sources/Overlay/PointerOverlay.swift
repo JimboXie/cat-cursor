@@ -109,8 +109,8 @@ enum SystemPointer {
     #endif
 }
 
-/// 按需懒创建/销毁的 96×96 pt 光标点与语义光标回显窗
-/// - ±20pt 滞回死区：死区内仅平移 CALayer（零 WindowServer setFrameOrigin IPC）
+/// 单屏零内容透明宿主窗（level = 2002，零整屏 backing store）+ 内部紧致光标点/语义光标子层
+/// - 日常移动仅更新 `dotLayer.position` / `glyphLayer.frame`（0 次 `setFrameOrigin` IPC），支持延迟提交与 `CatPanel` 同帧原子呈递
 /// - 三级节流 + 语义光标 CGImage 缓存（上限 24）+ `shadowPath` 预计算
 /// - 先定位与设透明度再 `orderFrontRegardless()` 消除 1 帧左下角闪现
 final class PointerOverlay {
@@ -121,7 +121,6 @@ final class PointerOverlay {
     }
 
     static let panelSide: CGFloat = 96.0
-    static let originDeadzone: CGFloat = 20.0
     private static let maxCachedGlyphs = 24
     private static let scale1xHints: [NSImageRep.HintKey: Any] = [
         .ctm: NSAffineTransform(transform: AffineTransform(scale: 1.0))
@@ -145,34 +144,77 @@ final class PointerOverlay {
     private var pollAccum: Double = 0
     private var shown = false
     private var wasTypingHidden = false
-    private var currentPanelOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private struct PendingCursorVisual {
+        let isArrow: Bool
+        let glyph: CachedCursorGlyph?
+        let scale: CGFloat
+    }
+
+    private var currentHostFrame: CGRect = .zero
+    private var pendingHostFrame: CGRect?
+    private var pendingCursorVisual: PendingCursorVisual?
+    private var hostFrameSetCount = 0
+    private var pendingLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var lastAppliedLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var pendingAlpha: CGFloat = 1.0
+    private var pendingOrderFront = false
+    private var hasPendingLayoutCommit = false
     private var lastPointerPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
-    private var lastLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var lastAlpha: CGFloat = -1
     private var activeGlyphSize: CGSize = .zero
     private var activeGlyphHotSpot: CGPoint = .zero
 
-    var windowOriginForTest: CGPoint { currentPanelOrigin }
+    var hostFrameForTest: CGRect { panel?.frame ?? .zero }
+    var dotPositionForTest: CGPoint { dotLayer?.position ?? CGPoint(x: CGFloat.nan, y: CGFloat.nan) }
+    var hostFrameSetCountForTest: Int { hostFrameSetCount }
+    var hasPendingCommitForTest: Bool { hasPendingLayoutCommit }
+    var hasPendingHostFrameForTest: Bool { pendingHostFrame != nil }
 
     init() {
         arrowSignature = Self.computeSignature(of: NSCursor.arrow)
     }
 
-    private func ensurePanel() -> (OverlayPanelBase, CALayer, CALayer) {
+    private func ensurePanel(hostFrame: CGRect?) -> (OverlayPanelBase, CALayer, CALayer) {
+        let targetFrame: CGRect
+        if let hf = hostFrame, hf.width > 0, hf.height > 0 {
+            targetFrame = hf
+        } else {
+            targetFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: Self.panelSide, height: Self.panelSide)
+        }
+
         if let p = panel, let d = dotLayer, let g = glyphLayer {
+            if targetFrame != currentHostFrame {
+                currentHostFrame = targetFrame
+                // 切屏宿主窗 setFrame 推迟至 commitPendingLayerLayout() 事务中与新局部坐标原子落地
+                pendingHostFrame = (targetFrame != p.frame) ? targetFrame : nil
+                lastAppliedLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+            }
             return (p, d, g)
         }
-        let size = CGSize(width: Self.panelSide, height: Self.panelSide)
-        let p = OverlayPanelBase(size: size, level: OverlayWindowLevel.pointerLevel, ignoresMouseEvents: true)
+        let p = OverlayPanelBase(size: targetFrame.size, level: OverlayWindowLevel.pointerLevel, ignoresMouseEvents: true)
+        p.setFrame(targetFrame, display: false)
+        currentHostFrame = targetFrame
+        pendingHostFrame = nil
+        pendingCursorVisual = nil
+        hostFrameSetCount += 1
 
-        let view = NSView(frame: CGRect(origin: .zero, size: size))
+        // 零内容透明容器视图：不重写 makeBackingLayer()、不设置 contents，避免分配整屏 backing store
+        let view = NSView(frame: CGRect(origin: .zero, size: targetFrame.size))
         view.wantsLayer = true
+        view.layer?.isOpaque = false
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.layer?.actions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "contents": NSNull(),
+            "sublayers": NSNull(),
+        ]
         p.contentView = view
 
         let d = CALayer()
         d.bounds = CGRect(x: 0, y: 0, width: 9, height: 9)
         d.cornerRadius = 4.5
-        d.position = CGPoint(x: 48, y: 48)
+        d.position = CGPoint(x: -100, y: -100)
         d.borderWidth = 1.5
         d.borderColor = NSColor.white.cgColor
         d.backgroundColor = NSColor(white: 0.25, alpha: 0.95).cgColor
@@ -183,7 +225,13 @@ final class PointerOverlay {
         d.actions = ["hidden": NSNull(), "bounds": NSNull(), "position": NSNull()]
 
         let g = CALayer()
-        g.actions = ["hidden": NSNull(), "contents": NSNull(), "frame": NSNull()]
+        g.actions = [
+            "hidden": NSNull(),
+            "contents": NSNull(),
+            "frame": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+        ]
         g.isHidden = true
 
         view.layer?.addSublayer(d)
@@ -195,9 +243,81 @@ final class PointerOverlay {
         lastSignature = ""
         lastScale = 0
         lastCursorSeed = Int32.min
-        currentPanelOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        pendingLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        lastAppliedLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        pendingAlpha = 1.0
+        pendingOrderFront = false
+        hasPendingLayoutCommit = false
         lastAlpha = -1
         return (p, d, g)
+    }
+
+    private func computeLocalPosition(pointer: CGPoint, screenScale: CGFloat) -> CGPoint {
+        let bs = max(1.0, screenScale)
+        let ax = (pointer.x * bs).rounded() / bs
+        let ay = (pointer.y * bs).rounded() / bs
+        return CGPoint(x: ax - currentHostFrame.minX, y: ay - currentHostFrame.minY)
+    }
+
+    /// 必须在禁用隐式动画的 `CATransaction` 内调用（供 `OverlayCoordinator` 与 `CatPanel` 同帧原子提交）
+    func commitPendingLayerLayout() {
+        guard hasPendingLayoutCommit else { return }
+        hasPendingLayoutCommit = false
+        guard let p = panel, let d = dotLayer, let g = glyphLayer else { return }
+        if let hf = pendingHostFrame {
+            pendingHostFrame = nil
+            hostFrameSetCount += 1
+            p.setFrame(hf, display: false)
+            p.contentView?.frame = CGRect(origin: .zero, size: hf.size)
+            lastAppliedLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        }
+        if let vis = pendingCursorVisual {
+            pendingCursorVisual = nil
+            if vis.isArrow {
+                g.contents = nil
+                g.isHidden = true
+                d.isHidden = false
+                activeGlyphSize = .zero
+                activeGlyphHotSpot = .zero
+            } else if let entry = vis.glyph {
+                activeGlyphSize = entry.size
+                activeGlyphHotSpot = entry.hotSpot
+                g.contents = entry.image
+                g.contentsScale = vis.scale
+                g.isHidden = false
+                d.isHidden = true
+            }
+            lastAppliedLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        }
+        if !pendingLocalPos.x.isNaN && pendingLocalPos != lastAppliedLocalPos {
+            lastAppliedLocalPos = pendingLocalPos
+            d.position = pendingLocalPos
+            if !g.isHidden && activeGlyphSize != .zero {
+                g.frame = CGRect(
+                    x: pendingLocalPos.x - activeGlyphHotSpot.x,
+                    y: pendingLocalPos.y - (activeGlyphSize.height - activeGlyphHotSpot.y),
+                    width: activeGlyphSize.width,
+                    height: activeGlyphSize.height
+                )
+            }
+        }
+        if pendingAlpha != lastAlpha {
+            lastAlpha = pendingAlpha
+            p.alphaValue = pendingAlpha
+        }
+        if pendingOrderFront && !shown {
+            p.orderFrontRegardless()
+            shown = true
+            pendingOrderFront = false
+        }
+    }
+
+    func commitPendingLayerLayoutIfNeeded() {
+        guard hasPendingLayoutCommit else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        commitPendingLayerLayout()
+        CATransaction.commit()
     }
 
     /// 尺寸 + 热点 + 图像抽样 FNV-1a 64-bit 哈希，消除多款同尺寸系统光标签名碰撞
@@ -248,91 +368,46 @@ final class PointerOverlay {
         return urgentCheck || (now - lastSeedPollTime) >= 0.065
     }
 
-    func update(dt: Double, pointer: CGPoint, screenScale: CGFloat, hideRequested: Bool, typingHidden: Bool, pointerSpeedPtPerSec: Float = 0) {
+    func update(
+        dt: Double,
+        pointer: CGPoint,
+        screenFrame: CGRect? = nil,
+        screenScale: CGFloat,
+        hideRequested: Bool,
+        typingHidden: Bool,
+        pointerSpeedPtPerSec: Float = 0,
+        deferLayerCommit: Bool = false
+    ) {
         let shouldHide = hideRequested && SystemPointer.isAvailable
         guard shouldHide else {
             restore()
             return
         }
 
-        let (p, dot, glyph) = ensurePanel()
+        _ = ensurePanel(hostFrame: screenFrame)
         let now = CACurrentMediaTime()
 
         // 从打字隐藏恢复时立即补检系统光标与刷新语义光标
         let recoveredFromTyping = wasTypingHidden && !typingHidden
         wasTypingHidden = typingHidden
 
-        let targetAlpha: CGFloat = typingHidden ? 0.0 : 1.0
+        let localPos = computeLocalPosition(pointer: pointer, screenScale: screenScale)
         if typingHidden {
             SystemPointer.hide(forceCheck: false)
-            if targetAlpha != lastAlpha {
-                lastAlpha = targetAlpha
-                p.alphaValue = targetAlpha
-            }
-            if !shown {
-                // 先定位再 orderFrontRegardless()，防止左下角闪现 1 帧
-                let bs = max(1.0, screenScale)
-                let ox = ((pointer.x - 48) * bs).rounded() / bs
-                let oy = ((pointer.y - 48) * bs).rounded() / bs
-                currentPanelOrigin = CGPoint(x: ox, y: oy)
-                p.setFrameOrigin(currentPanelOrigin)
-                p.orderFrontRegardless()
-                shown = true
-            }
+            pendingLocalPos = localPos
+            pendingAlpha = 0.0
+            if !shown { pendingOrderFront = true }
+            hasPendingLayoutCommit = true
+            if !deferLayerCommit { commitPendingLayerLayoutIfNeeded() }
             return
         }
 
         SystemPointer.hide(forceCheck: recoveredFromTyping || !shown)
 
-        // ±20pt 窗口滞回死区 + 语义光标边界防裁切：仅越界时移动窗口
-        let bs = max(1.0, screenScale)
-        let idealOrigin = CGPoint(x: ((pointer.x - 48) * bs).rounded() / bs, y: ((pointer.y - 48) * bs).rounded() / bs)
-        var needMovePanel = !shown
-            || currentPanelOrigin.x.isNaN
-            || abs(pointer.x - (currentPanelOrigin.x + 48)) > Self.originDeadzone
-            || abs(pointer.y - (currentPanelOrigin.y + 48)) > Self.originDeadzone
-        if !needMovePanel && !glyph.isHidden && activeGlyphSize.width > 0 {
-            let tlx = pointer.x - currentPanelOrigin.x
-            let tly = pointer.y - currentPanelOrigin.y
-            let minX = tlx - activeGlyphHotSpot.x
-            let minY = tly - (activeGlyphSize.height - activeGlyphHotSpot.y)
-            let maxX = minX + activeGlyphSize.width
-            let maxY = minY + activeGlyphSize.height
-            if minX < 2.0 || minY < 2.0 || maxX > Self.panelSide - 2.0 || maxY > Self.panelSide - 2.0 {
-                needMovePanel = true
-            }
-        }
-        if needMovePanel {
-            currentPanelOrigin = idealOrigin
-            p.setFrameOrigin(currentPanelOrigin)
-        }
-
-        let localX = ((pointer.x - currentPanelOrigin.x) * bs).rounded() / bs
-        let localY = ((pointer.y - currentPanelOrigin.y) * bs).rounded() / bs
-        if lastLocalPos.x.isNaN || abs(localX - lastLocalPos.x) > 0.01 || abs(localY - lastLocalPos.y) > 0.01 {
-            lastLocalPos = CGPoint(x: localX, y: localY)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            dot.position = lastLocalPos
-            if !glyph.isHidden && activeGlyphSize.width > 0 {
-                glyph.frame = CGRect(
-                    x: localX - activeGlyphHotSpot.x,
-                    y: localY - (activeGlyphSize.height - activeGlyphHotSpot.y),
-                    width: activeGlyphSize.width,
-                    height: activeGlyphSize.height
-                )
-            }
-            CATransaction.commit()
-        }
-
-        if targetAlpha != lastAlpha {
-            lastAlpha = targetAlpha
-            p.alphaValue = targetAlpha
-        }
-        if !shown {
-            p.orderFrontRegardless()
-            shown = true
-        }
+        pendingLocalPos = localPos
+        pendingAlpha = 1.0
+        if !shown { pendingOrderFront = true }
+        hasPendingLayoutCommit = true
 
         // 严格三级节流：高速甩动 (>350pt/s) 硬阻断不旁路，减速补检；静止仅 0.5s 轻量探测 seed
         let movedDist = lastPointerPos.x.isNaN ? 99.0 : hypot(pointer.x - lastPointerPos.x, pointer.y - lastPointerPos.y)
@@ -341,6 +416,7 @@ final class PointerOverlay {
 
         if pointerSpeedPtPerSec > 350.0 && !scaleChanged && !recoveredFromTyping {
             deferredCursorCheck = true
+            if !deferLayerCommit { commitPendingLayerLayoutIfNeeded() }
             return
         }
 
@@ -373,7 +449,7 @@ final class PointerOverlay {
                         let seedChanged = (seed != lastCursorSeed)
                         lastCursorSeed = seed
                         lastCursorRefreshTime = now
-                        refreshSemanticCursor(scale: screenScale, localX: localX, localY: localY)
+                        refreshSemanticCursor(scale: screenScale)
                         if seedChanged { SystemPointer.hide(forceCheck: true) }
                     } else {
                         deferredCursorCheck = true
@@ -384,14 +460,25 @@ final class PointerOverlay {
                 if pollAccum >= 0.15 || urgentCheck {
                     pollAccum = 0
                     lastCursorRefreshTime = now
-                    refreshSemanticCursor(scale: screenScale, localX: localX, localY: localY)
+                    refreshSemanticCursor(scale: screenScale)
                 }
             }
         }
+        if !deferLayerCommit { commitPendingLayerLayoutIfNeeded() }
     }
 
-    private func refreshSemanticCursor(scale: CGFloat, localX: CGFloat, localY: CGFloat) {
-        guard let dotLayer, let glyphLayer else { return }
+    /// 供回归测试校验零内容固定屏宿主窗与子层延迟事务提交（不调用 orderFrontRegardless 或 SystemPointer.hide）
+    func updateLayoutForTest(pointer: CGPoint, screenFrame: CGRect, screenScale: CGFloat, deferLayerCommit: Bool) {
+        _ = ensurePanel(hostFrame: screenFrame)
+        pendingLocalPos = computeLocalPosition(pointer: pointer, screenScale: screenScale)
+        pendingAlpha = 1.0
+        hasPendingLayoutCommit = true
+        if !deferLayerCommit {
+            commitPendingLayerLayoutIfNeeded()
+        }
+    }
+
+    private func refreshSemanticCursor(scale: CGFloat) {
         autoreleasepool {
             if arrowSignature.hasPrefix("0x0@") {
                 arrowSignature = Self.computeSignature(of: NSCursor.arrow)
@@ -403,16 +490,10 @@ final class PointerOverlay {
             guard sig != lastSignature || abs(scale - lastScale) >= 0.01 else { return }
             lastSignature = sig
             lastScale = scale
-            lastLocalPos = CGPoint(x: localX, y: localY)
 
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             if sig == arrowSignature {
-                glyphLayer.contents = nil
-                glyphLayer.isHidden = true
-                dotLayer.isHidden = false
-                activeGlyphSize = .zero
-                activeGlyphHotSpot = .zero
+                pendingCursorVisual = PendingCursorVisual(isArrow: true, glyph: nil, scale: scale)
+                hasPendingLayoutCommit = true
             } else {
                 let cacheKey = "\(sig)@\(Int((scale * 10.0).rounded()))"
                 let cached: CachedCursorGlyph?
@@ -435,21 +516,10 @@ final class PointerOverlay {
                     }
                 }
                 if let entry = cached {
-                    activeGlyphSize = entry.size
-                    activeGlyphHotSpot = entry.hotSpot
-                    glyphLayer.contents = entry.image
-                    glyphLayer.contentsScale = scale
-                    glyphLayer.frame = CGRect(
-                        x: localX - entry.hotSpot.x,
-                        y: localY - (entry.size.height - entry.hotSpot.y),
-                        width: entry.size.width,
-                        height: entry.size.height
-                    )
-                    glyphLayer.isHidden = false
-                    dotLayer.isHidden = true
+                    pendingCursorVisual = PendingCursorVisual(isArrow: false, glyph: entry, scale: scale)
+                    hasPendingLayoutCommit = true
                 }
             }
-            CATransaction.commit()
         }
     }
 
@@ -481,9 +551,16 @@ final class PointerOverlay {
         rapidSeedBurstCount = 0
         rapidSeedWindowStart = 0
         pollAccum = 0
-        currentPanelOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        currentHostFrame = .zero
+        pendingHostFrame = nil
+        pendingCursorVisual = nil
+        hostFrameSetCount = 0
+        pendingLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        lastAppliedLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        pendingAlpha = 1.0
+        pendingOrderFront = false
+        hasPendingLayoutCommit = false
         lastPointerPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
-        lastLocalPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         lastAlpha = -1
         activeGlyphSize = .zero
         activeGlyphHotSpot = .zero

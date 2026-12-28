@@ -146,10 +146,11 @@ final class ScreenPanelManager {
 
         if isPaused { return }
 
-        // 活跃态下仅同步已存在的面板尺寸（不预热副屏）
+        // 活跃态下仅同步已存在的面板宿主框与画布尺寸（不预热副屏）
         for info in cachedScreens {
             guard let existing = panelsByDisplay[info.id] else { continue }
             if info.id == activeDisplayID {
+                existing.applyHostFrame(info.frame)
                 existing.applyContentSize(targetSize)
                 existing.metalView.syncBackingScale(explicitScale: info.scale)
                 existing.setRenderable(true)
@@ -190,8 +191,7 @@ final class ScreenPanelManager {
                 p.applyContentSize(targetSize)
                 continue
             }
-            p.applyContentSize(targetSize)
-            p.metalView.syncBackingScale(explicitScale: info.scale)
+            p.prepareContentSizeForNextFrame(targetSize, explicitScale: info.scale)
         }
         if let fb = fallbackPanel, fb.isVisible {
             fb.applyContentSize(targetSize)
@@ -263,10 +263,11 @@ final class ScreenPanelManager {
         let panel: CatPanel
         if let existing = panelsByDisplay[info.id] {
             panel = existing
+            panel.applyHostFrame(info.frame)
             panel.applyContentSize(targetSize)
             panel.metalView.syncBackingScale(explicitScale: info.scale)
         } else {
-            let p = CatPanel(size: targetSize, initialScale: info.scale)
+            let p = CatPanel(size: targetSize, screenFrame: info.frame, initialScale: info.scale)
             p.alphaValue = 0
             panelsByDisplay[info.id] = p
             panel = p

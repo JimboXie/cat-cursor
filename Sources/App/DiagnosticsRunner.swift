@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 76 项断言：第 1~24 组含 28 项，#29~#76 各 1 项）
+    /// 自动化全链路自检（共 84 项断言：第 1~24 组含 28 项，#29~#84 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -1863,6 +1863,261 @@ enum DiagnosticsRunner {
         let afterPurr = pSeq.step(dt: 0.016, heading: previewHeading)
         let purrJump = abs(CatMath.wrapAngle(afterPurr.pose.root.yaw - yawBefore))
         check(walkYawErr < 0.01 && purrJump < 12.0 * CatMath.deg, "PreviewActionSequencer 切换动作首帧无双重叠加 heading 甩头 (walkErr=\(String(format: "%.4f", walkYawErr))rad, purrJump=\(String(format: "%.2f", purrJump / CatMath.deg))°)")
+
+        // 77. CatPanel 移动期零死区紧贴随动（杜绝 ±14pt 滞回阶跃与异步 Metal 呈递跨帧撕裂抽搐）且静止期 0 次移动
+        let s77 = CGRect(x: 0, y: 0, width: 2056, height: 1329)
+        var curOrig77 = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        var prevShiftX77: CGFloat = 0
+        var maxAbsShift77: CGFloat = 0
+        var maxShiftJump77: CGFloat = 0
+        for step in 0..<30 {
+            let catPt = CGPoint(x: 500 + CGFloat(step * 3), y: 600)
+            let r = OverlayCoordinator.resolveWindowOriginWithDeadzone(
+                catPos: catPt,
+                windowSize: CGSize(width: 260, height: 260),
+                effectiveScale: 1.16,
+                screenFrame: s77,
+                screenScale: 2.0,
+                otherScreens: [],
+                currentOrigin: curOrig77,
+                forceTight: false
+            )
+            maxAbsShift77 = max(maxAbsShift77, abs(r.shiftPt.x), abs(r.shiftPt.y))
+            if step > 0 {
+                maxShiftJump77 = max(maxShiftJump77, abs(r.shiftPt.x - prevShiftX77))
+            }
+            prevShiftX77 = r.shiftPt.x
+            curOrig77 = r.origin
+        }
+        let stillRes77 = OverlayCoordinator.resolveWindowOriginWithDeadzone(
+            catPos: CGPoint(x: 500 + CGFloat(29 * 3), y: 600),
+            windowSize: CGSize(width: 260, height: 260),
+            effectiveScale: 1.16,
+            screenFrame: s77,
+            screenScale: 2.0,
+            otherScreens: [],
+            currentOrigin: curOrig77,
+            forceTight: false
+        )
+        check(
+            maxAbsShift77 <= 0.5 && maxShiftJump77 <= 0.5 && !stillRes77.moved,
+            String(format: "CatPanel 移动紧贴无滞回阶跃撕裂且静止零 IPC (maxShift=%.3fpt, maxJump=%.3fpt, stillMoved=%@)", maxAbsShift77, maxShiftJump77, "\(stillRes77.moved)")
+        )
+
+        // 78. CatPanel 零内容固定屏宿主 + 紧致 260×260 子层 position（3 缓冲 + presentsWithTransaction）
+        let hostScr78 = CGRect(x: 100, y: 200, width: 1440, height: 900)
+        let hostPanel78 = CatPanel(size: CGSize(width: 260, height: 260), screenFrame: hostScr78, initialScale: 2.0)
+        let hostInitOk = hostPanel78.frame == hostScr78
+            && hostPanel78.metalView.metalLayer.bounds.size == CGSize(width: 260, height: 260)
+            && hostPanel78.metalView.metalLayer.presentsWithTransaction
+            && hostPanel78.metalView.metalLayer.maximumDrawableCount == 3
+        hostPanel78.applyOriginIfNeeded(CGPoint(x: 400, y: 500))
+        let posAfterMove = hostPanel78.metalView.metalLayer.position
+        let frameStillFixed = hostPanel78.frame == hostScr78
+        hostPanel78.metalView.syncBackingScale(explicitScale: 2.0)
+        let posKeptAfterSync = hostPanel78.metalView.metalLayer.position == posAfterMove
+        hostPanel78.metalView.releaseDrawableMemory()
+        check(
+            hostInitOk && frameStillFixed && posAfterMove == CGPoint(x: 430, y: 430) && posKeptAfterSync,
+            "CatPanel 固定容器零整屏显存与紧致子层同帧事务配置通过 (init=\(hostInitOk), fixed=\(frameStillFixed), pos=\(posAfterMove), kept=\(posKeptAfterSync))"
+        )
+
+        // 79. PointerOverlay 单屏零内容宿主窗同屏 0 次 setFrame IPC、延迟同帧提交与切屏坐标换算
+        let po79 = PointerOverlay()
+        let scrA79 = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let scrB79 = CGRect(x: 1440, y: 100, width: 1920, height: 1080)
+        for i in 0..<20 {
+            po79.updateLayoutForTest(
+                pointer: CGPoint(x: 200 + CGFloat(i * 10), y: 300),
+                screenFrame: scrA79,
+                screenScale: 2.0,
+                deferLayerCommit: false
+            )
+        }
+        let sameScreenSets79 = po79.hostFrameSetCountForTest
+        let posAfter20 = po79.dotPositionForTest
+        po79.updateLayoutForTest(pointer: CGPoint(x: 520.25, y: 410.75), screenFrame: scrA79, screenScale: 2.0, deferLayerCommit: true)
+        let deferredPending79 = po79.hasPendingCommitForTest && po79.dotPositionForTest == posAfter20
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        po79.commitPendingLayerLayout()
+        CATransaction.commit()
+        let committedPos79 = po79.dotPositionForTest
+        let committedOk79 = !po79.hasPendingCommitForTest && committedPos79 == CGPoint(x: 520.5, y: 411.0)
+        po79.updateLayoutForTest(pointer: CGPoint(x: 1640, y: 350), screenFrame: scrB79, screenScale: 2.0, deferLayerCommit: false)
+        let switchSets79 = po79.hostFrameSetCountForTest
+        let switchFrameOk79 = po79.hostFrameForTest == scrB79
+        let switchPos79 = po79.dotPositionForTest
+        po79.restore()
+        check(
+            sameScreenSets79 == 1 && posAfter20 == CGPoint(x: 390, y: 300) && deferredPending79 && committedOk79
+                && switchSets79 == 2 && switchFrameOk79 && switchPos79 == CGPoint(x: 200, y: 250),
+            "PointerOverlay 固定屏宿主同屏 0 次 setFrame、延迟事务与切屏换算通过 (sets=\(sameScreenSets79)->\(switchSets79), deferred=\(deferredPending79), committed=\(committedPos79), switchPos=\(switchPos79))"
+        )
+
+        // 80. CatRenderer 私有资源锁内原子退页/恢复并发压测（消除主线程与 renderQueue TOCTOU 竞态）
+        let r80 = CatRenderer(inflightCount: 2)
+        let layer80 = CAMetalLayer()
+        layer80.device = MetalContext.shared.device
+        layer80.pixelFormat = .bgra8Unorm
+        layer80.presentsWithTransaction = true
+        layer80.maximumDrawableCount = 3
+        layer80.drawableSize = CGSize(width: 64, height: 64)
+        let g80 = DispatchGroup()
+        let q80 = DispatchQueue(label: "catcursor.test.private.purge.race")
+        g80.enter()
+        q80.async {
+            for i in 0..<50 { r80.setPurgeable(empty: i % 2 == 0) }
+            g80.leave()
+        }
+        for _ in 0..<25 {
+            _ = r80.drawInTransaction(vFrame, in: layer80, applyLayout: {})
+        }
+        g80.wait()
+        r80.setPurgeable(empty: true)
+        Thread.sleep(forTimeInterval: 0.08)
+        let flags80P = r80.purgeFlagsForTest
+        let sharedP80 = r80.actualSharedPurgeableForTest
+        let privP80 = r80.actualPrivatePurgeableForTest
+        r80.setPurgeable(empty: false)
+        Thread.sleep(forTimeInterval: 0.06)
+        let flags80R = r80.purgeFlagsForTest
+        let sharedR80 = r80.actualSharedPurgeableForTest
+        let privR80 = r80.actualPrivatePurgeableForTest
+        check(
+            flags80P.sharedPurged && flags80P.privatePurged && sharedP80 && privP80
+                && !flags80R.sharedPurged && !flags80R.privatePurged && !sharedR80 && !privR80,
+            "CatRenderer 私有/共享资源锁内原子退页恢复并发压测通过 (purged=\(sharedP80)/\(privP80), restored=\(!sharedR80)/\(!privR80))"
+        )
+
+        // 81. CatPanel 缩放 bounds 推迟至事务原子落地 + YarnPanel 静止拍飞首帧零延迟重绘
+        let p81 = CatPanel(size: CGSize(width: 260, height: 260), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), initialScale: 2.0)
+        p81.prepareContentSizeForNextFrame(CGSize(width: 300, height: 300), explicitScale: 2.0)
+        let drawablePrepared81 = p81.metalView.metalLayer.drawableSize == CGSize(width: 600, height: 600)
+        let boundsDeferred81 = p81.metalView.metalLayer.bounds.size == CGSize(width: 260, height: 260)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        p81.applyOriginIfNeeded(CGPoint(x: 400, y: 500))
+        CATransaction.commit()
+        let boundsCommitted81 = p81.metalView.metalLayer.bounds.size == CGSize(width: 300, height: 300)
+        p81.metalView.releaseDrawableMemory()
+
+        let t81Bounds = [(frame: CGRect(x: 0, y: 0, width: 1600, height: 1000), visibleFrame: CGRect(x: 0, y: 0, width: 1600, height: 1000))]
+        let yp81 = YarnPanel()
+        yp81.spawn(at: CGPoint(x: 500, y: 500), scale: 1.0, screenScale: 2.0)
+        yp81.physics.velocity = .zero
+        yp81.physics.height = 0
+        yp81.physics.vy = 0
+        yp81.physics.grabbed = false
+        yp81.step(dt: 1.0 / 120.0, pointer: CGPoint(x: 100, y: 100), leftHeld: false, scale: 1.0, screenScale: 2.0, catPos: CGPoint(x: 200, y: 200), catWindowNumber: 0, screenBounds: t81Bounds)
+        let beforeLaunch81 = yp81.renderCountForTest
+        yp81.physics.velocity = CGVector(dx: 500, dy: 0)
+        yp81.step(dt: 1.0 / 120.0, pointer: CGPoint(x: 100, y: 100), leftHeld: false, scale: 1.0, screenScale: 2.0, catPos: CGPoint(x: 200, y: 200), catWindowNumber: 0, screenBounds: t81Bounds)
+        let launchedImmediate81 = (yp81.renderCountForTest == beforeLaunch81 + 1)
+        yp81.dismiss()
+        check(
+            drawablePrepared81 && boundsDeferred81 && boundsCommitted81 && launchedImmediate81,
+            "CatPanel 缩放事务原子同步与 YarnPanel 拍飞首帧零延迟重绘通过 (prep=\(drawablePrepared81), defer=\(boundsDeferred81), commit=\(boundsCommitted81), yarn=\(launchedImmediate81))"
+        )
+
+        // 82. PointerOverlay 跨屏切换延迟 setFrame，确保窗口框与子层新局部坐标同一事务原子落地
+        let po82 = PointerOverlay()
+        let scrA82 = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let scrB82 = CGRect(x: 1440, y: 100, width: 1920, height: 1080)
+        po82.updateLayoutForTest(pointer: CGPoint(x: 300, y: 400), screenFrame: scrA82, screenScale: 2.0, deferLayerCommit: false)
+        let initPos82 = po82.dotPositionForTest
+        let initFrame82 = po82.hostFrameForTest
+        po82.updateLayoutForTest(pointer: CGPoint(x: 1640, y: 350), screenFrame: scrB82, screenScale: 2.0, deferLayerCommit: true)
+        let keptOldFrame82 = (po82.hostFrameForTest == initFrame82)
+            && po82.hasPendingHostFrameForTest
+            && (po82.dotPositionForTest == initPos82)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        po82.commitPendingLayerLayout()
+        CATransaction.commit()
+        let switchedAtomic82 = (po82.hostFrameForTest == scrB82)
+            && !po82.hasPendingHostFrameForTest
+            && (po82.hostFrameSetCountForTest == 2)
+            && (po82.dotPositionForTest == CGPoint(x: 200, y: 250))
+        po82.restore()
+        check(
+            keptOldFrame82 && switchedAtomic82,
+            "PointerOverlay 切屏 setFrame 与子层坐标同帧原子提交通过 (keptOld=\(keptOldFrame82), switched=\(switchedAtomic82))"
+        )
+
+        // 83. 低频端坐/睡眠微移零唤醒 + 光标圆点轻量跟手及阈值统一
+        let f83 = Follower()
+        let p83 = CGPoint(x: 400, y: 400)
+        f83.reset(at: p83, scale: 1.16)
+        f83.triggerDemo(.sit)
+        let sitTh83 = f83.wakeThresholdForCurrentState
+        f83.triggerDemo(.lieDown)
+        let lieTh83 = f83.wakeThresholdForCurrentState
+        for _ in 0..<12 {
+            f83.step(dt: 0.05, animDt: 0.25, sample: MouseSample(position: p83), scale: 1.16, hideTyping: false)
+        }
+        let enteredSleep83 = (f83.state == .sleep)
+        let sleepTh83 = f83.wakeThresholdForCurrentState
+        let dSleepSync = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 3.5, wakeThreshold: sleepTh83)
+        let dSleepNoHide = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: false, distFromRestAnchor: 3.5, wakeThreshold: sleepTh83)
+        let dSitWake = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 3.5, wakeThreshold: sitTh83)
+        let dSitMicro = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 2.0, wakeThreshold: sitTh83)
+        let dSleepWake = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 5.5, wakeThreshold: sleepTh83)
+        let microOk83 = (sitTh83 == 3.0 && lieTh83 == 5.0 && enteredSleep83 && sleepTh83 == 5.0
+            && dSleepSync.filterCatWake && dSleepSync.syncPointer
+            && dSleepNoHide.filterCatWake && !dSleepNoHide.syncPointer
+            && !dSitWake.filterCatWake && !dSitWake.syncPointer
+            && dSitMicro.filterCatWake && dSitMicro.syncPointer
+            && !dSleepWake.filterCatWake && !dSleepWake.syncPointer)
+        check(
+            microOk83,
+            "低频端坐/睡眠微移阈值统一且仅同步圆点光标不唤醒渲染通过 (sit=\(sitTh83), sleep=\(sleepTh83), entered=\(enteredSleep83))"
+        )
+
+        // 84. 弹出菜单自动缩小偏好开关、快速缩身/回弹收敛与事件驱动菜单探测决策
+        let mSuite = "local.catcursor.shrinkmenu"
+        guard let mDefaults = makeIsolatedDefaults(mSuite) else {
+            print("[FAIL] 无法创建菜单缩身测试 UserDefaults suite")
+            return 1
+        }
+        let mPrefsDefault = Preferences(defaults: mDefaults)
+        let defaultShrinkOn = mPrefsDefault.shrinkOnMenu
+        mDefaults.set("NO", forKey: "catcursor.shrinkOnMenu")
+        let mPrefsOff = Preferences(defaults: mDefaults)
+        let strOffOk = !mPrefsOff.shrinkOnMenu
+        mDefaults.set("YES", forKey: "catcursor.shrinkOnMenu")
+        let mPrefsOn = Preferences(defaults: mDefaults)
+        let strOnOk = mPrefsOn.shrinkOnMenu
+        mPrefsOn.shrinkOnMenu = false
+        let writeOffOk = !Preferences(defaults: mDefaults).shrinkOnMenu
+        mDefaults.removePersistentDomain(forName: mSuite)
+
+        let f84 = Follower()
+        let p84 = CGPoint(x: 400, y: 400)
+        f84.reset(at: p84, scale: 1.16)
+        var sMenu = MouseSample(position: p84)
+        sMenu.menuOpen = true
+        for _ in 0..<6 {
+            f84.step(dt: 1.0 / 60.0, sample: sMenu, scale: 1.16, hideTyping: false, shrinkOnMenu: true)
+        }
+        let shrunkFast = f84.shrinkFactor <= 0.62
+        for _ in 0..<6 {
+            f84.step(dt: 1.0 / 60.0, sample: sMenu, scale: 1.16, hideTyping: false, shrinkOnMenu: false)
+        }
+        let restoredFast = f84.shrinkFactor >= 0.96
+
+        let burstOk = InputMonitor.shouldTriggerMenuBurst(eventType: .rightMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
+            && InputMonitor.shouldTriggerMenuBurst(eventType: .rightMouseUp, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
+            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: true, menuCurrentlyOpen: false, nearMenubarTop: false)
+            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: true)
+            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: false, menuCurrentlyOpen: true, nearMenubarTop: false)
+            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseUp, controlPressed: false, menuCurrentlyOpen: true, nearMenubarTop: false)
+            && !InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
+            && !InputMonitor.shouldTriggerMenuBurst(eventType: .otherMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
+        check(
+            defaultShrinkOn && strOffOk && strOnOk && writeOffOk && shrunkFast && restoredFast && burstOk,
+            "菜单自动缩小偏好开关、快速缩身回弹与事件驱动探测决策通过 (def=\(defaultShrinkOn), shrink=\(String(format: "%.3f", f84.shrinkFactor)), shrunkFast=\(shrunkFast), restoredFast=\(restoredFast), burst=\(burstOk))"
+        )
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

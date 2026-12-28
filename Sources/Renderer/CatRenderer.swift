@@ -37,7 +37,7 @@ final class RenderSlotPool {
 }
 
 /// Metal 3-Compute-Pass GPU SDF + 紧致 AABB Quad 矢量 FX 渲染器
-/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（2 槽共享上传缓冲），预览持有独立 1 槽实例
+/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（2 槽共享上传缓冲配 3 缓冲 `CAMetalLayer`，防止 scanout 占槽导致主线程 `nextDrawable()` 阻塞），预览持有独立 1 槽实例
 /// - 暂停/隐藏时将私有纹理与共享上传缓冲全部标为 `.empty` 退页；恢复时按严格顺序切回 `.nonVolatile`
 /// - `renderToCGImage` 为纯静态无状态方法，暂停启动菜单栏头像绝不拉起 `CatRenderer.shared`
 final class CatRenderer {
@@ -153,16 +153,35 @@ final class CatRenderer {
         for b in bufVertices { _ = b.setPurgeableState(mode) }
     }
 
-    /// 暂停/隐藏时请求将全部私有纹理与共享缓冲标为 `.empty` 退页；恢复时立即解除 `wantPurged`
+    private func setPrivateResourcesPurgeableLocked(_ mode: MTLPurgeableState) {
+        _ = texA.setPurgeableState(mode)
+        _ = texOut.setPurgeableState(mode)
+        _ = texRim.setPurgeableState(mode)
+        _ = bufSegSupports.setPurgeableState(mode)
+    }
+
+    /// 暂停/隐藏时请求将全部私有纹理与共享缓冲标为 `.empty` 退页；恢复时锁内原子切回 `.nonVolatile`
     func setPurgeable(empty: Bool) {
         purgeState.withLock { st in
             st.wantPurged = empty
-            if !empty && st.sharedPurged {
-                setSharedBuffersPurgeableLocked(.nonVolatile)
-                st.sharedPurged = false
-            } else if empty && !st.sharedPurged && slotPool.isAllFree {
-                setSharedBuffersPurgeableLocked(.empty)
-                st.sharedPurged = true
+            if !empty {
+                if st.sharedPurged {
+                    setSharedBuffersPurgeableLocked(.nonVolatile)
+                    st.sharedPurged = false
+                }
+                if st.privatePurged {
+                    setPrivateResourcesPurgeableLocked(.nonVolatile)
+                    st.privatePurged = false
+                }
+            } else if slotPool.isAllFree {
+                if !st.sharedPurged {
+                    setSharedBuffersPurgeableLocked(.empty)
+                    st.sharedPurged = true
+                }
+                if !st.privatePurged {
+                    setPrivateResourcesPurgeableLocked(.empty)
+                    st.privatePurged = true
+                }
             }
         }
         renderQueue.async {
@@ -182,53 +201,36 @@ final class CatRenderer {
         }
     }
 
-    private func ensurePrivateNonVolatileOnRenderQueue() -> Bool {
-        let (abort, needRestore): (Bool, Bool) = purgeState.withLock { st in
-            if st.wantPurged { return (true, false) }
-            let wasPurged = st.privatePurged
-            st.privatePurged = false
-            return (false, wasPurged)
+    /// 私有资源退页/恢复全部收敛在 `purgeState.withLock` 内原子执行，消除主线程与 renderQueue 的 TOCTOU 竞态
+    private func ensurePrivateNonVolatile() -> Bool {
+        purgeState.withLock { st in
+            guard !st.wantPurged else { return false }
+            if st.privatePurged {
+                setPrivateResourcesPurgeableLocked(.nonVolatile)
+                st.privatePurged = false
+            }
+            return true
         }
-        if abort { return false }
-        if needRestore {
-            _ = texA.setPurgeableState(.nonVolatile)
-            _ = texOut.setPurgeableState(.nonVolatile)
-            _ = texRim.setPurgeableState(.nonVolatile)
-            _ = bufSegSupports.setPurgeableState(.nonVolatile)
-        }
-        return true
     }
 
     private func applyPurgeIfIdleOnRenderQueue() {
-        let action: Int = purgeState.withLock { st in
+        purgeState.withLock { st in
             if !st.wantPurged {
                 if st.privatePurged {
+                    setPrivateResourcesPurgeableLocked(.nonVolatile)
                     st.privatePurged = false
-                    return 1 // restore private
                 }
-                return 0
+                return
             }
-            guard slotPool.isAllFree else { return 0 }
+            guard slotPool.isAllFree else { return }
             if !st.sharedPurged {
                 setSharedBuffersPurgeableLocked(.empty)
                 st.sharedPurged = true
             }
             if !st.privatePurged {
+                setPrivateResourcesPurgeableLocked(.empty)
                 st.privatePurged = true
-                return 2 // purge private to .empty
             }
-            return 0
-        }
-        if action == 1 {
-            _ = texA.setPurgeableState(.nonVolatile)
-            _ = texOut.setPurgeableState(.nonVolatile)
-            _ = texRim.setPurgeableState(.nonVolatile)
-            _ = bufSegSupports.setPurgeableState(.nonVolatile)
-        } else if action == 2 {
-            _ = texA.setPurgeableState(.empty)
-            _ = texOut.setPurgeableState(.empty)
-            _ = texRim.setPurgeableState(.empty)
-            _ = bufSegSupports.setPurgeableState(.empty)
         }
     }
 
@@ -445,7 +447,7 @@ final class CatRenderer {
                     self.releaseSlotAndPurgeIfNeededOnRenderQueue(slot)
                     return
                 }
-                guard self.ensurePrivateNonVolatileOnRenderQueue(),
+                guard self.ensurePrivateNonVolatile(),
                       let drawable = layer.nextDrawable(),
                       drawable.texture.width > 1, drawable.texture.height > 1,
                       let cb = Self.encodePacked(
@@ -482,6 +484,78 @@ final class CatRenderer {
                 cb.commit()
             }
         }
+    }
+
+    /// 主线程同帧原子事务呈递（配合 `presentsWithTransaction = true`，确保位置更新与新帧纹理 100% 锁定在同一 WindowServer 帧）
+    /// 若槽位耗尽或无法获取 drawable，立即返回 `false` 且不执行 `applyLayout`，彻底杜绝“漏帧却先挪走旧图”。
+    @discardableResult
+    func drawInTransaction(
+        _ frame: SolvedCatFrame,
+        in layer: CAMetalLayer,
+        applyLayout: () -> Void
+    ) -> Bool {
+        guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return false }
+        guard let slot = acquireSlotAndEnsureSharedNonVolatile() else { return false }
+
+        let releaseOnFailure: () -> Void = {
+            let allFree = self.slotPool.release(slot)
+            if allFree && self.purgeState.withLock({ $0.wantPurged }) {
+                self.renderQueue.async { self.applyPurgeIfIdleOnRenderQueue() }
+            }
+        }
+
+        guard let job = Self.packFrame(
+            frame,
+            gridRes: gridRes,
+            elBuf: bufEllipsoids[slot],
+            segBuf: bufSegments[slot],
+            vBuf: bufVertices[slot],
+            vertCapacity: Self.maxUnifiedVerts
+        ) else {
+            releaseOnFailure()
+            return false
+        }
+        guard ensurePrivateNonVolatile(),
+              let drawable = layer.nextDrawable(),
+              drawable.texture.width > 1, drawable.texture.height > 1,
+              let cb = Self.encodePacked(
+                  job,
+                  ctx: ctx,
+                  gridRes: gridRes,
+                  to: drawable.texture,
+                  clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
+                  curTexA: texA,
+                  curTexOut: texOut,
+                  curTexRim: texRim,
+                  elBuf: bufEllipsoids[slot],
+                  segBuf: bufSegments[slot],
+                  vBuf: bufVertices[slot],
+                  segSupBuf: bufSegSupports,
+                  rpd: renderPassDesc
+              ) else {
+            releaseOnFailure()
+            return false
+        }
+        cb.addCompletedHandler { _ in
+            let allFree = self.slotPool.release(slot)
+            if allFree {
+                let needPurge = self.purgeState.withLock { $0.wantPurged && (!$0.privatePurged || !$0.sharedPurged) }
+                if needPurge {
+                    self.renderQueue.async {
+                        self.applyPurgeIfIdleOnRenderQueue()
+                    }
+                }
+            }
+        }
+        cb.commit()
+        cb.waitUntilScheduled()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyLayout()
+        drawable.present()
+        CATransaction.commit()
+        return true
     }
 
     /// 静态无状态离屏导出（暂停启动不触发 `CatRenderer.shared`，完成后全部临时资源显式标 `.empty` 防滞留 AGX 池）
@@ -603,6 +677,16 @@ final class CatRenderer {
     var actualSharedPurgeableForTest: Bool {
         purgeState.withLock { _ in
             bufVertices[0].setPurgeableState(.keepCurrent) == .empty
+        }
+    }
+
+    /// 供回归测试核验私有 SDF 纹理与支撑表底层状态是否与 `privatePurged` 严格一致
+    var actualPrivatePurgeableForTest: Bool {
+        purgeState.withLock { _ in
+            texA.setPurgeableState(.keepCurrent) == .empty
+                && texOut.setPurgeableState(.keepCurrent) == .empty
+                && texRim.setPurgeableState(.keepCurrent) == .empty
+                && bufSegSupports.setPurgeableState(.keepCurrent) == .empty
         }
     }
 }

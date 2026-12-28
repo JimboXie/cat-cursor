@@ -120,7 +120,13 @@ fi
 
 if (( INSTALL == 1 )); then
   mkdir -p ~/Applications
-  pkill -x CatCursor 2>/dev/null || true
+  if pgrep -x CatCursor >/dev/null 2>&1; then
+    pkill -TERM -x CatCursor 2>/dev/null || true
+    for _ in {1..20}; do
+      pgrep -x CatCursor >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+  fi
   rm -rf ~/Applications/"Cat Cursor.app"
   cp -R "$APP" ~/Applications/
   echo "已安装到: ~/Applications/Cat Cursor.app"

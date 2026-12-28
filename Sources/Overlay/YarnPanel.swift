@@ -14,6 +14,7 @@ final class YarnPanel {
     private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var lastScale: CGFloat = 0
     private var renderAccum: Double = 0
+    private var lastWasMoving = false
     private(set) var renderCountForTest: Int = 0
 
     private static func targetPanelSide(for scale: Float) -> CGFloat {
@@ -58,6 +59,7 @@ final class YarnPanel {
         renderCountForTest = 0
         view?.layer?.contentsScale = lastScale
         physics.spawn(at: pos, scale: scale)
+        lastWasMoving = physics.moving
         placeWindow(screenScale: lastScale)
         panel?.orderFrontRegardless()
         view?.needsDisplay = true
@@ -68,6 +70,7 @@ final class YarnPanel {
         lastRelativeWindowNumber = 0
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         renderAccum = 0
+        lastWasMoving = false
         renderCountForTest = 0
         physics.dismiss()
         panel?.orderOut(nil)
@@ -98,14 +101,16 @@ final class YarnPanel {
         let wasMoving = physics.moving
         physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screenBounds: screenBounds)
         let nowMoving = physics.moving
-        let justStopped = wasMoving && !nowMoving
+        let justStarted = !lastWasMoving && nowMoving
+        let justStopped = (lastWasMoving || wasMoving) && !nowMoving
+        lastWasMoving = nowMoving
         if nowMoving || wasMoving {
             renderAccum += dt
         } else {
             renderAccum = 0
         }
         let throttleDue = (wasMoving || nowMoving) && renderAccum >= Self.maxRenderInterval * 0.92
-        if needsPlace || scaleChanged || justStopped || throttleDue {
+        if needsPlace || scaleChanged || justStarted || justStopped || throttleDue {
             renderAccum = 0
             placeWindow(screenScale: bs)
             view.needsDisplay = true

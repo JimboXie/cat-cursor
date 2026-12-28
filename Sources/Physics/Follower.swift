@@ -13,6 +13,7 @@ final class Follower {
     static let faceAfter: Double = 0.5
     static let sitAfter: Double = 1.0
     static let sleepAfter: Double = 2.2
+    static let sitWakePx: Float = 3.0
     static let wakePx: Float = 5.0
     static let runWakePx: Float = 26.0
     static let cooldownSec: Double = 1.2
@@ -50,6 +51,10 @@ final class Follower {
 
     var isDeepIdleOrSleeping: Bool {
         state == .sleep || state == .lieDown || state == .sit
+    }
+
+    var wakeThresholdForCurrentState: Float {
+        state == .sit ? Self.sitWakePx : Self.wakePx
     }
 
     var pointerSpeedPtPerSec: Float {
@@ -277,14 +282,14 @@ final class Follower {
         }
     }
 
-    func step(dt rawDt: Double, animDt rawAnimDt: Double? = nil, sample s: MouseSample, scale: Float, hideTyping: Bool) {
+    func step(dt rawDt: Double, animDt rawAnimDt: Double? = nil, sample s: MouseSample, scale: Float, hideTyping: Bool, shrinkOnMenu: Bool = true) {
         let dt = min(0.05, max(0.0005, rawDt))
         let dtF = Float(dt)
         // 解耦物理子步 dt (<=0.05s) 与动画/状态时钟 animDt (<=0.25s)，防止 5Hz 深睡呼吸周期被拖慢 4 倍
         let animDt = min(0.25, max(dt, rawAnimDt ?? rawDt))
         let animDtF = Float(animDt)
 
-        let input = updateInteractionInputs(dt: dt, dtF: dtF, animDt: animDt, sample: s, scale: scale, hideTyping: hideTyping)
+        let input = updateInteractionInputs(dt: dt, dtF: dtF, animDt: animDt, sample: s, scale: scale, hideTyping: hideTyping, shrinkOnMenu: shrinkOnMenu)
         let coords = stepKinematics(
             dt: dt, dtF: dtF, animDt: animDt, sample: s,
             effScale: input.effScale, movePx: input.movePx,
@@ -301,17 +306,17 @@ final class Follower {
 
     private func updateInteractionInputs(
         dt: Double, dtF: Float, animDt: Double,
-        sample s: MouseSample, scale: Float, hideTyping: Bool
+        sample s: MouseSample, scale: Float, hideTyping: Bool, shrinkOnMenu: Bool
     ) -> (effScale: Float, movePx: Float, mdx: Float, mdy: Float, pointerActive: Bool, wakeDist: Float, anyClick: Bool) {
         clockSec += animDt
         let k = max(0.5, scale)
 
-        // 菜单栏弹出时缩身至 0.58（传给 Shader 内部缩放，绝不重建窗口纹理）
-        let targetShrink: Float = s.menuOpen ? 0.58 : 1.0
+        // 菜单弹出时快速缩身至 0.58（传给 Shader 内部缩放，绝不重建窗口纹理；exp(-28*dt) 约 80~100ms 到位）
+        let targetShrink: Float = (shrinkOnMenu && s.menuOpen) ? 0.58 : 1.0
         if abs(targetShrink - shrinkFactor) < 1e-4 {
             shrinkFactor = targetShrink
         } else {
-            shrinkFactor += (targetShrink - shrinkFactor) * (1.0 - exp(-12.0 * dtF))
+            shrinkFactor += (targetShrink - shrinkFactor) * (1.0 - exp(-28.0 * dtF))
         }
 
         let effScale = k * shrinkFactor
@@ -427,7 +432,7 @@ final class Follower {
 
         // 休眠/静坐态仅当真正达到唤醒阈值才计为活跃，免疫 <wakePx 微抖误拉满 120Hz
         let restingNow = (state == .sleep || state == .lieDown || state == .sit)
-        let significantMove = restingNow ? (wakeDist > (state == .sit ? 3.0 : Self.wakePx)) : pointerActive
+        let significantMove = restingNow ? (wakeDist > wakeThresholdForCurrentState) : pointerActive
         let hadInput = significantMove || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || catchupDash != nil || clockSec < demoHoldUntil
         if hadInput {
             idleDuration = 0
@@ -668,7 +673,7 @@ final class Follower {
             clipTime += animDtF / info.duration
             if s.systemBusy {
                 transition(to: .loading, blend: 0.18)
-            } else if wakeDist > 3.0 || anyClick || isDragging {
+            } else if wakeDist > Self.sitWakePx || anyClick || isDragging {
                 transition(to: isDragging ? .stretch : .idle, blend: 0.12)
             } else if idleDuration > Self.sleepAfter {
                 transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt)
@@ -677,7 +682,7 @@ final class Follower {
             clipTime += animDtF / info.duration
             if !s.systemBusy && clockSec >= demoHoldUntil {
                 loadingIdleSec += animDt
-                if wakeDist > 3.0 || anyClick || loadingIdleSec >= 1.2 {
+                if wakeDist > Self.sitWakePx || anyClick || loadingIdleSec >= 1.2 {
                     transition(to: .idle, blend: 0.18)
                 }
             } else {

@@ -34,6 +34,7 @@ final class Preferences: OverlayPreferencesProviding {
         var coat: CoatId
         var hideNativeCursor: Bool
         var hideTyping: Bool
+        var shrinkOnMenu: Bool
         var soundEnabled: Bool
         var volume: Float
         var scale: Float
@@ -46,6 +47,7 @@ final class Preferences: OverlayPreferencesProviding {
         static let coat = "catcursor.coat"
         static let hideNativeCursor = "catcursor.hideNativeCursor"
         static let hideTyping = "catcursor.hideTyping"
+        static let shrinkOnMenu = "catcursor.shrinkOnMenu"
         static let soundEnabled = "catcursor.soundEnabled"
         static let volume = "catcursor.volume"
         static let scale = "catcursor.scale"
@@ -85,6 +87,14 @@ final class Preferences: OverlayPreferencesProviding {
         set {
             state.withLock { $0.hideTyping = newValue }
             defaults.set(newValue, forKey: Key.hideTyping)
+        }
+    }
+
+    var shrinkOnMenu: Bool {
+        get { state.withLock { $0.shrinkOnMenu } }
+        set {
+            state.withLock { $0.shrinkOnMenu = newValue }
+            defaults.set(newValue, forKey: Key.shrinkOnMenu)
         }
     }
 
@@ -160,6 +170,7 @@ final class Preferences: OverlayPreferencesProviding {
             coat: initialCoat,
             hideNativeCursor: readBool(Key.hideNativeCursor, default: true),
             hideTyping: readBool(Key.hideTyping, default: true),
+            shrinkOnMenu: readBool(Key.shrinkOnMenu, default: true),
             soundEnabled: readBool(Key.soundEnabled, default: true),
             volume: CatMath.clamp(readFloat(Key.volume, default: 0.8), 0.0, 1.0),
             scale: CatMath.clamp(readFloat(Key.scale, default: 1.16), 0.5, 1.5),

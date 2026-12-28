@@ -39,10 +39,12 @@ extension SettingsWindowController {
         hideCursorSwitch = hideSw
         let hideSub = SystemPointer.isAvailable ? "遇输入/链接/缩放等语义光标时自动回显" : "当前系统私有光标接口不可用"
         let typingSw = SettingsUI.makeSwitch(preferences.hideTyping, target: self, action: #selector(onHideTypingSwitch(_:)))
+        let shrinkMenuSw = SettingsUI.makeSwitch(preferences.shrinkOnMenu, target: self, action: #selector(onShrinkOnMenuSwitch(_:)))
         let fsSw = SettingsUI.makeSwitch(preferences.pauseInFullscreen, target: self, action: #selector(onPauseFullscreenSwitch(_:)))
         stack.addArrangedSubview(SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "隐藏原生鼠标箭头", subtitle: hideSub, right: hideSw).view,
             SettingsUI.makeRow(title: "打字时自动隐藏", subtitle: "检测键盘敲击计数，绝不读取按键内容", right: typingSw).view,
+            SettingsUI.makeRow(title: "弹出菜单时自动缩小", subtitle: "右击或打开菜单栏时即时缩身避让，避免遮挡选项文字", right: shrinkMenuSw).view,
             SettingsUI.makeRow(title: "全屏应用时自动暂停", subtitle: "看全屏视频或游戏时彻底停帧（0 Hz）", right: fsSw).view,
         ]))
 
@@ -314,7 +316,7 @@ extension SettingsWindowController {
 
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")
         nameLbl.font = .systemFont(ofSize: 22, weight: .bold)
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.3"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.4"
         #if arch(arm64)
         let archStr = "arm64"
         #elseif arch(x86_64)

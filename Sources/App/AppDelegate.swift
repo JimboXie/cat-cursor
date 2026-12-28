@@ -203,6 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sc.onHideTypingChanged = { [weak self] in
             self?.coordinatorStorage?.refreshHideTyping()
         }
+        sc.onShrinkOnMenuChanged = { [weak self] in
+            self?.coordinatorStorage?.refreshShrinkOnMenu()
+        }
         sc.onPauseFullscreenChanged = { [weak self] in
             self?.coordinatorStorage?.refreshFullscreenPause()
         }
