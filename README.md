@@ -3,7 +3,7 @@
 **Cat Cursor** 是一款基于 **Swift 5 + 纯 AppKit + Metal GPU SDF + AVAudioEngine** 构建的 macOS 原生桌面伴随应用。它在你的鼠标指针旁饲养一只实时 3D 骨骼解算、带纯白贴纸描边与柔和地面投影的桌面猫咪，能够随你的点击、移动、摇晃、滚轮、拖拽、打字与系统音量变化做出自然生动的反馈，同时保持极低的 CPU、GPU 与内存占用。
 
 - **平台支持**：macOS 14.0+（Apple Silicon `arm64` / Intel `x86_64` Universal Binary）
-- **版本**：`0.1.5`
+- **版本**：`0.1.6`
 - **零重型框架**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit 或 Electron
 - **零权限与纯离线**：无需辅助功能或输入监控权限，完全本地运行，零网络请求
 
@@ -184,6 +184,9 @@ cat-cursor/
 │   ├── AppIcon.icns                        # 全套 10 尺寸 macOS 应用图标
 │   ├── Info.plist                          # Bundle 元信息（LSUIElement=true, min macOS 14.0）
 │   └── Sounds/                             # 14 段 .m4a 音效与循环区间 manifest.json
+├── Scripts/
+│   ├── create_pretty_dmg.sh                # 风格 B 暖调精装 DMG 打包与 Finder 布局脚本
+│   └── generate_dmg_bg.swift               # 1320×800 @ 144 DPI Retina 安装背景生成器
 ├── Shaders/
 │   ├── CatSharedTypes.h                    # Swift/Metal 共享结构体唯一定义
 │   ├── CatSDF.metal                        # 3-Compute-Pass SDF 融合卷积与合成
