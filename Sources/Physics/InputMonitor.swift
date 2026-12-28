@@ -55,6 +55,10 @@ final class InputMonitor {
         return true
     }
 
+    static func shouldSuspendPollTimer(idleSeconds: Double, checkFullscreen: Bool, menuOpen: Bool, volumeWatching: Bool) -> Bool {
+        idleSeconds > 2.5 && !checkFullscreen && !menuOpen && volumeWatching
+    }
+
     static func shouldIgnoreLocalEvent(windowLevelRaw: Int?) -> Bool {
         guard let level = windowLevelRaw else { return false }
         return level < OverlayWindowLevel.appBoundary
@@ -69,12 +73,13 @@ final class InputMonitor {
         var fullscreenCheckEnabled = false
         var screenFramesCG: [CGRect] = []
         var lastActivityUptime: CFTimeInterval = 0
+        var pollTimer: DispatchSourceTimer?
+        var pollTimerSuspended = false
     }
 
     private let shared = OSAllocatedUnfairLock(initialState: SharedState())
     private let pollQueue = DispatchQueue(label: "catcursor.slowpoll", qos: .utility)
     private let volumeWatcher = SystemVolumeWatcher()
-    private var pollTimer: DispatchSourceTimer?
     private var workspaceDebounceWork: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
@@ -116,10 +121,21 @@ final class InputMonitor {
         shared.withLock { $0.screenFramesCG = cgFrames }
     }
 
+    private func resumePollTimerIfNeededLocked(_ st: inout SharedState) {
+        if st.pollTimerSuspended, let t = st.pollTimer {
+            st.pollTimerSuspended = false
+            t.resume()
+        }
+    }
+
     func setFullscreenCheckEnabled(_ enabled: Bool) {
         shared.withLock { st in
             st.fullscreenCheckEnabled = enabled
-            if !enabled { st.fullscreenActive = false }
+            if enabled {
+                resumePollTimerIfNeededLocked(&st)
+            } else {
+                st.fullscreenActive = false
+            }
         }
     }
 
@@ -174,8 +190,11 @@ final class InputMonitor {
         timer.setEventHandler { [weak self] in
             self?.backgroundSlowPoll(expectedGen: gen)
         }
-        timer.resume()
-        pollTimer = timer
+        shared.withLock { st in
+            st.pollTimer = timer
+            st.pollTimerSuspended = false
+            timer.resume()
+        }
 
         installCoreMonitors()
 
@@ -331,6 +350,7 @@ final class InputMonitor {
             shared.withLock { st in
                 st.pendingVolume = nil
                 st.lastActivityUptime = ProcessInfo.processInfo.systemUptime
+                resumePollTimerIfNeededLocked(&st)
             }
             installCoreMonitors()
             if moveWakeEnabled {
@@ -355,7 +375,10 @@ final class InputMonitor {
         let now = ProcessInfo.processInfo.systemUptime
         if force || (now - lastActivityWriteUptime) > 0.25 {
             lastActivityWriteUptime = now
-            shared.withLock { $0.lastActivityUptime = now }
+            shared.withLock { st in
+                st.lastActivityUptime = now
+                resumePollTimerIfNeededLocked(&st)
+            }
         }
     }
 
@@ -379,14 +402,19 @@ final class InputMonitor {
         moveWakeEnabled = false
         workspaceDebounceWork?.cancel()
         workspaceDebounceWork = nil
-        shared.withLock { st in
+        let oldTimer = shared.withLock { st -> DispatchSourceTimer? in
             st.pollGeneration &+= 1
             st.fullscreenActive = false
             st.menuOpen = false
+            let t = st.pollTimer
+            let wasSuspended = st.pollTimerSuspended
+            st.pollTimer = nil
+            st.pollTimerSuspended = false
+            if wasSuspended { t?.resume() }
+            return t
         }
         volumeWatcher.stop()
-        pollTimer?.cancel()
-        pollTimer = nil
+        oldTimer?.cancel()
         removeCoreMonitors()
         removeMoveWakeMonitors()
         for o in observers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
@@ -426,6 +454,7 @@ final class InputMonitor {
 
             let fullscreenChanged: Bool? = shared.withLock { st in
                 guard st.pollGeneration == gen else { return nil }
+                var fsChange: Bool? = nil
                 if let v = vol {
                     if let old = st.lastVolume, abs(old - v) > 0.004 {
                         st.pendingVolume = v
@@ -437,10 +466,20 @@ final class InputMonitor {
                     // 二次加锁复检当前 fullscreenCheckEnabled，防开关关闭后写脏状态
                     if st.fullscreenCheckEnabled && res.fullscreenActive != st.fullscreenActive {
                         st.fullscreenActive = res.fullscreenActive
-                        return res.fullscreenActive
+                        fsChange = res.fullscreenActive
                     }
                 }
-                return nil
+                let latestIdle = ProcessInfo.processInfo.systemUptime - st.lastActivityUptime
+                if Self.shouldSuspendPollTimer(
+                    idleSeconds: latestIdle,
+                    checkFullscreen: st.fullscreenCheckEnabled,
+                    menuOpen: st.menuOpen,
+                    volumeWatching: volumeWatcher.isWatching
+                ), !st.pollTimerSuspended, let t = st.pollTimer {
+                    t.suspend()
+                    st.pollTimerSuspended = true
+                }
+                return fsChange
             }
 
             if let flag = fullscreenChanged {
@@ -524,5 +563,29 @@ final class InputMonitor {
         s.menuOpen = snap.1
         s.systemBusy = now < busyUntil
         return s
+    }
+
+    // MARK: - 测试探针
+
+    var isPollTimerSuspendedForTest: Bool {
+        shared.withLock { $0.pollTimerSuspended }
+    }
+
+    var isVolumeWatchingForTest: Bool {
+        volumeWatcher.isWatching
+    }
+
+    func waitVolumeWatcherReadyForTest() {
+        pollQueue.sync {}
+    }
+
+    func forceIdlePollForTest(idleSeconds: Double) {
+        let gen = shared.withLock { st -> UInt64 in
+            st.lastActivityUptime = ProcessInfo.processInfo.systemUptime - idleSeconds
+            return st.pollGeneration
+        }
+        pollQueue.sync {
+            self.backgroundSlowPoll(expectedGen: gen)
+        }
     }
 }

@@ -211,6 +211,7 @@ extension SettingsWindowController {
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("尺寸缩放"))
         let pct = Int((preferences.scale * 100).rounded())
+        lastAppliedScalePct = pct
         let valLbl = NSTextField(labelWithString: "\(pct)%")
         valLbl.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         valLbl.textColor = .labelColor
@@ -263,6 +264,7 @@ extension SettingsWindowController {
         soundSwitch = sSw
 
         let volPct = Int((preferences.volume * 100).rounded())
+        lastAppliedVolumePct = volPct
         let volLbl = NSTextField(labelWithString: "\(volPct)%")
         volLbl.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         volLbl.widthAnchor.constraint(equalToConstant: 44).isActive = true

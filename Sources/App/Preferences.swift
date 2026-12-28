@@ -144,17 +144,26 @@ final class Preferences: OverlayPreferencesProviding {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        func readBool(_ key: String, default defaultValue: Bool) -> Bool {
+            defaults.object(forKey: key) != nil ? defaults.bool(forKey: key) : defaultValue
+        }
+        func readFloat(_ key: String, default defaultValue: Float) -> Float {
+            guard let raw = defaults.object(forKey: key) else { return defaultValue }
+            if let num = raw as? NSNumber { return num.floatValue }
+            if let str = raw as? String { return Float(str) ?? defaultValue }
+            return defaultValue
+        }
         let initialCoat = defaults.string(forKey: Key.coat).flatMap(CoatId.init(rawValue:)) ?? .black
         let initialTheme = defaults.string(forKey: Key.theme).flatMap(AppTheme.init(rawValue:)) ?? .system
         let initial = State(
-            enabled: defaults.object(forKey: Key.enabled) as? Bool ?? true,
+            enabled: readBool(Key.enabled, default: true),
             coat: initialCoat,
-            hideNativeCursor: defaults.object(forKey: Key.hideNativeCursor) as? Bool ?? true,
-            hideTyping: defaults.object(forKey: Key.hideTyping) as? Bool ?? true,
-            soundEnabled: defaults.object(forKey: Key.soundEnabled) as? Bool ?? true,
-            volume: CatMath.clamp(defaults.object(forKey: Key.volume) as? Float ?? 0.8, 0.0, 1.0),
-            scale: CatMath.clamp(defaults.object(forKey: Key.scale) as? Float ?? 1.16, 0.5, 1.5),
-            pauseInFullscreen: defaults.object(forKey: Key.pauseInFullscreen) as? Bool ?? false,
+            hideNativeCursor: readBool(Key.hideNativeCursor, default: true),
+            hideTyping: readBool(Key.hideTyping, default: true),
+            soundEnabled: readBool(Key.soundEnabled, default: true),
+            volume: CatMath.clamp(readFloat(Key.volume, default: 0.8), 0.0, 1.0),
+            scale: CatMath.clamp(readFloat(Key.scale, default: 1.16), 0.5, 1.5),
+            pauseInFullscreen: readBool(Key.pauseInFullscreen, default: false),
             theme: initialTheme
         )
         self.state = OSAllocatedUnfairLock(initialState: initial)

@@ -60,6 +60,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var volumePersistWork: DispatchWorkItem?
     private var pendingScaleValue: Float?
     private var pendingVolumeValue: Float?
+    var lastAppliedScalePct: Int = -1
+    var lastAppliedVolumePct: Int = -1
     // 递增试听会话令牌，防止旧试听延迟回调误复位新按钮状态
     private var previewSessionToken: UInt64 = 0
 
@@ -496,6 +498,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func onScaleSlider(_ sender: NSSlider) {
         let pct = Int(sender.doubleValue.rounded())
+        guard pct != lastAppliedScalePct else { return }
+        lastAppliedScalePct = pct
         let scale = Float(pct) / 100.0
         scaleValueLabel?.stringValue = "\(pct)%"
         pendingScaleValue = scale
@@ -516,6 +520,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scalePersistWork?.cancel()
         scalePersistWork = nil
         pendingScaleValue = nil
+        lastAppliedScalePct = 116
         scaleSlider?.doubleValue = 116
         scaleValueLabel?.stringValue = "116%"
         preferences.setScale(1.16, persist: true)
@@ -553,6 +558,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func onVolumeSlider(_ sender: NSSlider) {
         let pct = Int(sender.doubleValue.rounded())
+        guard pct != lastAppliedVolumePct else { return }
+        lastAppliedVolumePct = pct
         let vol = Float(pct) / 100.0
         volumeValueLabel?.stringValue = "\(pct)%"
         preferences.setVolume(vol, persist: false)

@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 72 项断言：第 1~24 组含 28 项，#29~#72 各 1 项）
+    /// 自动化全链路自检（共 75 项断言：第 1~24 组含 28 项，#29~#75 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -1768,6 +1768,84 @@ enum DiagnosticsRunner {
         let dMid = abs(SoundEngine.shortPreviewDelay(forDuration: 0.5) - 0.58) < 1e-6
         let dMax = abs(SoundEngine.shortPreviewDelay(forDuration: 4.0) - 3.5) < 1e-6
         check(pDeferTooSoon && pDeferDue && pIdleSkip && pIdleDue && dMin && dMid && dMax, "PointerOverlay deferred 补刷决策与 SoundEngine 短音试听 80ms 尾音余量通过")
+
+        // 73. InputMonitor.pollTimer 静止期 0Hz 挂起真值表与安全恢复/取消生命周期
+        let suspTableOk = InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
+            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 1.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
+            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: true, menuOpen: false, volumeWatching: true)
+            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: true, volumeWatching: true)
+            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: false, volumeWatching: false)
+        let im73 = InputMonitor()
+        im73.setFullscreenCheckEnabled(false)
+        im73.start()
+        im73.waitVolumeWatcherReadyForTest()
+        im73.forceIdlePollForTest(idleSeconds: 5.0)
+        let volWatch73 = im73.isVolumeWatchingForTest
+        let susp1 = im73.isPollTimerSuspendedForTest
+        im73.setFullscreenCheckEnabled(true)
+        let resumedOnFS = !im73.isPollTimerSuspendedForTest
+        im73.setFullscreenCheckEnabled(false)
+        im73.forceIdlePollForTest(idleSeconds: 5.0)
+        let susp2 = im73.isPollTimerSuspendedForTest
+        im73.stop()
+        let stoppedClean73 = !im73.isPollTimerSuspendedForTest
+        let imLifeOk = (!volWatch73 || (susp1 && susp2)) && resumedOnFS && stoppedClean73
+        check(suspTableOk && imLifeOk, "InputMonitor 静止期 pollTimer 挂起/恢复/安全取消通过 (table=\(suspTableOk), volWatch=\(volWatch73), susp1=\(susp1), resumed=\(resumedOnFS), susp2=\(susp2), stopClean=\(stoppedClean73))")
+
+        // 74. SettingsWindowController 滑块整数百分比去重与重置同步
+        let dedupSuite = "local.catcursor.sliderdedup"
+        guard let dedupDefaults = makeIsolatedDefaults(dedupSuite) else {
+            print("[FAIL] 无法创建滑块去重测试 UserDefaults suite")
+            return 1
+        }
+        let dedupPrefs = Preferences(defaults: dedupDefaults)
+        var sliderDedupOk = false
+        var changeCount = 0
+        autoreleasepool {
+            let sc = SettingsWindowController(preferences: dedupPrefs, soundEngine: SoundEngine.shared)
+            sc.onScaleChanged = { changeCount += 1 }
+            let dummySlider = NSSlider()
+            dummySlider.minValue = 50
+            dummySlider.maxValue = 150
+            dummySlider.doubleValue = 120.1
+            sc.onScaleSlider(dummySlider)
+            let afterFirst = changeCount
+            dummySlider.doubleValue = 120.4
+            sc.onScaleSlider(dummySlider)
+            let afterDup = changeCount
+            sc.onResetScale()
+            let afterReset = changeCount
+            dummySlider.doubleValue = 120.0
+            sc.onScaleSlider(dummySlider)
+            let afterReapply = changeCount
+            sliderDedupOk = (afterFirst == 1 && afterDup == 1 && afterReset == 2 && afterReapply == 3)
+            sc.flushPendingPreferences()
+            sc.close()
+        }
+        dedupDefaults.removePersistentDomain(forName: dedupSuite)
+        check(sliderDedupOk, "SettingsWindowController 滑块同整数百分比去重与重置同步通过 (changes=\(changeCount))")
+
+        // 75. Preferences.init 兼容命令行字符串布尔 / Double / 字符串浮点及非法值回退默认值
+        let ptSuite = "local.catcursor.preftypes"
+        guard let ptDefaults = makeIsolatedDefaults(ptSuite) else {
+            print("[FAIL] 无法创建偏好类型测试 UserDefaults suite")
+            return 1
+        }
+        ptDefaults.set("NO", forKey: "catcursor.enabled")
+        ptDefaults.set("YES", forKey: "catcursor.hideTyping")
+        ptDefaults.set(Double(0.65), forKey: "catcursor.volume")
+        ptDefaults.set("1.25", forKey: "catcursor.scale")
+        let ptParsed = Preferences(defaults: ptDefaults)
+        let validParsedOk = !ptParsed.enabled
+            && ptParsed.hideTyping
+            && abs(ptParsed.volume - 0.65) < 1e-4
+            && abs(ptParsed.scale - 1.25) < 1e-4
+        ptDefaults.set("not_a_number", forKey: "catcursor.volume")
+        ptDefaults.set("invalid", forKey: "catcursor.scale")
+        let ptFallback = Preferences(defaults: ptDefaults)
+        let fallbackOk = abs(ptFallback.volume - 0.8) < 1e-4 && abs(ptFallback.scale - 1.16) < 1e-4
+        ptDefaults.removePersistentDomain(forName: ptSuite)
+        check(validParsedOk && fallbackOk, "Preferences 多类型 UserDefaults 兼容与非法字符串回退默认值通过 (valid=\(validParsedOk), fallback=\(fallbackOk))")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0
