@@ -14,6 +14,8 @@ struct MouseSample {
     var keyPresses = 0
     var scrollDelta: Float = 0
     var volumeChanged: Float? = nil
+    var volumeIncreased = true
+    var remoteInputActive = false
     var systemBusy = false
     var menuOpen = false
 }
@@ -85,10 +87,25 @@ final class InputMonitor {
         return level < OverlayWindowLevel.appBoundary
     }
 
+    static func shouldTriggerRemoteMoveProbe(
+        moveWakeEnabled: Bool,
+        remoteActive: Bool,
+        probeActive: Bool,
+        posMoved: Bool,
+        now: TimeInterval,
+        lastCheckTime: TimeInterval,
+        cooldownUntil: TimeInterval
+    ) -> Bool {
+        !moveWakeEnabled && !remoteActive && !probeActive && posMoved && (now - lastCheckTime) >= 0.30 && now >= cooldownUntil
+    }
+
+    var isRemoteInputActive: Bool { remoteDetector.active }
+
     private struct SharedState {
         var pollGeneration: UInt64 = 0
         var lastVolume: Float?
         var pendingVolume: Float?
+        var pendingVolumeUp = true
         var menuOpen = false
         var menuCheckEnabled = true
         var fullscreenActive = false
@@ -103,6 +120,7 @@ final class InputMonitor {
     private let shared = OSAllocatedUnfairLock(initialState: SharedState())
     private let pollQueue = DispatchQueue(label: "catcursor.slowpoll", qos: .utility)
     private let volumeWatcher = SystemVolumeWatcher()
+    private var remoteDetector = RemoteInputDetector()
     private var workspaceDebounceWork: DispatchWorkItem?
     private var menuProbeWorks: [DispatchWorkItem] = []
     private var menuClosePollWork: DispatchWorkItem?
@@ -113,6 +131,10 @@ final class InputMonitor {
     private var moveWakeMonitors: [Any] = []
     private var monitorsSuspended = false
     private var moveWakeEnabled = false
+    private var remoteProbeActive = false
+    private var lastRemoteProbeCheckUptime: TimeInterval = 0
+    private var remoteProbeCooldownUntil: TimeInterval = 0
+    private var lastRemoteTakeoverCheckUptime: TimeInterval = 0
 
     private var prevMouseCounts: (l: UInt32, r: UInt32, o: UInt32) = (0, 0, 0)
     private var prevKeyCount: UInt32 = 0
@@ -317,6 +339,11 @@ final class InputMonitor {
         started = true
         monitorsSuspended = false
         moveWakeEnabled = false
+        remoteProbeActive = false
+        lastRemoteProbeCheckUptime = 0
+        remoteProbeCooldownUntil = 0
+        lastRemoteTakeoverCheckUptime = 0
+        remoteDetector.reset()
         resetInputBaselines()
 
         let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -342,16 +369,27 @@ final class InputMonitor {
             }
         }
 
-        volumeWatcher.start(queue: pollQueue) { [weak self] newVol in
-            guard let self else { return }
-            self.shared.withLock { st in
-                guard st.pollGeneration == gen else { return }
-                if let old = st.lastVolume, abs(old - newVol) > 0.004 {
-                    st.pendingVolume = newVol
+        volumeWatcher.start(
+            queue: pollQueue,
+            onDeviceBaseline: { [weak self] newVol in
+                guard let self else { return }
+                self.shared.withLock { st in
+                    guard st.pollGeneration == gen else { return }
+                    st.lastVolume = newVol
                 }
-                st.lastVolume = newVol
+            },
+            onChange: { [weak self] newVol in
+                guard let self else { return }
+                self.shared.withLock { st in
+                    guard st.pollGeneration == gen else { return }
+                    if let old = st.lastVolume, abs(old - newVol) > 0.004 {
+                        st.pendingVolume = newVol
+                        st.pendingVolumeUp = (newVol >= old)
+                    }
+                    st.lastVolume = newVol
+                }
             }
-        }
+        )
 
         let timer = DispatchSource.makeTimerSource(queue: pollQueue)
         timer.schedule(deadline: .now() + 0.05, repeating: 0.75, leeway: .milliseconds(200))
@@ -406,6 +444,7 @@ final class InputMonitor {
         hasGlobalClickMonitor = false
         let onScroll: (NSEvent) -> Void = { [weak self] ev in
             guard let self, !self.monitorsSuspended else { return }
+            self.remoteDetector.inspect(ev)
             if ev.momentumPhase == .ended || ev.momentumPhase == .cancelled { return }
             let d = Float(ev.scrollingDeltaY != 0 ? ev.scrollingDeltaY : ev.scrollingDeltaX)
             if !ev.momentumPhase.isEmpty && abs(d) < 2.5 { return }
@@ -415,8 +454,9 @@ final class InputMonitor {
         if let g = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: onScroll) {
             coreMonitors.append(g)
         }
-        if let l = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { ev in
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] ev in
             if let win = ev.window, win.level.rawValue < OverlayWindowLevel.appBoundary {
+                self?.remoteDetector.inspect(ev)
                 return ev
             }
             onScroll(ev)
@@ -428,6 +468,7 @@ final class InputMonitor {
         let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown]
         let onClick: (NSEvent) -> Void = { [weak self] ev in
             guard let self, !self.monitorsSuspended else { return }
+            self.remoteDetector.inspect(ev)
             switch ev.type {
             case .leftMouseDown:
                 guard self.dedupL.accept(eventNumber: ev.eventNumber) else {
@@ -457,6 +498,7 @@ final class InputMonitor {
         }
         if let lm = NSEvent.addLocalMonitorForEvents(matching: clickMask, handler: { [weak self] ev in
             if Self.shouldIgnoreLocalEvent(windowLevelRaw: ev.window?.level.rawValue) {
+                self?.remoteDetector.inspect(ev)
                 self?.maybeScheduleMenuBurst(for: ev)
                 return ev
             }
@@ -476,9 +518,17 @@ final class InputMonitor {
     private func installMoveWakeMonitors() {
         guard moveWakeMonitors.isEmpty, started, !monitorsSuspended else { return }
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
-        let onMove: (NSEvent) -> Void = { [weak self] _ in
+        let onMove: (NSEvent) -> Void = { [weak self] ev in
             guard let self, !self.monitorsSuspended else { return }
-            self.notifyUrgent(.move)
+            self.remoteDetector.inspect(ev)
+            if self.remoteProbeActive {
+                self.remoteProbeActive = false
+                self.remoteProbeCooldownUntil = ProcessInfo.processInfo.systemUptime + 2.0
+                self.syncMoveWakeMonitors()
+            }
+            if self.moveWakeEnabled {
+                self.notifyUrgent(.move)
+            }
         }
         if let gm = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: onMove) {
             moveWakeMonitors.append(gm)
@@ -496,15 +546,19 @@ final class InputMonitor {
         moveWakeMonitors.removeAll(keepingCapacity: true)
     }
 
-    /// 活跃 CADisplayLink 态关闭全局 .mouseMoved 监听，仅在低频定时器态开启以响应即时唤醒
-    func setMoveWakeMonitorEnabled(_ enabled: Bool) {
-        guard enabled != moveWakeEnabled else { return }
-        moveWakeEnabled = enabled
-        if enabled && started && !monitorsSuspended {
+    private func syncMoveWakeMonitors() {
+        if (moveWakeEnabled || remoteProbeActive) && started && !monitorsSuspended {
             installMoveWakeMonitors()
         } else {
             removeMoveWakeMonitors()
         }
+    }
+
+    /// 活跃 CADisplayLink 态关闭全局 .mouseMoved 监听，仅在低频定时器态或远控单帧探针期间开启
+    func setMoveWakeMonitorEnabled(_ enabled: Bool) {
+        guard enabled != moveWakeEnabled else { return }
+        moveWakeEnabled = enabled
+        syncMoveWakeMonitors()
     }
 
     /// 全屏暂停期间摘除全部 NSEvent monitor 并清理残留输入，防止游戏内高频唤醒与退出爆发
@@ -514,6 +568,11 @@ final class InputMonitor {
         if suspended {
             removeCoreMonitors()
             removeMoveWakeMonitors()
+            remoteProbeActive = false
+            lastRemoteProbeCheckUptime = 0
+            remoteProbeCooldownUntil = 0
+            lastRemoteTakeoverCheckUptime = 0
+            remoteDetector.reset()
             shared.withLock {
                 $0.pendingVolume = nil
                 $0.menuOpen = false
@@ -531,9 +590,7 @@ final class InputMonitor {
                 resumePollTimerIfNeededLocked(&st)
             }
             installCoreMonitors()
-            if moveWakeEnabled {
-                installMoveWakeMonitors()
-            }
+            syncMoveWakeMonitors()
         }
     }
 
@@ -578,6 +635,11 @@ final class InputMonitor {
         started = false
         monitorsSuspended = false
         moveWakeEnabled = false
+        remoteProbeActive = false
+        lastRemoteProbeCheckUptime = 0
+        remoteProbeCooldownUntil = 0
+        lastRemoteTakeoverCheckUptime = 0
+        remoteDetector.reset()
         workspaceDebounceWork?.cancel()
         workspaceDebounceWork = nil
         let oldTimer = shared.withLock { st -> DispatchSourceTimer? in
@@ -640,6 +702,7 @@ final class InputMonitor {
                 if let v = vol {
                     if let old = st.lastVolume, abs(old - v) > 0.004 {
                         st.pendingVolume = v
+                        st.pendingVolumeUp = (v >= old)
                     }
                     st.lastVolume = v
                 }
@@ -702,7 +765,8 @@ final class InputMonitor {
         var s = MouseSample()
         let pos = NSEvent.mouseLocation
         s.position = pos
-        if lastSampledPos.x.isNaN || abs(pos.x - lastSampledPos.x) > 0.45 || abs(pos.y - lastSampledPos.y) > 0.45 {
+        let posMoved = lastSampledPos.x.isNaN || abs(pos.x - lastSampledPos.x) > 0.45 || abs(pos.y - lastSampledPos.y) > 0.45
+        if posMoved {
             lastSampledPos = pos
             markActivity(force: false)
         }
@@ -759,13 +823,42 @@ final class InputMonitor {
         s.scrollDelta = pendingScroll
         pendingScroll = 0
 
-        let snap = shared.withLock { st -> (Float?, Bool) in
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if remoteDetector.active {
+            if (nowUptime - lastRemoteTakeoverCheckUptime) >= 0.08 {
+                lastRemoteTakeoverCheckUptime = nowUptime
+                let hidIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+                remoteDetector.checkLocalHardwareTakeover(hidSecondsSinceMove: hidIdle, now: nowUptime)
+            }
+        } else if remoteProbeActive && (nowUptime - lastRemoteProbeCheckUptime) >= 1.0 {
+            remoteProbeActive = false
+            syncMoveWakeMonitors()
+        } else if Self.shouldTriggerRemoteMoveProbe(
+            moveWakeEnabled: moveWakeEnabled,
+            remoteActive: remoteDetector.active,
+            probeActive: remoteProbeActive,
+            posMoved: posMoved,
+            now: nowUptime,
+            lastCheckTime: lastRemoteProbeCheckUptime,
+            cooldownUntil: remoteProbeCooldownUntil
+        ) {
+            lastRemoteProbeCheckUptime = nowUptime
+            let hidIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+            if hidIdle > 0.35 {
+                remoteProbeActive = true
+                syncMoveWakeMonitors()
+            }
+        }
+        let snap = shared.withLock { st -> (Float?, Bool, Bool) in
             let v = st.pendingVolume
+            let vUp = st.pendingVolumeUp
             st.pendingVolume = nil
-            return (v, st.menuOpen)
+            return (v, vUp, st.menuOpen)
         }
         s.volumeChanged = snap.0
-        s.menuOpen = snap.1
+        s.volumeIncreased = snap.1
+        s.remoteInputActive = remoteDetector.active
+        s.menuOpen = snap.2
         s.systemBusy = now < busyUntil
         return s
     }

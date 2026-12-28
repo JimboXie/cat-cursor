@@ -390,9 +390,9 @@ final class Follower {
         let targetRollRate = CatMath.lerp(1.15, 3.0, CatMath.smoothstep(250, 4500, instScrollRate))
         scrollRate += (targetRollRate - scrollRate) * (1.0 - exp(-8.0 * dtF))
 
-        // 音量变化触发喵叫
+        // 音量变化触发喵叫（调高大声喵叫，调低轻声咪叫）
         if let _ = s.volumeChanged {
-            triggerMeow(loud: 0.9)
+            triggerMeow(loud: s.volumeIncreased ? 0.9 : 0.35)
         }
 
         // 鼠标左键拖拽检测（长按 > 220ms 或移动 > 4px）

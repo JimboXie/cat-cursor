@@ -3,7 +3,7 @@
 **Cat Cursor** 是一款基于 **Swift 5 + 纯 AppKit + Metal GPU SDF + AVAudioEngine** 构建的 macOS 原生桌面伴随应用。它在你的鼠标指针旁饲养一只实时 3D 骨骼解算、带纯白贴纸描边与柔和地面投影的桌面猫咪，能够随你的点击、移动、摇晃、滚轮、拖拽、打字与系统音量变化做出自然生动的反馈，同时保持极低的 CPU、GPU 与内存占用。
 
 - **平台支持**：macOS 14.0+（Apple Silicon `arm64` / Intel `x86_64` Universal Binary）
-- **版本**：`0.1.4`
+- **版本**：`0.1.5`
 - **零重型框架**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit 或 Electron
 - **零权限与纯离线**：无需辅助功能或输入监控权限，完全本地运行，零网络请求
 
@@ -68,8 +68,8 @@
 
 | 音效分组 | 对应音频文件 | 播放模式 | 触发场景 |
 | :--- | :--- | :--- | :--- |
-| 大声喵叫 | `meow1.m4a` ~ `meow4.m4a` | 随机单次 | 调节系统音量时随机播放 |
-| 轻声咪叫 | `mew1.m4a` ~ `mew2.m4a` | 随机单次 | 开启音效等轻提醒时随机播放 |
+| 大声喵叫 | `meow1.m4a` ~ `meow4.m4a` | 随机单次 | 调高系统音量时随机播放 |
+| 轻声咪叫 | `mew1.m4a` ~ `mew2.m4a` | 随机单次 | 调低系统音量或开启音效时随机播放 |
 | 拍爪声 | `pat.m4a` / `pats.m4a` | 单次（常驻微缓冲） | 左/右键单爪拍击播放 `pat`，中键双爪齐拍播放 `pats` |
 | 开心打呼噜 | `purr.m4a` | 无缝循环 | 轻柔晃动触发转圈撒娇时循环播放 |
 | 翻滚滚动声 | `roll.m4a` | 无缝循环 | 滚动滚轮或触控板翻滚时循环播放 |
@@ -108,6 +108,7 @@
   - 切换显示器后 `60ms` 异步防抖重绑 `CADisplayLink`，适配不同屏幕的刷新率（最高 `120Hz` ProMotion）与缩放比例。
 - **原生光标智能隐藏与语义回显**：
   - 启用隐藏原生箭头时，通过单屏零内容透明宿主窗与紧致圆点/语义光标子层定位（与猫咪同一 `CATransaction` 原子呈递，日常移动 0 次 `setFrameOrigin` IPC）；遇到文本输入（I-beam）、手型链接、窗口缩放等语义光标时，按所在屏幕真实 `backingScaleFactor` 自动抓取回显；
+  - 检测到远程桌面软件接管鼠标或浮窗被系统界面遮挡时自动安全交还原生光标，物理鼠标恢复操作后自动无缝接回；
   - 自动过滤 macOS「摇动鼠标指针以定位」放大箭头并节流，避免大位图拷贝；遇第三方应用抢占光标时自动退避避免闪烁；
   - 退出或捕获 `SIGTERM` / `SIGINT` 信号时必恢复系统原生鼠标箭头。
 - **零权限与隐私保护**：
@@ -129,7 +130,7 @@
 | GPU Compute 管线 | **`3 Pass`** | `160×160` 预处理支撑表 + 距离场 + `16×16` 线程组融合平滑卷积（紧致 AABB Quad） |
 | 睡眠 / 锁屏 / 全屏能耗 | **`5 Hz / 0 Hz`** | 深度睡眠降至 `5Hz`（带 `0.3s` 降档滞回）；锁屏与全屏应用彻底停帧并摘除监听；`allowsNextDrawableTimeout = true` 防主线程无限等待 |
 | 音频内存与后台唤醒 | 空闲 **`0 Hz` 零唤醒 + `25s` teardown** | `22.05kHz` 单声道直连 `mainMixerNode` 懒加载；按需 `fadeTimer` 淡变完即挂起，`DispatchWorkItem` 三段式 `1.5s` `pause()` / `10s` `stop()` / `25s` 彻底释放引擎 |
-| 自动化回归测试 | **`84 / 84 PASS`** | 覆盖 16 动作、14 音频、并发锁/共享与私有资源压测、1x 像素哈希光标签名、多语言全屏白名单、后台 0Hz 挂起、毛线球 60Hz 节流与拍飞首帧重绘、多屏拓扑、零内容固定宿主同帧事务提交、低频微移光标轻量同步、菜单零延迟缩身开关、滑块去重、多类型偏好与预览首帧零甩头 |
+| 自动化回归测试 | **`88 / 88 PASS`** | 覆盖 16 动作、14 音频、并发锁/共享与私有资源压测、1x 像素哈希光标签名、多语言全屏白名单、后台 0Hz 挂起、毛线球 60Hz 节流与拍飞首帧重绘、多屏拓扑、零内容固定宿主同帧事务提交、低频微移光标轻量同步、菜单零延迟缩身开关、远控光标放行与全事件接管/按需探针门控、系统遮挡防双光标与短路回退、音量增减差异化与 `HasProperty` 多通道监听零泄漏、统一光标门控、设置窗登录项回焦观察者清零、滑块去重、多类型偏好与预览首帧零甩头 |
 
 > 注：打开设置面板后，macOS 27 系统 AppKit 控件框架会动态加载界面渲染组件缓存；关闭设置面板会立即停帧并释放预览显存与顶点缓冲。
 
@@ -162,7 +163,7 @@ SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE="my-profile" ./buil
 ### 自动化测试与离线导出
 
 ```zsh
-# 运行全部 84 项核心逻辑、并发安全、能耗与物理回归测试
+# 运行全部 88 项核心逻辑、并发安全、能耗与物理回归测试
 "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
 
 # 导出 8 方向双猫轮廓与条纹视觉验收图（1920×480）
@@ -193,7 +194,7 @@ cat-cursor/
 │   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与防双开
 │   │   ├── CatAvatarRenderer.swift         # 无状态离屏头像渲染辅助
 │   │   ├── Preferences.swift               # OSAllocatedUnfairLock 偏好存储与防抖落盘接口
-│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 84 项自动化回归测试
+│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 88 项自动化回归测试
 │   │   └── Settings/
 │   │       ├── SettingsWindowController.swift      # 4 Tab 卡片式设置面板、按 Tab 懒加载与试听令牌
 │   │       ├── SettingsWindowController+Tabs.swift # 各标签页视图构造扩展
@@ -215,7 +216,8 @@ cat-cursor/
 │   │   ├── Follower.swift                  # 16 动作状态机、摇晃识别、拍爪叠加层与渐进加速追回
 │   │   ├── ShakeDetector.swift             # 轻/重往复摇晃折返识别器
 │   │   ├── InputMonitor.swift              # 零权限按需输入监听、静止 0Hz 挂起与全屏暂停摘除
-│   │   ├── SystemVolumeWatcher.swift       # CoreAudio C 函数指针监听器（异步启停零泄漏）
+│   │   ├── RemoteInputDetector.swift       # 零权限远程桌面输入识别与物理鼠标接管恢复
+│   │   ├── SystemVolumeWatcher.swift       # CoreAudio 多通道 C 函数指针监听器（异步启停零泄漏）
 │   │   ├── WindowStateProbe.swift          # 零桥接 WindowServer 探针（多语言白名单与刘海屏兼容）
 │   │   └── YarnPhysics.swift               # 毛线球重力、弹性碰撞与 15 节拖尾物理
 │   ├── Renderer/

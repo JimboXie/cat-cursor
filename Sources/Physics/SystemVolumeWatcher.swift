@@ -2,36 +2,79 @@ import CoreAudio
 import Foundation
 import os
 
-/// CoreAudio 读取默认输出设备主音量（免权限，仅在后台 utility 队列调用）
+/// CoreAudio 读取默认输出设备主音量（免权限，优先 `'vmvc'`，回退 `VolumeScalar` 主/左右声道兼容外接设备；仅在后台 utility 队列调用）
 enum SystemVolumeReader {
+    fileprivate static let defaultDeviceAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    fileprivate static let virtualMainVolumeAddr = AudioObjectPropertyAddress(
+        mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    fileprivate static let scalarMainAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyVolumeScalar,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    fileprivate static let scalarLeftAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyVolumeScalar,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: 1
+    )
+    fileprivate static let scalarRightAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyVolumeScalar,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: 2
+    )
+    fileprivate static let muteAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+
+    private static func readFloat(_ dev: AudioDeviceID, address: AudioObjectPropertyAddress) -> Float? {
+        var addr = address
+        var vol: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &vol) == noErr, vol.isFinite else {
+            return nil
+        }
+        return vol
+    }
+
     static func read() -> Float? {
         var dev = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else {
+        var addr = defaultDeviceAddr
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
+              dev != 0 else {
             return nil
         }
-        var vol: Float32 = 0
-        size = UInt32(MemoryLayout<Float32>.size)
-        addr = AudioObjectPropertyAddress(
-            mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &vol) == noErr else {
-            return nil
+        let vol: Float?
+        if let vMain = readFloat(dev, address: virtualMainVolumeAddr) {
+            vol = vMain
+        } else if let sMain = readFloat(dev, address: scalarMainAddr) {
+            vol = sMain
+        } else {
+            let l = readFloat(dev, address: scalarLeftAddr)
+            let r = readFloat(dev, address: scalarRightAddr)
+            if let l, let r {
+                vol = max(l, r)
+            } else {
+                vol = l ?? r
+            }
         }
+        guard let resolvedVol = vol else { return nil }
         var muted: UInt32 = 0
         size = UInt32(MemoryLayout<UInt32>.size)
-        addr.mSelector = kAudioDevicePropertyMute
-        if AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &muted) == noErr, muted == 1 {
+        var mAddr = muteAddr
+        if AudioObjectGetPropertyData(dev, &mAddr, 0, nil, &size, &muted) == noErr, muted == 1 {
             return 0
         }
-        return vol
+        return resolvedVol
     }
 }
 
@@ -53,21 +96,8 @@ final class SystemVolumeWatcher {
 
     private static let registry = OSAllocatedUnfairLock(initialState: RegistryState())
 
-    private static let defaultDeviceAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    private static let volumeAddr = AudioObjectPropertyAddress(
-        mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    private static let muteAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyMute,
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain
-    )
+    private static let defaultDeviceAddr = SystemVolumeReader.defaultDeviceAddr
+    private static let muteAddr = SystemVolumeReader.muteAddr
 
     private static let defaultDeviceProc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
         guard let ptr = clientData else { return noErr }
@@ -94,19 +124,38 @@ final class SystemVolumeWatcher {
         let queue: DispatchQueue?
         let dev: AudioDeviceID
         let rmSys: Bool
-        let rmVol: Bool
+        let volAddrs: [AudioObjectPropertyAddress]
         let rmMute: Bool
     }
 
     private struct WatcherState {
         var token: UInt = 0
         var listenQueue: DispatchQueue?
+        var onDeviceBaseline: ((Float?) -> Void)?
         var onChange: ((Float) -> Void)?
         var watchedDevice: AudioDeviceID = 0
         var hasSystemListener = false
-        var hasVolumeListener = false
+        var watchedVolumeAddrs: [AudioObjectPropertyAddress] = []
         var hasMuteListener = false
         var isWatching = false
+    }
+
+    /// 按与 `SystemVolumeReader.read()` 一致的回退顺序挑选设备真正支持的音量属性
+    static func selectVolumeAddresses(hasProperty: (AudioObjectPropertyAddress) -> Bool) -> [AudioObjectPropertyAddress] {
+        if hasProperty(SystemVolumeReader.virtualMainVolumeAddr) {
+            return [SystemVolumeReader.virtualMainVolumeAddr]
+        }
+        if hasProperty(SystemVolumeReader.scalarMainAddr) {
+            return [SystemVolumeReader.scalarMainAddr]
+        }
+        var channels: [AudioObjectPropertyAddress] = []
+        if hasProperty(SystemVolumeReader.scalarLeftAddr) {
+            channels.append(SystemVolumeReader.scalarLeftAddr)
+        }
+        if hasProperty(SystemVolumeReader.scalarRightAddr) {
+            channels.append(SystemVolumeReader.scalarRightAddr)
+        }
+        return channels
     }
 
     private let state = OSAllocatedUnfairLock(initialState: WatcherState())
@@ -128,17 +177,17 @@ final class SystemVolumeWatcher {
         guard info.token != 0 else { return }
         registry.withLock { _ = $0.boxes.removeValue(forKey: info.token) }
 
-        guard let q = info.queue, (info.rmSys || info.rmVol || info.rmMute) else { return }
+        guard let q = info.queue, (info.rmSys || !info.volAddrs.isEmpty || info.rmMute) else { return }
         let token = info.token
         let dev = info.dev
         let rmSys = info.rmSys
-        let rmVol = info.rmVol
+        let volAddrs = info.volAddrs
         let rmMute = info.rmMute
         q.async {
             let clientData = UnsafeMutableRawPointer(bitPattern: token)
             if dev != 0 {
-                if rmVol {
-                    var vAddr = volumeAddr
+                for addr in volAddrs {
+                    var vAddr = addr
                     AudioObjectRemovePropertyListener(dev, &vAddr, volumeProc, clientData)
                 }
                 if rmMute {
@@ -153,7 +202,11 @@ final class SystemVolumeWatcher {
         }
     }
 
-    func start(queue: DispatchQueue, onChange: @escaping (Float) -> Void) {
+    func start(
+        queue: DispatchQueue,
+        onDeviceBaseline: ((Float?) -> Void)? = nil,
+        onChange: @escaping (Float) -> Void
+    ) {
         let token: UInt = Self.registry.withLock { reg in
             let t = reg.nextToken
             reg.nextToken &+= 1
@@ -169,15 +222,16 @@ final class SystemVolumeWatcher {
                 queue: st.listenQueue,
                 dev: st.watchedDevice,
                 rmSys: st.hasSystemListener,
-                rmVol: st.hasVolumeListener,
+                volAddrs: st.watchedVolumeAddrs,
                 rmMute: st.hasMuteListener
             )
             st.token = token
             st.listenQueue = queue
+            st.onDeviceBaseline = onDeviceBaseline
             st.onChange = onChange
             st.watchedDevice = 0
             st.hasSystemListener = false
-            st.hasVolumeListener = false
+            st.watchedVolumeAddrs = []
             st.hasMuteListener = false
             st.isWatching = false
             return prev
@@ -200,6 +254,7 @@ final class SystemVolumeWatcher {
                     if st.token == token {
                         st.token = 0
                         st.listenQueue = nil
+                        st.onDeviceBaseline = nil
                         st.onChange = nil
                     }
                 }
@@ -233,6 +288,12 @@ final class SystemVolumeWatcher {
 
     private func handleDefaultDeviceChangedOnQueue(expectedToken token: UInt) {
         rebindDefaultDeviceOnQueue(expectedToken: token)
+        let baselineCb = state.withLock { st -> ((Float?) -> Void)? in
+            guard st.token == token else { return nil }
+            return st.onDeviceBaseline
+        }
+        // 切换默认音频输出设备后静默同步基线音量，防止首次调低被误判为调高
+        baselineCb?(SystemVolumeReader.read())
     }
 
     private func handleVolumeChangedOnQueue(expectedToken token: UInt) {
@@ -246,11 +307,11 @@ final class SystemVolumeWatcher {
 
     @discardableResult
     private func rebindDefaultDeviceOnQueue(expectedToken token: UInt) -> Bool {
-        let snapshot: (oldDev: AudioDeviceID, rmVol: Bool, rmMute: Bool)? = state.withLock { st in
+        let snapshot: (oldDev: AudioDeviceID, volAddrs: [AudioObjectPropertyAddress], rmMute: Bool)? = state.withLock { st in
             guard st.token == token else { return nil }
-            let res = (st.watchedDevice, st.hasVolumeListener, st.hasMuteListener)
+            let res = (st.watchedDevice, st.watchedVolumeAddrs, st.hasMuteListener)
             st.watchedDevice = 0
-            st.hasVolumeListener = false
+            st.watchedVolumeAddrs = []
             st.hasMuteListener = false
             st.isWatching = false
             return res
@@ -259,8 +320,8 @@ final class SystemVolumeWatcher {
         let clientData = UnsafeMutableRawPointer(bitPattern: token)
 
         if snap.oldDev != 0 {
-            if snap.rmVol {
-                var vAddr = Self.volumeAddr
+            for addr in snap.volAddrs {
+                var vAddr = addr
                 AudioObjectRemovePropertyListener(snap.oldDev, &vAddr, Self.volumeProc, clientData)
             }
             if snap.rmMute {
@@ -277,17 +338,29 @@ final class SystemVolumeWatcher {
             return false
         }
 
-        var vAddr = Self.volumeAddr
-        let vOK = (AudioObjectAddPropertyListener(newDev, &vAddr, Self.volumeProc, clientData) == noErr)
+        // CoreAudio 对不存在的属性调用 AddPropertyListener 仍可能返回 noErr，必须先以 HasProperty 守卫
+        let candidateVolAddrs = Self.selectVolumeAddresses { candidate in
+            var a = candidate
+            return AudioObjectHasProperty(newDev, &a)
+        }
+        var boundVolAddrs: [AudioObjectPropertyAddress] = []
+        for addr in candidateVolAddrs {
+            var a = addr
+            if AudioObjectAddPropertyListener(newDev, &a, Self.volumeProc, clientData) == noErr {
+                boundVolAddrs.append(addr)
+            }
+        }
         var mAddr = Self.muteAddr
-        let mOK = (AudioObjectAddPropertyListener(newDev, &mAddr, Self.volumeProc, clientData) == noErr)
-        guard vOK || mOK else { return false }
+        let hasMute = AudioObjectHasProperty(newDev, &mAddr)
+        let mOK = hasMute && (AudioObjectAddPropertyListener(newDev, &mAddr, Self.volumeProc, clientData) == noErr)
+        guard !boundVolAddrs.isEmpty || mOK else { return false }
 
         let boundDev = newDev
+        let committedVolAddrs = boundVolAddrs
         let committed = state.withLock { st -> Bool in
             guard st.token == token else { return false }
             st.watchedDevice = boundDev
-            st.hasVolumeListener = vOK
+            st.watchedVolumeAddrs = committedVolAddrs
             st.hasMuteListener = mOK
             st.isWatching = true
             return true
@@ -295,8 +368,8 @@ final class SystemVolumeWatcher {
         if committed { return true }
 
         // 并发 stop()/start() 已替换 token，立刻移除刚挂上的 C 监听器
-        if vOK {
-            var rmV = Self.volumeAddr
+        for addr in committedVolAddrs {
+            var rmV = addr
             AudioObjectRemovePropertyListener(newDev, &rmV, Self.volumeProc, clientData)
         }
         if mOK {
@@ -314,15 +387,16 @@ final class SystemVolumeWatcher {
                 queue: st.listenQueue,
                 dev: st.watchedDevice,
                 rmSys: st.hasSystemListener,
-                rmVol: st.hasVolumeListener,
+                volAddrs: st.watchedVolumeAddrs,
                 rmMute: st.hasMuteListener
             )
             st.token = 0
             st.listenQueue = nil
+            st.onDeviceBaseline = nil
             st.onChange = nil
             st.watchedDevice = 0
             st.hasSystemListener = false
-            st.hasVolumeListener = false
+            st.watchedVolumeAddrs = []
             st.hasMuteListener = false
             st.isWatching = false
             return info

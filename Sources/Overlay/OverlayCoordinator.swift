@@ -67,6 +67,26 @@ final class OverlayCoordinator {
         (running, isDisplayAsleep, isSessionLocked, pausedForFullscreen, lastFullscreenDetected)
     }
 
+    static func resolveHideNativeCursor(
+        hideNativeCursorPref: Bool,
+        remoteInputActive: Bool,
+        running: Bool,
+        systemSuspended: Bool,
+        pausedForFullscreen: Bool
+    ) -> Bool {
+        hideNativeCursorPref && !remoteInputActive && running && !systemSuspended && !pausedForFullscreen
+    }
+
+    private func shouldHideNativeCursor(remoteInputActive: Bool) -> Bool {
+        Self.resolveHideNativeCursor(
+            hideNativeCursorPref: preferences.hideNativeCursor,
+            remoteInputActive: remoteInputActive,
+            running: running,
+            systemSuspended: isSystemSuspended,
+            pausedForFullscreen: pausedForFullscreen
+        )
+    }
+
     private var resolvedPanelAlpha: CGFloat {
         (follower.typingHidden && follower.typingAlpha <= 0.01) ? 0.0 : CGFloat(follower.typingAlpha)
     }
@@ -412,7 +432,7 @@ final class OverlayCoordinator {
                 pointer: ptr,
                 screenFrame: scrInfo?.frame,
                 screenScale: scrInfo?.scale ?? 2.0,
-                hideRequested: self.preferences.hideNativeCursor && self.running && !paused,
+                hideRequested: self.shouldHideNativeCursor(remoteInputActive: self.inputMonitor.isRemoteInputActive),
                 typingHidden: self.follower.typingHidden,
                 deferLayerCommit: true
             )
@@ -582,7 +602,7 @@ final class OverlayCoordinator {
                             pointer: ptr,
                             screenFrame: scrInfo?.frame,
                             screenScale: scrInfo?.scale ?? 2.0,
-                            hideRequested: true,
+                            hideRequested: shouldHideNativeCursor(remoteInputActive: inputMonitor.isRemoteInputActive),
                             typingHidden: false,
                             deferLayerCommit: false
                         )
@@ -753,7 +773,7 @@ final class OverlayCoordinator {
                         pointer: sample.position,
                         screenFrame: screenManager.activeScreenInfo?.frame,
                         screenScale: screenScale,
-                        hideRequested: prefs.hideNativeCursor && running && !isSystemSuspended && !pausedForFullscreen,
+                        hideRequested: shouldHideNativeCursor(remoteInputActive: sample.remoteInputActive),
                         typingHidden: true,
                         deferLayerCommit: false
                     )
@@ -779,7 +799,7 @@ final class OverlayCoordinator {
                 pointer: sample.position,
                 screenFrame: screenManager.activeScreenInfo?.frame,
                 screenScale: screenScale,
-                hideRequested: prefs.hideNativeCursor && running && !isSystemSuspended && !pausedForFullscreen,
+                hideRequested: shouldHideNativeCursor(remoteInputActive: sample.remoteInputActive),
                 typingHidden: follower.typingHidden,
                 pointerSpeedPtPerSec: follower.pointerSpeedPtPerSec,
                 deferLayerCommit: true

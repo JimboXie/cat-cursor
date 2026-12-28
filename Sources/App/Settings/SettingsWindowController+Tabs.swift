@@ -10,11 +10,11 @@ extension SettingsWindowController {
         let enSw = SettingsUI.makeSwitch(preferences.enabled, target: self, action: #selector(onEnabledSwitch(_:)))
         enabledSwitch = enSw
 
-        let loginAvailable = (SMAppService.mainApp.status == .enabled)
-        let loginSw = SettingsUI.makeSwitch(loginAvailable, target: self, action: #selector(onLoginItemSwitch(_:)))
+        let loginSw = SettingsUI.makeSwitch(false, target: self, action: #selector(onLoginItemSwitch(_:)))
         loginItemSwitch = loginSw
         let loginRow = SettingsUI.makeRow(title: "开机自启动", subtitle: "登录 macOS 后自动在菜单栏运行", right: loginSw)
         loginItemSubtitle = loginRow.subtitleLabel
+        refreshLoginItemStatus()
 
         let keyBadge = SettingsUI.makeShortcutBadge("⌃⌥⌘C")
         stack.addArrangedSubview(SettingsUI.makeCard(rows: [
@@ -290,8 +290,8 @@ extension SettingsWindowController {
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("触发场景与试听（跟随当前猫外观音调）"))
         let soundRows: [NSView] = [
-            SettingsUI.makeRow(title: "大声喵叫 (meow1~4)", subtitle: "调节系统音量时随机播放（4 段变化）", right: makePreviewBtn("试听", kind: .meowLoud)).view,
-            SettingsUI.makeRow(title: "轻声咪叫 (mew1~2)", subtitle: "开启音效等轻提醒时随机播放", right: makePreviewBtn("试听", kind: .meowSoft)).view,
+            SettingsUI.makeRow(title: "大声喵叫 (meow1~4)", subtitle: "调高系统音量时随机播放（4 段变化）", right: makePreviewBtn("试听", kind: .meowLoud)).view,
+            SettingsUI.makeRow(title: "轻声咪叫 (mew1~2)", subtitle: "调低系统音量或开启音效时随机播放", right: makePreviewBtn("试听", kind: .meowSoft)).view,
             SettingsUI.makeRow(title: "拍爪声 (pat / pats)", subtitle: "左/右键单爪拍击，中键双爪齐拍", right: makeBtnPair([("单爪", .pat), ("双爪", .pats)])).view,
             SettingsUI.makeRow(title: "开心打呼噜 (purr 循环)", subtitle: "轻柔往复晃动鼠标转圈撒娇时循环播放", right: makePreviewBtn("试听", kind: .purr)).view,
             SettingsUI.makeRow(title: "翻滚滚动声 (roll 循环)", subtitle: "滑动鼠标滚轮或触控板翻滚时循环播放", right: makePreviewBtn("试听", kind: .roll)).view,
@@ -316,7 +316,7 @@ extension SettingsWindowController {
 
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")
         nameLbl.font = .systemFont(ofSize: 22, weight: .bold)
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.4"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.5"
         #if arch(arm64)
         let archStr = "arm64"
         #elseif arch(x86_64)

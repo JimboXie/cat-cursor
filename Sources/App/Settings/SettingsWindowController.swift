@@ -71,6 +71,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var isAboutIconLoadedForTest: Bool { aboutIconView?.image != nil }
     var playingPreviewKindForTest: SoundPreviewKind? { playingPreviewKind }
     var previewSessionTokenForTest: UInt64 { previewSessionToken }
+    var windowObserverCountForTest: Int { windowObservers.count }
 
     func beginPreviewSessionForTest(_ kind: SoundPreviewKind) -> UInt64 {
         previewSessionToken &+= 1
@@ -150,6 +151,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 self?.updatePreviewPlaybackState()
             }
             windowObservers.append(obs)
+        }
+        windowObservers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
+            self?.refreshLoginItemStatus()
+        })
+        windowObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshLoginItemStatus()
+        })
+    }
+
+    func refreshLoginItemStatus() {
+        let status = SMAppService.mainApp.status
+        loginItemSwitch?.state = (status == .enabled) ? .on : .off
+        if status == .requiresApproval {
+            loginItemSubtitle?.stringValue = "请在「系统设置 → 登录项」中允许 Cat Cursor"
+            loginItemSubtitle?.textColor = .systemOrange
+        } else {
+            loginItemSubtitle?.stringValue = "登录 macOS 后自动在菜单栏运行"
+            loginItemSubtitle?.textColor = .secondaryLabelColor
         }
     }
 
@@ -449,16 +468,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func onLoginItemSwitch(_ sender: NSSwitch) {
+        let service = SMAppService.mainApp
         do {
             if sender.state == .on {
-                try SMAppService.mainApp.register()
+                if service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                    refreshLoginItemStatus()
+                    return
+                }
+                try service.register()
+                if service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                    refreshLoginItemStatus()
+                    return
+                }
             } else {
-                try SMAppService.mainApp.unregister()
+                try service.unregister()
             }
-            loginItemSubtitle?.stringValue = "登录 macOS 后自动在菜单栏运行"
-            loginItemSubtitle?.textColor = .secondaryLabelColor
+            refreshLoginItemStatus()
         } catch {
-            sender.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+            sender.state = (service.status == .enabled) ? .on : .off
             loginItemSubtitle?.stringValue = "需放入 /Applications 目录后才能注册开机启动"
             loginItemSubtitle?.textColor = .systemOrange
         }

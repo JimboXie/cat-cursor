@@ -129,6 +129,9 @@ final class PointerOverlay {
     private var panel: OverlayPanelBase?
     private var dotLayer: CALayer?
     private var glyphLayer: CALayer?
+    private var occlusionObserver: NSObjectProtocol?
+    private var occludedBySystem = false
+    private var lastHideRequested = false
 
     private var arrowSignature: String
     private var glyphCache: [String: CachedCursorGlyph] = [:]
@@ -169,9 +172,48 @@ final class PointerOverlay {
     var hostFrameSetCountForTest: Int { hostFrameSetCount }
     var hasPendingCommitForTest: Bool { hasPendingLayoutCommit }
     var hasPendingHostFrameForTest: Bool { pendingHostFrame != nil }
+    var isOccludedBySystemForTest: Bool { occludedBySystem }
+    var hasOcclusionObserverForTest: Bool { occlusionObserver != nil }
+    var appliedAlphaForTest: CGFloat { panel?.alphaValue ?? -1 }
 
     init() {
         arrowSignature = Self.computeSignature(of: NSCursor.arrow)
+    }
+
+    deinit {
+        restore()
+    }
+
+    /// 浮窗被系统界面（如控制中心编辑态）遮挡时 0ms 安全交还原生光标并同步透明，防止指针消失或双光标重影
+    func handleOcclusionStateChange(isVisible: Bool, occlusionVisible: Bool, applySystemPointer: Bool = true) {
+        let blocked = !isVisible || !occlusionVisible
+        guard blocked != occludedBySystem else { return }
+        occludedBySystem = blocked
+        if blocked {
+            if let p = panel, lastAlpha != 0.0 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                p.alphaValue = 0.0
+                CATransaction.commit()
+                lastAlpha = 0.0
+                pendingAlpha = 0.0
+            }
+            if applySystemPointer {
+                SystemPointer.show()
+            }
+        } else {
+            if shown && lastHideRequested && !wasTypingHidden, let p = panel, lastAlpha != 1.0 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                p.alphaValue = 1.0
+                CATransaction.commit()
+                lastAlpha = 1.0
+                pendingAlpha = 1.0
+            }
+            if applySystemPointer && shown && lastHideRequested {
+                SystemPointer.hide(forceCheck: true)
+            }
+        }
     }
 
     private func ensurePanel(hostFrame: CGRect?) -> (OverlayPanelBase, CALayer, CALayer) {
@@ -240,6 +282,21 @@ final class PointerOverlay {
         panel = p
         dotLayer = d
         glyphLayer = g
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        occludedBySystem = false
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: p,
+            queue: .main
+        ) { [weak self, weak p] _ in
+            guard let self, let p else { return }
+            self.handleOcclusionStateChange(
+                isVisible: p.isVisible,
+                occlusionVisible: p.occlusionState.contains(.visible)
+            )
+        }
         lastSignature = ""
         lastScale = 0
         lastCursorSeed = Int32.min
@@ -349,7 +406,7 @@ final class PointerOverlay {
 
     /// 供 App 激活/跨屏时立即补检系统光标隐藏状态
     func forceCursorHideCheck() {
-        guard shown else { return }
+        guard shown, !occludedBySystem else { return }
         SystemPointer.hide(forceCheck: true)
     }
 
@@ -379,12 +436,16 @@ final class PointerOverlay {
         deferLayerCommit: Bool = false
     ) {
         let shouldHide = hideRequested && SystemPointer.isAvailable
+        lastHideRequested = shouldHide
         guard shouldHide else {
             restore()
             return
         }
 
         _ = ensurePanel(hostFrame: screenFrame)
+        if occludedBySystem, let p = panel, p.isVisible && p.occlusionState.contains(.visible) {
+            occludedBySystem = false
+        }
         let now = CACurrentMediaTime()
 
         // 从打字隐藏恢复时立即补检系统光标与刷新语义光标
@@ -392,6 +453,17 @@ final class PointerOverlay {
         wasTypingHidden = typingHidden
 
         let localPos = computeLocalPosition(pointer: pointer, screenScale: screenScale)
+        // 遮挡态直接短路：跳过语义光标轮询与任何 SystemPointer.hide，并同步保持透明避免双光标
+        if occludedBySystem {
+            SystemPointer.show()
+            pendingLocalPos = localPos
+            pendingAlpha = 0.0
+            if !shown { pendingOrderFront = true }
+            hasPendingLayoutCommit = true
+            if !deferLayerCommit { commitPendingLayerLayoutIfNeeded() }
+            return
+        }
+
         if typingHidden {
             SystemPointer.hide(forceCheck: false)
             pendingLocalPos = localPos
@@ -525,6 +597,12 @@ final class PointerOverlay {
 
     func restore() {
         SystemPointer.show()
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            occlusionObserver = nil
+        }
+        occludedBySystem = false
+        lastHideRequested = false
         if let g = glyphLayer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)

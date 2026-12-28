@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 84 项断言：第 1~24 组含 28 项，#29~#84 各 1 项）
+    /// 自动化全链路自检（共 87 项断言：第 1~24 组含 28 项，#29~#87 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -2117,6 +2117,126 @@ enum DiagnosticsRunner {
         check(
             defaultShrinkOn && strOffOk && strOnOk && writeOffOk && shrunkFast && restoredFast && burstOk,
             "菜单自动缩小偏好开关、快速缩身回弹与事件驱动探测决策通过 (def=\(defaultShrinkOn), shrink=\(String(format: "%.3f", f84.shrinkFactor)), shrunkFast=\(shrunkFast), restoredFast=\(restoredFast), burst=\(burstOk))"
+        )
+
+        // 85. RemoteInputDetector 远控进程识别、PID 缓存、滚轮/中键/右拖接管恢复与活跃态按需单帧探针门控
+        var rd85 = RemoteInputDetector()
+        let namesOk85 = RemoteInputDetector.isRemoteProcessName("ToDesk")
+            && RemoteInputDetector.isRemoteProcessName("SunloginClient")
+            && RemoteInputDetector.isRemoteProcessName("RustDesk")
+            && RemoteInputDetector.isRemoteProcessName("UURemoteServer")
+            && RemoteInputDetector.isRemoteProcessName("screensharingd")
+            && !RemoteInputDetector.isRemoteProcessName("Finder")
+            && !RemoteInputDetector.isRemoteProcessName("WindowServer")
+            && !RemoteInputDetector.isRemoteProcessName("")
+        var resolveCalls85 = 0
+        let resolver85: (pid_t) -> String = { pid in
+            resolveCalls85 += 1
+            if pid == 9001 { return "ToDesk_Service" }
+            if pid == 9002 { return "WindowServer" }
+            return "Finder"
+        }
+        let rActive1 = rd85.inspect(pid: 9001, eventType: .mouseMoved, hasMoveDelta: true, hidSecondsSinceMove: 99, now: 10.0, processNameResolver: resolver85)
+        let rActive2 = rd85.inspect(pid: 9001, eventType: .mouseMoved, hasMoveDelta: true, hidSecondsSinceMove: 99, now: 10.1, processNameResolver: resolver85)
+        let cacheHitOk85 = (resolveCalls85 == 1)
+        let stayRemoteSoon85 = rd85.inspect(pid: 0, eventType: .mouseMoved, hasMoveDelta: true, hidSecondsSinceMove: 0.01, now: 10.3, processNameResolver: resolver85)
+        let localBack85 = !rd85.inspect(pid: 9002, eventType: .mouseMoved, hasMoveDelta: true, hidSecondsSinceMove: 0.01, now: 10.8, processNameResolver: resolver85)
+        _ = rd85.inspect(pid: 9001, eventType: .leftMouseDown, hasMoveDelta: false, hidSecondsSinceMove: 99, now: 20.0, processNameResolver: resolver85)
+        let takeoverOk85 = rd85.checkLocalHardwareTakeover(hidSecondsSinceMove: 0.02, now: 20.2)
+            && !rd85.checkLocalHardwareTakeover(hidSecondsSinceMove: 0.02, now: 20.8)
+        _ = rd85.inspect(pid: 9001, eventType: .leftMouseDown, hasMoveDelta: false, hidSecondsSinceMove: 99, now: 30.0, processNameResolver: resolver85)
+        let scrollBack85 = !rd85.inspect(pid: 0, eventType: .scrollWheel, hasMoveDelta: true, hidSecondsSinceMove: 0.01, now: 30.8, processNameResolver: resolver85)
+        _ = rd85.inspect(pid: 9001, eventType: .leftMouseDown, hasMoveDelta: false, hidSecondsSinceMove: 99, now: 40.0, processNameResolver: resolver85)
+        let otherClickBack85 = !rd85.inspect(pid: 0, eventType: .otherMouseDown, hasMoveDelta: false, hidSecondsSinceMove: 0.01, now: 40.8, processNameResolver: resolver85)
+        _ = rd85.inspect(pid: 9001, eventType: .leftMouseDown, hasMoveDelta: false, hidSecondsSinceMove: 99, now: 50.0, processNameResolver: resolver85)
+        let rightDragBack85 = !rd85.inspect(pid: 0, eventType: .rightMouseDragged, hasMoveDelta: true, hidSecondsSinceMove: 0.01, now: 50.8, processNameResolver: resolver85)
+        let probeGateOk85 = InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: false, remoteActive: false, probeActive: false, posMoved: true, now: 5.0, lastCheckTime: 4.5, cooldownUntil: 0)
+            && !InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: true, remoteActive: false, probeActive: false, posMoved: true, now: 5.0, lastCheckTime: 4.5, cooldownUntil: 0)
+            && !InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: false, remoteActive: true, probeActive: false, posMoved: true, now: 5.0, lastCheckTime: 4.5, cooldownUntil: 0)
+            && !InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: false, remoteActive: false, probeActive: true, posMoved: true, now: 5.0, lastCheckTime: 4.5, cooldownUntil: 0)
+            && !InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: false, remoteActive: false, probeActive: false, posMoved: false, now: 5.0, lastCheckTime: 4.5, cooldownUntil: 0)
+            && !InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: false, remoteActive: false, probeActive: false, posMoved: true, now: 5.0, lastCheckTime: 4.85, cooldownUntil: 0)
+            && !InputMonitor.shouldTriggerRemoteMoveProbe(moveWakeEnabled: false, remoteActive: false, probeActive: false, posMoved: true, now: 5.0, lastCheckTime: 4.0, cooldownUntil: 5.5)
+        check(
+            namesOk85 && rActive1 && rActive2 && cacheHitOk85 && stayRemoteSoon85 && localBack85 && takeoverOk85 && scrollBack85 && otherClickBack85 && rightDragBack85 && probeGateOk85,
+            "RemoteInputDetector 远控识别、PID 缓存、全事件接管与探针门控通过 (names=\(namesOk85), cacheCalls=\(resolveCalls85), back=\(localBack85), scroll=\(scrollBack85), other=\(otherClickBack85), rdrag=\(rightDragBack85), probe=\(probeGateOk85))"
+        )
+
+        // 86. PointerOverlay 系统遮挡状态机（含透明防双光标、短路保护）与观察者生命周期
+        let po86 = PointerOverlay()
+        po86.updateLayoutForTest(pointer: CGPoint(x: 300, y: 300), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, deferLayerCommit: false)
+        let obsAdded86 = po86.hasOcclusionObserverForTest && !po86.isOccludedBySystemForTest
+        po86.handleOcclusionStateChange(isVisible: true, occlusionVisible: false, applySystemPointer: false)
+        let occludedSet86 = po86.isOccludedBySystemForTest && po86.appliedAlphaForTest == 0.0
+        po86.forceCursorHideCheck()
+        po86.update(dt: 0.016, pointer: CGPoint(x: 360, y: 320), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingHidden: false, deferLayerCommit: false)
+        let stillOccluded86 = po86.isOccludedBySystemForTest && po86.appliedAlphaForTest == 0.0
+        po86.handleOcclusionStateChange(isVisible: true, occlusionVisible: true, applySystemPointer: false)
+        let occludedClear86 = !po86.isOccludedBySystemForTest
+        po86.restore()
+        let obsRemoved86 = !po86.hasOcclusionObserverForTest && !po86.isOccludedBySystemForTest
+        check(
+            obsAdded86 && occludedSet86 && stillOccluded86 && occludedClear86 && obsRemoved86,
+            "PointerOverlay 系统遮挡防双光标、短路保护与观察者生命周期通过 (add=\(obsAdded86), occ=\(occludedSet86), short=\(stillOccluded86), clear=\(occludedClear86), rm=\(obsRemoved86))"
+        )
+
+        // 87. 音量增减差异化喵叫（调高大声/调低轻声）+ SystemVolumeWatcher 多通道 HasProperty 回退与零泄漏
+        let f87 = Follower()
+        var meowLouds87: [Float] = []
+        f87.onMeow = { meowLouds87.append($0) }
+        f87.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        var volUp87 = MouseSample(position: CGPoint(x: 400, y: 400))
+        volUp87.volumeChanged = 0.7; volUp87.volumeIncreased = true
+        f87.step(dt: 0.016, sample: volUp87, scale: 1.16, hideTyping: false)
+        var volDown87 = MouseSample(position: CGPoint(x: 400, y: 400))
+        volDown87.volumeChanged = 0.5; volDown87.volumeIncreased = false
+        f87.step(dt: 0.016, sample: volDown87, scale: 1.16, hideTyping: false)
+        let loudDiffOk87 = meowLouds87.count == 2 && meowLouds87[0] > 0.5 && meowLouds87[1] <= 0.5
+
+        let vmvcSel = SystemVolumeWatcher.selectVolumeAddresses { _ in true }
+        let sMainSel = SystemVolumeWatcher.selectVolumeAddresses { $0.mSelector != 0x766D7663 }
+        let lrSel = SystemVolumeWatcher.selectVolumeAddresses { $0.mSelector == kAudioDevicePropertyVolumeScalar && ($0.mElement == 1 || $0.mElement == 2) }
+        let noneSel = SystemVolumeWatcher.selectVolumeAddresses { _ in false }
+        let selectOk87 = (vmvcSel.count == 1 && vmvcSel[0].mSelector == 0x766D7663)
+            && (sMainSel.count == 1 && sMainSel[0].mSelector == kAudioDevicePropertyVolumeScalar && sMainSel[0].mElement == kAudioObjectPropertyElementMain)
+            && (lrSel.count == 2 && lrSel[0].mElement == 1 && lrSel[1].mElement == 2)
+            && noneSel.isEmpty
+
+        let wQ87 = DispatchQueue(label: "catcursor.test.vol.multichannel")
+        let w87 = SystemVolumeWatcher()
+        for _ in 0..<2 {
+            w87.start(queue: wQ87, onDeviceBaseline: { _ in }) { _ in }
+            wQ87.sync {}
+            _ = w87.rebindForTest()
+            w87.stop()
+            wQ87.sync {}
+        }
+        let regClean87 = (SystemVolumeWatcher.activeRegistryCountForTest == 0)
+        check(
+            loudDiffOk87 && selectOk87 && regClean87,
+            "音量增减差异化喵叫、多通道 HasProperty 回退与零泄漏通过 (louds=\(meowLouds87), sel=\(selectOk87), regClean=\(regClean87))"
+        )
+
+        // 88. OverlayCoordinator 统一隐藏光标门控与 SettingsWindowController 登录项回焦观察者清零
+        let hideGateOk88 = OverlayCoordinator.resolveHideNativeCursor(hideNativeCursorPref: true, remoteInputActive: false, running: true, systemSuspended: false, pausedForFullscreen: false)
+            && !OverlayCoordinator.resolveHideNativeCursor(hideNativeCursorPref: false, remoteInputActive: false, running: true, systemSuspended: false, pausedForFullscreen: false)
+            && !OverlayCoordinator.resolveHideNativeCursor(hideNativeCursorPref: true, remoteInputActive: true, running: true, systemSuspended: false, pausedForFullscreen: false)
+            && !OverlayCoordinator.resolveHideNativeCursor(hideNativeCursorPref: true, remoteInputActive: false, running: false, systemSuspended: false, pausedForFullscreen: false)
+            && !OverlayCoordinator.resolveHideNativeCursor(hideNativeCursorPref: true, remoteInputActive: false, running: true, systemSuspended: true, pausedForFullscreen: false)
+            && !OverlayCoordinator.resolveHideNativeCursor(hideNativeCursorPref: true, remoteInputActive: false, running: true, systemSuspended: false, pausedForFullscreen: true)
+        let obsSuite88 = "local.catcursor.loginobs"
+        guard let obsDefaults88 = makeIsolatedDefaults(obsSuite88) else {
+            print("[FAIL] 无法创建设置观察者测试 UserDefaults suite")
+            return 1
+        }
+        let sc88 = SettingsWindowController(preferences: Preferences(defaults: obsDefaults88), soundEngine: SoundEngine())
+        let obsRegistered88 = sc88.windowObserverCountForTest == 5
+        sc88.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: sc88.window))
+        let obsCleared88 = sc88.windowObserverCountForTest == 0
+        obsDefaults88.removePersistentDomain(forName: obsSuite88)
+        check(
+            hideGateOk88 && obsRegistered88 && obsCleared88,
+            "统一隐藏光标门控与设置窗回焦观察者清零通过 (gate=\(hideGateOk88), reg=\(obsRegistered88), clr=\(obsCleared88))"
         )
 
         SoundEngine.shared.stopAll(wait: true)
