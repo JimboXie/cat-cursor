@@ -606,7 +606,7 @@ final class OverlayCoordinator {
         renderer.draw(solvedFrame, in: panel.metalView.metalLayer, renderGate: panel.renderGate)
     }
 
-    private func stepAndRender(now: CFTimeInterval, fromLowRateTimer: Bool) {
+    private func stepAndRender(now: CFTimeInterval, fromLowRateTimer: Bool, overrideSample: MouseSample? = nil) {
         autoreleasepool {
             let rawDt = lastTime == 0 ? (1.0 / 60.0) : max(0.001, now - lastTime)
             let dt = min(0.05, rawDt)
@@ -615,7 +615,7 @@ final class OverlayCoordinator {
 
             let prefs = preferences
             let shouldPollTyping = prefs.hideTyping && !follower.typingHidden && follower.idleDuration > 0.2
-            let sample = inputMonitor.sample(dt: dt, shouldPollTyping: shouldPollTyping)
+            let sample = overrideSample ?? inputMonitor.sample(dt: dt, shouldPollTyping: shouldPollTyping)
 
             var switchedScreen: ScreenPanelManager.CachedScreen?
             if let targetInfo = screenManager.screenContaining(sample.position) {
@@ -717,9 +717,12 @@ final class OverlayCoordinator {
                 || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll
                 || (!isResting && follower.idleDuration < 1.2)
             let targetHz: Float
-            if follower.typingHidden {
-                // 淡出阶段保持 60Hz 平滑，全透明后直降 2Hz
-                targetHz = follower.typingAlpha > 0.01 ? min(60, maxHz) : 2.0
+            // 打字淡出与复显淡入均保持 60Hz 丝滑过渡，全透明稳态降至 2Hz
+            let typingFading = (follower.typingHidden && follower.typingAlpha > 0.01) || (!follower.typingHidden && follower.typingAlpha < 0.99)
+            if typingFading {
+                targetHz = min(60, maxHz)
+            } else if follower.typingHidden {
+                targetHz = 2.0
             } else if active {
                 targetHz = min(120, max(50, maxHz))
             } else if follower.state == .sleep {
@@ -793,15 +796,15 @@ final class OverlayCoordinator {
         }
     }
 
-    /// 供回归测试驱动真实打字隐身快捷路径，检验 `CatPanel.alphaValue` 精确归零与循环音终止
-    func runTypingHiddenShortcutCheckForTest(now: CFTimeInterval) -> (panelAlpha: CGFloat, loopState: ClipId?) {
+    /// 供回归测试驱动真实打字隐身快捷路径，传入静止样本消除物理鼠标干扰
+    func runTypingHiddenShortcutCheckForTest(now: CFTimeInterval, pointer: CGPoint) -> (panelAlpha: CGFloat, loopState: ClipId?) {
         let cur = activePanel
         cur.alphaValue = 0.011
         lastAppliedPanelAlpha = 0.011
         lastSyncLoopState = .sleep
         lastSyncSleepWithin14s = true
         sleepEnteredAt = now - 2.0
-        stepAndRender(now: now, fromLowRateTimer: true)
+        stepAndRender(now: now, fromLowRateTimer: true, overrideSample: MouseSample(position: pointer))
         return (cur.alphaValue, lastSyncLoopState)
     }
 }

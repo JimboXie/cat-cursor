@@ -1598,7 +1598,7 @@ enum DiagnosticsRunner {
         for _ in 0..<60 {
             t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr), scale: 1.16, hideTyping: true)
         }
-        let shortcutRes = t63OC.runTypingHiddenShortcutCheckForTest(now: CACurrentMediaTime())
+        let shortcutRes = t63OC.runTypingHiddenShortcutCheckForTest(now: CACurrentMediaTime(), pointer: curPtr)
         Thread.sleep(forTimeInterval: 0.12)
         let alphaZeroed = (shortcutRes.panelAlpha == 0.0)
         let loopTurnedOff = (shortcutRes.loopState == .idle)
