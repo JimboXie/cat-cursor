@@ -343,7 +343,7 @@ final class Follower {
             }
             typingHidden = true
         }
-        if pointerActive || s.leftClicks > 0 || s.rightClicks > 0 || s.otherClicks > 0 || abs(s.scrollDelta) > 0.5 {
+        if !hideTyping || pointerActive || s.leftClicks > 0 || s.rightClicks > 0 || s.otherClicks > 0 || abs(s.scrollDelta) > 0.5 {
             typingHidden = false
         }
         let targetTypingAlpha: Float = typingHidden ? 0.0 : 1.0

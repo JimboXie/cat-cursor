@@ -640,7 +640,7 @@ final class OverlayCoordinator {
             let screenScale = screenManager.activeScreenInfo?.scale ?? 2.0
 
             // 打字全透明稳态快捷路径：精确归零主浮窗 alphaValue（触发 WindowServer 剔除）并停止音频循环
-            let alreadyFullyHidden = follower.typingHidden && follower.typingAlpha <= 0.01 && !yarnPanel.isMoving && switchedScreen == nil
+            let alreadyFullyHidden = prefs.hideTyping && follower.typingHidden && follower.typingAlpha <= 0.01 && !yarnPanel.isMoving && switchedScreen == nil
             if alreadyFullyHidden && sample.leftClicks == 0 && sample.rightClicks == 0 && sample.otherClicks == 0 && abs(sample.scrollDelta) < 0.5 && sample.volumeChanged == nil {
                 let wakeMove = follower.distanceFromTypingAnchor(sample.position) > 2.0
                 if !wakeMove {

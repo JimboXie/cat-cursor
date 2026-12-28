@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 66 项断言：第 1~24 组含 28 项，#29~#66 各 1 项）
+    /// 自动化全链路自检（共 67 项断言：第 1~24 组含 28 项，#29~#67 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -760,7 +760,7 @@ enum DiagnosticsRunner {
             && !InputMonitor.shouldIgnoreLocalEvent(windowLevelRaw: nil)
         check(shrinkOk && previewOk && filterOk, "缓冲容量收缩 + 预览防阻塞释放 + 本地设置窗过滤通过 (shrink=\(shrinkOk), preview=\(previewOk), filter=\(filterOk))")
 
-        // 注：上述 1~24 组共含 28 项 check 断言，以下按全局断言序号从 #29 顺排至 #66
+        // 注：上述 1~24 组共含 28 项 check 断言，以下按全局断言序号从 #29 顺排至 #67
         // 29. SkeletonSolver.depthAt 9 部位 AABB 剪枝与暴力全扫描等价性校验（16 动作多点 + 多种 skipMask）
         var depthEquivOk = true
         var maxDepthErr: Float = 0
@@ -1657,6 +1657,23 @@ enum DiagnosticsRunner {
         let sigArrow2 = PointerOverlay.computeSignature(of: .arrow)
         let sigSet = Set(allCursors.map { PointerOverlay.computeSignature(of: $0) })
         check(sigArrow1 == sigArrow2 && !sigArrow1.hasPrefix("0x0@") && sigSet.count == allCursors.count, "PointerOverlay 固定 1x 像素哈希稳定且 11 款零碰撞 (\(sigSet.count)/\(allCursors.count))")
+
+        // 67. 试听加载失败早退音量精确回落 + 关闭 hideTyping 开关即刻退出打字隐身
+        let t67Snd = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.15))
+        let volRec = t67Snd.simulateAbortedPreviewVolumeRecoveryForTest()
+        let volRecoveredOk = abs(volRec.restoredVolume - 0.15) < 1e-4 && volRec.scheduledIdle
+        t67Snd.stopAll(wait: true)
+
+        let fHideOff = Follower()
+        fHideOff.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        for _ in 0..<25 {
+            fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: true)
+        }
+        fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), keyPresses: 1), scale: 1.16, hideTyping: true)
+        let enteredHidden = fHideOff.typingHidden
+        fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
+        let exitedOnToggleOff = enteredHidden && !fHideOff.typingHidden
+        check(volRecoveredOk && exitedOnToggleOff, "试听失败早退音量恢复(0.15)与关闭打字隐藏即刻复显通过 (vol=\(String(format: "%.2f", volRec.restoredVolume)), sched=\(volRec.scheduledIdle), exited=\(exitedOnToggleOff))")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

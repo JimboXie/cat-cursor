@@ -270,6 +270,8 @@ final class SoundEngine {
         if !cfgSoundEnabled && !loopPlaying {
             teardownEngineLocked()
         } else {
+            // 恢复可能被试听抬高的主音量，再排程空闲回收
+            engine?.mainMixerNode.outputVolume = desiredOutputVolumeLocked()
             scheduleIdleLifecycleLocked()
         }
     }
@@ -484,7 +486,8 @@ final class SoundEngine {
         shortNodes[idx].player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
 
         guard ensureEngineRunningBeforePlayLocked() else {
-            shortNodes[idx].playToken = 0
+            // 失败路径已 teardown 清空 shortNodes，必须做越界保护
+            if shortNodes.indices.contains(idx) { shortNodes[idx].playToken = 0 }
             return
         }
         shortNodes[idx].player.play()
@@ -734,7 +737,7 @@ final class SoundEngine {
                     lp.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
                     lp.volume = 0.01
                     guard self.ensureEngineRunningBeforePlayLocked() else {
-                        eng.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        // 引擎已 teardown，不再触碰已卸载的局部 eng
                         if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                         return
                     }
@@ -792,8 +795,7 @@ final class SoundEngine {
                     self.shortNodes[idx].player.volume = 1.0
                     self.shortNodes[idx].player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
                     guard self.ensureEngineRunningBeforePlayLocked() else {
-                        self.shortNodes[idx].playToken = 0
-                        eng.mainMixerNode.outputVolume = self.cfgSoundEnabled ? self.cfgVolume : 0
+                        if self.shortNodes.indices.contains(idx) { self.shortNodes[idx].playToken = 0 }
                         if let cb = onFinish { DispatchQueue.main.async(execute: cb) }
                         return
                     }
@@ -930,6 +932,16 @@ final class SoundEngine {
         queue.sync {
             guard isSetup else { return }
             teardownEngineLocked()
+        }
+    }
+
+    /// 供回归测试校验试听抬高音量后加载失败早退时主音量精确回落至 cfgVolume
+    func simulateAbortedPreviewVolumeRecoveryForTest() -> (restoredVolume: Float, scheduledIdle: Bool) {
+        queue.sync {
+            guard startEngineIfNeededLocked(), let eng = engine else { return (-1, false) }
+            eng.mainMixerNode.outputVolume = max(0.4, cfgVolume)
+            recoverFromAbortedPlayLocked()
+            return (engine?.mainMixerNode.outputVolume ?? -1, pauseWork != nil || stopWork != nil || teardownWork != nil)
         }
     }
 }
