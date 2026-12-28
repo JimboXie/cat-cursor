@@ -687,7 +687,10 @@ final class SkeletonSolver {
 
         let earTable = highDetail ? Self.earTableHigh : Self.earTableLive
         var earTips = V4(0, 0, 0, 0)
-        for (ePart, sideSign, earState) in [(Self.partEarL, Float(1.0), pose.earL), (Self.partEarR, Float(-1.0), pose.earR)] {
+        for sideIdx in 0..<2 {
+            let ePart = sideIdx == 0 ? Self.partEarL : Self.partEarR
+            let sideSign: Float = sideIdx == 0 ? 1.0 : -1.0
+            let earState = sideIdx == 0 ? pose.earL : pose.earR
             startIdx = rawEllipsoids.count
             for sample in earTable {
                 let sec = earSection(sideSign, earState, sample)

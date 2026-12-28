@@ -1,6 +1,6 @@
 #!/bin/zsh
 # 构建风格 B（猫猫专属暖调）精装 macOS DMG 安装镜像
-# 用法: ./scripts/create_pretty_dmg.sh <app_path> <output_dmg> [volume_name]
+# 用法: ./Scripts/create_pretty_dmg.sh <app_path> <output_dmg> [volume_name]
 set -euo pipefail
 
 if (( $# < 2 )); then
@@ -54,20 +54,21 @@ if [[ -n "$EXISTING_DEV" ]]; then
   hdiutil detach "$EXISTING_DEV" -quiet || hdiutil detach "$EXISTING_DEV" -force -quiet
 fi
 
-# 1. 生成 1320×800 px @ 144 DPI 单张 Retina PNG（在 Finder 下精确等于 660×400 pt 且保持全 Retina 锐度）
-BG_1X="$TMP_DIR/bg@1x.png"
-BG_2X="$TMP_DIR/bg@2x.png"
-BG_PNG="$TMP_DIR/background.png"
+# 1. 生成 1320×800 px @ 144 DPI 高质量 JPEG 背景图（立省 ~1.1 MB 体积且在 Finder Retina 窗口下 1:1 精确铺满 660×400 pt）
+BG_JPG="$TMP_DIR/background.jpg"
 echo "正在生成精装 DMG Retina 背景图..."
-swift "$SCRIPT_DIR/generate_dmg_bg.swift" "$BG_1X" "$BG_2X" "$LEFT_X" "$ICON_Y"
-cp "$BG_2X" "$BG_PNG"
+swift "$SCRIPT_DIR/generate_dmg_bg.swift" "$BG_JPG" "$LEFT_X" "$ICON_Y"
+if [[ ! -s "$BG_JPG" ]]; then
+  echo "生成背景图缺失或为空: $BG_JPG" >&2
+  exit 1
+fi
 
 # 2. 准备 Staging 目录
 STAGE="$TMP_DIR/stage"
 mkdir -p "$STAGE/.background"
 ditto "$APP_PATH" "$STAGE/$APP_NAME"
 ln -s /Applications "$STAGE/Applications"
-cp "$BG_PNG" "$STAGE/.background/background.png"
+cp "$BG_JPG" "$STAGE/.background/background.jpg"
 
 # 3. 创建 HFS+ 可写 DMG（预留充足空间保证 Finder 顺利写入 .DS_Store 与图标属性）
 RW_DMG="$TMP_DIR/rw.dmg"
@@ -101,60 +102,76 @@ if command -v SetFile >/dev/null 2>&1; then
   SetFile -a V "$MOUNT_DIR/.metadata_never_index" 2>/dev/null || true
 fi
 
-# 5. 通过 Finder AppleScript 精确固化窗口尺寸、背景图与双图标位置（写入 .DS_Store）
+# 5. 通过参数化 Finder AppleScript 精确固化窗口尺寸、背景图与双图标位置（写入 .DS_Store，支持 DMG_NO_FINDER=1 无头跳过）
 WIN_RIGHT=$(( WIN_LEFT + WIN_W ))
 WIN_BOTTOM=$(( WIN_TOP + WIN_H + TITLEBAR_H ))
-echo "正在写入 Finder 精装布局 (${WIN_W}x${WIN_H}, 标题栏补偿 ${TITLEBAR_H}pt)..."
-if ! osascript <<EOF
-tell application "Finder"
-  tell disk "$VOL_NAME"
-    open
-    delay 0.5
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    try
-      set pathbar visible of container window to false
-    end try
-    try
-      set sidebar width of container window to 0
-    end try
-    set the bounds of container window to {$WIN_LEFT, $WIN_TOP, $WIN_RIGHT, $WIN_BOTTOM}
-    set viewOptions to the icon view options of container window
-    set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to $ICON_SIZE
-    set text size of viewOptions to $TEXT_SIZE
-    set background picture of viewOptions to file ".background:background.png"
-    set position of item "$APP_NAME" of container window to {$LEFT_X, $ICON_Y}
-    set position of item "Applications" of container window to {$RIGHT_X, $ICON_Y}
-    update without registering applications
-    delay 2
-    close
-    open
-    delay 1
-    set the bounds of container window to {$WIN_LEFT, $WIN_TOP, $WIN_RIGHT, $WIN_BOTTOM}
-    set position of item "$APP_NAME" of container window to {$LEFT_X, $ICON_Y}
-    set position of item "Applications" of container window to {$RIGHT_X, $ICON_Y}
-    update without registering applications
-    delay 1
-    close
+if [[ "${DMG_NO_FINDER:-0}" != "1" ]]; then
+  echo "正在写入 Finder 精装布局 (${WIN_W}x${WIN_H}, 标题栏补偿 ${TITLEBAR_H}pt)..."
+  if ! osascript - "$VOL_NAME" "$APP_NAME" "$WIN_LEFT" "$WIN_TOP" "$WIN_RIGHT" "$WIN_BOTTOM" "$ICON_SIZE" "$TEXT_SIZE" "$LEFT_X" "$RIGHT_X" "$ICON_Y" <<'EOF'
+on run argv
+  set volName to item 1 of argv
+  set appName to item 2 of argv
+  set winLeft to (item 3 of argv) as integer
+  set winTop to (item 4 of argv) as integer
+  set winRight to (item 5 of argv) as integer
+  set winBottom to (item 6 of argv) as integer
+  set iconSz to (item 7 of argv) as integer
+  set textSz to (item 8 of argv) as integer
+  set leftX to (item 9 of argv) as integer
+  set rightX to (item 10 of argv) as integer
+  set iconY to (item 11 of argv) as integer
+  tell application "Finder"
+    tell disk volName
+      open
+      delay 0.5
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      try
+        set pathbar visible of container window to false
+      end try
+      try
+        set sidebar width of container window to 0
+      end try
+      set the bounds of container window to {winLeft, winTop, winRight, winBottom}
+      set viewOptions to the icon view options of container window
+      set arrangement of viewOptions to not arranged
+      set icon size of viewOptions to iconSz
+      set text size of viewOptions to textSz
+      set background picture of viewOptions to file ".background:background.jpg"
+      set position of item appName of container window to {leftX, iconY}
+      set position of item "Applications" of container window to {rightX, iconY}
+      update without registering applications
+      delay 2
+      close
+      open
+      delay 1
+      set the bounds of container window to {winLeft, winTop, winRight, winBottom}
+      set position of item appName of container window to {leftX, iconY}
+      set position of item "Applications" of container window to {rightX, iconY}
+      update without registering applications
+      delay 1
+      close
+    end tell
   end tell
-end tell
+end run
 EOF
-then
-  echo "警告: Finder AppleScript 布局写入失败，继续生成基础压缩 DMG" >&2
+  then
+    echo "警告: Finder AppleScript 布局写入失败，继续生成基础压缩 DMG" >&2
+  fi
 fi
 
-# Finder 关窗后写入自定义卷标，防止挂载期间被干扰
+# Finder 关窗后写入自定义卷标并隐藏图标文件，防止挂载期间被干扰
 if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$MOUNT_DIR/.VolumeIcon.icns"
   chmod 644 "$MOUNT_DIR/.VolumeIcon.icns"
   if command -v SetFile >/dev/null 2>&1; then
     SetFile -a C "$MOUNT_DIR" || echo "警告: SetFile -a C 失败" >&2
+    SetFile -a V "$MOUNT_DIR/.VolumeIcon.icns" || echo "警告: SetFile -a V .VolumeIcon.icns 失败" >&2
   fi
 fi
 
-chmod -Rf go-w "$MOUNT_DIR" 2>/dev/null || true
+chmod -Rf go-w "$MOUNT_DIR/$APP_NAME" 2>/dev/null || true
 sync
 sleep 1
 

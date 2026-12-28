@@ -1,22 +1,23 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 /// 构建期风格 B（猫猫专属暖调）DMG 背景图生成器
-/// 仅输出纯净 660×400 内容区背景（不含标题栏、应用图标、文件夹图标或底部文件名标签）
-/// 用法：swift scripts/generate_dmg_bg.swift <out_1x_png> <out_2x_png> [iconCenterXLeft] [iconCenterYFromTop]
+/// 仅输出纯净 1320×800 px @ 144 DPI 单张背景（对应 660×400 pt，支持 92% JPEG 瘦身）
+/// 用法：swift Scripts/generate_dmg_bg.swift <out_image> [leftX] [centerYFromTop]
 let args = CommandLine.arguments
-guard args.count >= 3 else {
-    fputs("用法: swift scripts/generate_dmg_bg.swift <out_1x_png> <out_2x_png> [leftX] [centerYFromTop]\n", stderr)
+guard args.count >= 2 else {
+    fputs("用法: swift Scripts/generate_dmg_bg.swift <out_image> [leftX] [centerYFromTop]\n", stderr)
     exit(1)
 }
-let out1x = args[1]
-let out2x = args[2]
+let outPath = args[1]
 
 let winW: CGFloat = 660
 let contentH: CGFloat = 400
-let leftX: CGFloat = args.count >= 4 ? (CGFloat(Double(args[3]) ?? 196)) : 196
-let centerYFromTop: CGFloat = args.count >= 5 ? (CGFloat(Double(args[4]) ?? 188)) : 188
+let leftX: CGFloat = args.count >= 3 ? (CGFloat(Double(args[2]) ?? 196)) : 196
+let centerYFromTop: CGFloat = args.count >= 4 ? (CGFloat(Double(args[3]) ?? 188)) : 188
 let centerY: CGFloat = contentH - centerYFromTop
 let midX: CGFloat = winW * 0.5
 
@@ -386,18 +387,34 @@ func render(scale: CGFloat, to path: String) -> Bool {
 
     NSGraphicsContext.restoreGraphicsState()
 
-    guard let data = rep.representation(using: .png, properties: [:]) else { return false }
-    do {
-        try data.write(to: URL(fileURLWithPath: path))
-        return true
-    } catch {
-        fputs("写入背景图失败: \(path) -> \(error)\n", stderr)
+    guard let cgImage = rep.cgImage else {
+        fputs("导出背景 CGImage 失败\n", stderr)
         return false
     }
+    let lower = path.lowercased()
+    let isJPEG = lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg")
+    let uti = (isJPEG ? UTType.jpeg.identifier : UTType.png.identifier) as CFString
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, uti, 1, nil) else {
+        fputs("创建图像写入器失败: \(path)\n", stderr)
+        return false
+    }
+    var props: [CFString: Any] = [
+        kCGImagePropertyDPIWidth: 144.0,
+        kCGImagePropertyDPIHeight: 144.0,
+    ]
+    if isJPEG {
+        props[kCGImageDestinationLossyCompressionQuality] = 0.92
+    }
+    CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else {
+        fputs("写入背景图失败: \(path)\n", stderr)
+        return false
+    }
+    return true
 }
 
-guard render(scale: 1.0, to: out1x), render(scale: 2.0, to: out2x) else {
+guard render(scale: 2.0, to: outPath) else {
     fputs("生成 DMG 背景图失败\n", stderr)
     exit(1)
 }
-print("已生成 DMG 背景图: \(out1x) (@1x), \(out2x) (@2x)")
+print("已生成 DMG 背景图: \(outPath) (1320x800 @ 144 DPI)")

@@ -117,7 +117,8 @@ enum VectorFXBuilder {
             let b = CatMath.project22(CatMath.lerpV(anchors.chestPos, anchors.headPos, 0.15))
             let leftX = min(anchors.pelvisPos.x - 17, anchors.chestPos.x - 18, headP.x - 24)
             let rightX = max(anchors.pelvisPos.x + 17, anchors.chestPos.x + 18, headP.x + 24)
-            for sgn in [Float(-1.0), 1.0] {
+            for sideIdx in 0..<2 {
+                let sgn: Float = sideIdx == 0 ? -1.0 : 1.0
                 for u in 0..<3 {
                     let m = (phase * 2.0 + Float(u) / 3.0) - floor(phase * 2.0 + Float(u) / 3.0)
                     let d = 29.0 + m * 11.0

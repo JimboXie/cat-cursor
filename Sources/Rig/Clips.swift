@@ -76,29 +76,27 @@ enum CatClips {
     static let runStride: Float = 100.0
     static let riseAt: Float = 0.35
 
-    static let info: [ClipId: ClipInfo] = [
-        .idle:     ClipInfo(id: .idle,     duration: 4.0,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
-        .walk:     ClipInfo(id: .walk,     duration: 0.72, loop: true,  frames: 16, next: nil,    strideLength: walkStride, hitTime: nil,    reach: nil),
-        .run:      ClipInfo(id: .run,      duration: 0.44, loop: true,  frames: 12, next: nil,    strideLength: runStride,  hitTime: nil,    reach: nil),
-        .sit:      ClipInfo(id: .sit,      duration: 4.0,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
-        .loading:  ClipInfo(id: .loading,  duration: 3.2,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
-        .lieDown:  ClipInfo(id: .lieDown,  duration: 2.1,  loop: false, frames: 32, next: .sleep, strideLength: 0,          hitTime: nil,    reach: nil),
-        .sleep:    ClipInfo(id: .sleep,    duration: 3.6,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
-        .wake:     ClipInfo(id: .wake,     duration: 2.8,  loop: false, frames: 42, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil),
-        .pawLeft:  ClipInfo(id: .pawLeft,  duration: 0.42, loop: false, frames: 16, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (pawReach.x, pawReach.z)),
-        .pawRight: ClipInfo(id: .pawRight, duration: 0.42, loop: false, frames: 16, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (-pawReach.x, pawReach.z)),
-        .pawBoth:  ClipInfo(id: .pawBoth,  duration: 0.52, loop: false, frames: 20, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (0, pawReach.z)),
-        .spinFall: ClipInfo(id: .spinFall, duration: 3.6,  loop: false, frames: 48, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil),
-        .purr360:  ClipInfo(id: .purr360,  duration: 2.6,  loop: false, frames: 40, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil),
-        .stretch:  ClipInfo(id: .stretch,  duration: 2.8,  loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
-        .meow:     ClipInfo(id: .meow,     duration: 1.1,  loop: false, frames: 28, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil),
-        .roll:     ClipInfo(id: .roll,     duration: 0.64, loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil),
-    ]
-
-    /// 安全获取 ClipInfo（避免 `info[state]!` 强制解包）
+    /// 纯 switch 零哈希查表获取 ClipInfo（与 16 个动作规格 100% 一致）
     @inline(__always)
     static func clipInfo(for id: ClipId) -> ClipInfo {
-        info[id] ?? ClipInfo(id: id, duration: 1.0, loop: true, frames: 16, next: nil, strideLength: 0, hitTime: nil, reach: nil)
+        switch id {
+        case .idle:     return ClipInfo(id: .idle,     duration: 4.0,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        case .walk:     return ClipInfo(id: .walk,     duration: 0.72, loop: true,  frames: 16, next: nil,    strideLength: walkStride, hitTime: nil,    reach: nil)
+        case .run:      return ClipInfo(id: .run,      duration: 0.44, loop: true,  frames: 12, next: nil,    strideLength: runStride,  hitTime: nil,    reach: nil)
+        case .sit:      return ClipInfo(id: .sit,      duration: 4.0,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        case .loading:  return ClipInfo(id: .loading,  duration: 3.2,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        case .lieDown:  return ClipInfo(id: .lieDown,  duration: 2.1,  loop: false, frames: 32, next: .sleep, strideLength: 0,          hitTime: nil,    reach: nil)
+        case .sleep:    return ClipInfo(id: .sleep,    duration: 3.6,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        case .wake:     return ClipInfo(id: .wake,     duration: 2.8,  loop: false, frames: 42, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
+        case .pawLeft:  return ClipInfo(id: .pawLeft,  duration: 0.42, loop: false, frames: 16, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (pawReach.x, pawReach.z))
+        case .pawRight: return ClipInfo(id: .pawRight, duration: 0.42, loop: false, frames: 16, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (-pawReach.x, pawReach.z))
+        case .pawBoth:  return ClipInfo(id: .pawBoth,  duration: 0.52, loop: false, frames: 20, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (0, pawReach.z))
+        case .spinFall: return ClipInfo(id: .spinFall, duration: 3.6,  loop: false, frames: 48, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
+        case .purr360:  return ClipInfo(id: .purr360,  duration: 2.6,  loop: false, frames: 40, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
+        case .stretch:  return ClipInfo(id: .stretch,  duration: 2.8,  loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        case .meow:     return ClipInfo(id: .meow,     duration: 1.1,  loop: false, frames: 28, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
+        case .roll:     return ClipInfo(id: .roll,     duration: 0.64, loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        }
     }
 
     // MARK: - 基准姿态
