@@ -11,6 +11,7 @@ final class PreviewActionSequencer {
     private(set) var targetDuration: Float = PreviewActionSequencer.fixedDemoDuration
     private var bag: [ClipId] = []
     private var lastPose: CatPose = CatClips.idle(0)
+    private var hasStepped = false
     private var blendFromPose: CatPose?
     private var blendTimer: Float = 0
     private let blendDuration: Float = 0.18
@@ -85,7 +86,7 @@ final class PreviewActionSequencer {
 
     @discardableResult
     func selectClip(_ clip: ClipId) -> ClipId {
-        blendFromPose = lastPose
+        blendFromPose = hasStepped ? lastPose : nil
         blendTimer = 0
         currentClip = clip
         clipTime = 0
@@ -106,7 +107,7 @@ final class PreviewActionSequencer {
             bag.append(next)
             next = swap
         }
-        blendFromPose = lastPose
+        blendFromPose = hasStepped ? lastPose : nil
         blendTimer = 0
         currentClip = next
         clipTime = 0
@@ -138,18 +139,19 @@ final class PreviewActionSequencer {
         clipTime = sampleT
 
         var pose = CatClips.sample(currentClip, t: sampleT, heading: heading)
+        if currentClip != .purr360 && currentClip != .spinFall {
+            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
+        } else {
+            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 18.0 * CatMath.deg)
+        }
         if let from = blendFromPose {
             blendTimer += dt
             let u = CatMath.smoothstep(0, blendDuration, blendTimer)
             pose = CatPose.lerp(from, pose, u)
             if blendTimer >= blendDuration { blendFromPose = nil }
         }
-        if currentClip != .purr360 && currentClip != .spinFall {
-            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
-        } else {
-            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 18.0 * CatMath.deg)
-        }
         lastPose = pose
+        hasStepped = true
 
         var rings: [HitRingEffect] = []
         if (currentClip == .pawLeft || currentClip == .pawRight || currentClip == .pawBoth), sampleT >= CatClips.pawHit, sampleT <= 0.85 {

@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 75 项断言：第 1~24 组含 28 项，#29~#75 各 1 项）
+    /// 自动化全链路自检（共 76 项断言：第 1~24 组含 28 项，#29~#76 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -1846,6 +1846,23 @@ enum DiagnosticsRunner {
         let fallbackOk = abs(ptFallback.volume - 0.8) < 1e-4 && abs(ptFallback.scale - 1.16) < 1e-4
         ptDefaults.removePersistentDomain(forName: ptSuite)
         check(validParsedOk && fallbackOk, "Preferences 多类型 UserDefaults 兼容与非法字符串回退默认值通过 (valid=\(validParsedOk), fallback=\(fallbackOk))")
+
+        // 76. PreviewActionSequencer 切换动作首帧零双重叠加 heading 甩头（含 purr360 中途切换连续性）
+        let pSeq = PreviewActionSequencer(initialClip: .idle)
+        let previewHeading: Float = -32.0 * CatMath.deg
+        _ = pSeq.step(dt: 0.016, heading: previewHeading)
+        pSeq.selectClip(.walk)
+        let walkFirst = pSeq.step(dt: 0.016, heading: previewHeading)
+        let walkYawErr = abs(CatMath.wrapAngle(walkFirst.pose.root.yaw - previewHeading))
+        pSeq.selectClip(.purr360)
+        var yawBefore: Float = previewHeading
+        for _ in 0..<32 {
+            yawBefore = pSeq.step(dt: 0.016, heading: previewHeading).pose.root.yaw
+        }
+        pSeq.selectClip(.walk)
+        let afterPurr = pSeq.step(dt: 0.016, heading: previewHeading)
+        let purrJump = abs(CatMath.wrapAngle(afterPurr.pose.root.yaw - yawBefore))
+        check(walkYawErr < 0.01 && purrJump < 12.0 * CatMath.deg, "PreviewActionSequencer 切换动作首帧无双重叠加 heading 甩头 (walkErr=\(String(format: "%.4f", walkYawErr))rad, purrJump=\(String(format: "%.2f", purrJump / CatMath.deg))°)")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

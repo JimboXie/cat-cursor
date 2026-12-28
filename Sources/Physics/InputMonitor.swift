@@ -109,7 +109,6 @@ final class InputMonitor {
     private let myPID = ProcessInfo.processInfo.processIdentifier
     private var busyUntil: CFTimeInterval = 0
     private var started = false
-    private var currentPollGen: UInt64 = 0
     private let traceClicks = ProcessInfo.processInfo.environment["CATCURSOR_TRACE_CLICKS"] == "1"
 
     deinit {
@@ -160,7 +159,6 @@ final class InputMonitor {
             st.lastActivityUptime = nowUptime
             return st.pollGeneration
         }
-        currentPollGen = gen
         lastActivityWriteUptime = nowUptime
 
         pollQueue.async { [weak self] in

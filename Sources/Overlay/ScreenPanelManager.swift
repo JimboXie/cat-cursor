@@ -16,7 +16,6 @@ final class ScreenPanelManager {
 
     private let defaultSize: CGSize
     private(set) var cachedScreens: [CachedScreen] = []
-    private(set) var cachedVisibleFrames: [CGRect] = []
     private(set) var cachedScreenBounds: [(frame: CGRect, visibleFrame: CGRect)] = []
     private(set) var otherScreensByDisplay: [CGDirectDisplayID: [(frame: CGRect, scale: CGFloat)]] = [:]
     private(set) var panelsByDisplay: [CGDirectDisplayID: CatPanel] = [:]
@@ -99,7 +98,6 @@ final class ScreenPanelManager {
         }
         if cachedScreens.isEmpty {
             cachedScreens = Self.buildCachedScreens()
-            cachedVisibleFrames = cachedScreens.map(\.visibleFrame)
             cachedScreenBounds = cachedScreens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
             cachedMainDisplayID = NSScreen.main.map(Self.displayID(of:)) ?? 0
         }
@@ -119,7 +117,6 @@ final class ScreenPanelManager {
     /// 刷新屏幕几何缓存并清理已拔屏面板；不预热副屏，`isPaused=true` 时绝不调整/显示面板
     func syncPanels(targetSize: CGSize, isPaused: Bool) {
         cachedScreens = Self.buildCachedScreens()
-        cachedVisibleFrames = cachedScreens.map(\.visibleFrame)
         cachedScreenBounds = cachedScreens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
         cachedMainDisplayID = NSScreen.main.map(Self.displayID(of:)) ?? 0
         var aliveIDs = Set<CGDirectDisplayID>()
@@ -228,7 +225,6 @@ final class ScreenPanelManager {
         }
         if clearScreenCache {
             cachedScreens.removeAll(keepingCapacity: false)
-            cachedVisibleFrames.removeAll(keepingCapacity: false)
             cachedScreenBounds.removeAll(keepingCapacity: false)
             otherScreensByDisplay.removeAll(keepingCapacity: false)
             activeScreenInfo = nil
