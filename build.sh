@@ -105,11 +105,15 @@ echo "构建完成: $APP"
 lipo -info "$APP/Contents/MacOS/CatCursor"
 ls -lh "$APP/Contents/MacOS/CatCursor" "$APP/Contents/Resources/default.metallib" 2>/dev/null || ls -lh "$APP/Contents/MacOS/CatCursor"
 
-# 6. 可选 DMG 打包与公证（需设置 NOTARY_PROFILE）
+# 6. 可选 DMG 打包与公证（优先调用风格 B 精装 DMG 脚本，需设置 NOTARY_PROFILE 才提交公证）
 if (( DMG == 1 )); then
   DMG_PATH="build/Cat-Cursor.dmg"
   echo "正在打包 DMG: $DMG_PATH"
-  hdiutil create -volname "Cat Cursor" -srcfolder "$APP" -ov -format UDZO "$DMG_PATH"
+  if [[ -x "Scripts/create_pretty_dmg.sh" ]]; then
+    ./Scripts/create_pretty_dmg.sh "$APP" "$DMG_PATH" "Cat Cursor"
+  else
+    hdiutil create -volname "Cat Cursor" -srcfolder "$APP" -ov -format UDZO "$DMG_PATH"
+  fi
   if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     echo "正在提交公证 (profile=${NOTARY_PROFILE})..."
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
