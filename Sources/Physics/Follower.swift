@@ -283,6 +283,26 @@ final class Follower {
         // 解耦物理子步 dt (<=0.05s) 与动画/状态时钟 animDt (<=0.25s)，防止 5Hz 深睡呼吸周期被拖慢 4 倍
         let animDt = min(0.25, max(dt, rawAnimDt ?? rawDt))
         let animDtF = Float(animDt)
+
+        let input = updateInteractionInputs(dt: dt, dtF: dtF, animDt: animDt, sample: s, scale: scale, hideTyping: hideTyping)
+        let coords = stepKinematics(
+            dt: dt, dtF: dtF, animDt: animDt, sample: s,
+            effScale: input.effScale, movePx: input.movePx,
+            mdx: input.mdx, mdy: input.mdy,
+            pointerActive: input.pointerActive, wakeDist: input.wakeDist
+        )
+        advanceStateMachine(
+            dt: dt, dtF: dtF, animDt: animDt, animDtF: animDtF, sample: s,
+            movePx: input.movePx, wakeDist: input.wakeDist, anyClick: input.anyClick,
+            ptrGx: coords.ptrGx, ptrGz: coords.ptrGz, catGx: coords.catGx, catGz: coords.catGz
+        )
+        composePoseAndHitRings(dtF: dtF, animDtF: animDtF, sample: s, effScale: input.effScale)
+    }
+
+    private func updateInteractionInputs(
+        dt: Double, dtF: Float, animDt: Double,
+        sample s: MouseSample, scale: Float, hideTyping: Bool
+    ) -> (effScale: Float, movePx: Float, mdx: Float, mdy: Float, pointerActive: Bool, wakeDist: Float, anyClick: Bool) {
         clockSec += animDt
         let k = max(0.5, scale)
 
@@ -415,8 +435,16 @@ final class Follower {
             idleDuration += animDt
         }
 
-        // 瞬移冲刺与水平拉拽
-        if movePx > Self.jumpPx && dt < 0.07 {
+        return (effScale, movePx, mdx, mdy, pointerActive, wakeDist, anyClick)
+    }
+
+    private func stepKinematics(
+        dt: Double, dtF: Float, animDt: Double,
+        sample s: MouseSample, effScale: Float, movePx: Float,
+        mdx: Float, mdy: Float, pointerActive: Bool, wakeDist: Float
+    ) -> (ptrGx: Float, ptrGz: Float, catGx: Float, catGz: Float) {
+        // 瞬移冲刺与水平拉拽（判断未截断的 animDt，防止 5Hz 唤醒首帧常速滑动误触发冲刺）
+        if movePx > Self.jumpPx && animDt < 0.07 {
             dashTimer = 0.3
         }
         if dashTimer > 0 { dashTimer = max(0, dashTimer - dt) }
@@ -584,6 +612,14 @@ final class Follower {
             smoothSpeed = 0
         }
 
+        return (ptrGx, ptrGz, catGx, catGz)
+    }
+
+    private func advanceStateMachine(
+        dt: Double, dtF: Float, animDt: Double, animDtF: Float,
+        sample s: MouseSample, movePx: Float, wakeDist: Float, anyClick: Bool,
+        ptrGx: Float, ptrGz: Float, catGx: Float, catGz: Float
+    ) {
         // 状态机主跳转逻辑
         let info = CatClips.clipInfo(for: state)
         if state == .roll {
@@ -672,7 +708,9 @@ final class Follower {
                 }
             }
         }
+    }
 
+    private func composePoseAndHitRings(dtF: Float, animDtF: Float, sample s: MouseSample, effScale: Float) {
         // 局部姿态先混合，再叠加独立拍爪层与喵叫，最后统一叠加全局 heading
         var localPose = CatClips.sample(state, t: clipTime, heading: heading, liftY: isDragging ? 8 : 0)
 

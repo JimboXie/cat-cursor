@@ -200,6 +200,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sc.onCursorHideChanged = { [weak self] in
             self?.coordinatorStorage?.refreshCursorHide()
         }
+        sc.onHideTypingChanged = { [weak self] in
+            self?.coordinatorStorage?.refreshHideTyping()
+        }
         sc.onPauseFullscreenChanged = { [weak self] in
             self?.coordinatorStorage?.refreshFullscreenPause()
         }

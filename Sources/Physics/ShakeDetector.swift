@@ -76,9 +76,10 @@ final class ShakeDetector {
             mx: (ex + px) * 0.5, my: (ey + py) * 0.5
         ))
         if strokes.count > 24 { strokes.removeFirst() }
+        let tailPath = path - pathE
         px = ex; py = ey; pt = et
         ex = x; ey = y; et = timeMs
-        let d = hypot(x - ex, y - ey)
+        let d = max(hypot(x - px, y - py), tailPath)
         path = d; pathE = d
         return true
     }

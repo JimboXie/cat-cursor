@@ -96,8 +96,8 @@ final class OverlayCoordinator {
             self.didShrinkInDeepSleep = false
             self.soundEngine.onStateChange(next, prev: prev)
         }
-        inputMonitor.onUrgentInput = { [weak self] isClick in
-            self?.handleUrgentInput(isClick: isClick)
+        inputMonitor.onUrgentInput = { [weak self] kind in
+            self?.handleUrgentInput(kind)
         }
         inputMonitor.onFullscreenChange = { [weak self] detected in
             guard let self else { return }
@@ -339,6 +339,13 @@ final class OverlayCoordinator {
         }
     }
 
+    func refreshHideTyping() {
+        guard !preferences.hideTyping,
+              running, !isSystemSuspended, !pausedForFullscreen,
+              follower.typingHidden else { return }
+        stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
+    }
+
     /// 重新开启音效后强制下一帧重同步进行中的循环音（sleep 前 14s / purr360 / roll）
     func resetLoopSync() {
         lastSyncLoopState = nil
@@ -495,25 +502,31 @@ final class OverlayCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
     }
 
-    /// 活跃 DisplayLink 态下非点击移动不再抢跑双推帧；低频态且真正达唤醒条件才即时插队
-    private func handleUrgentInput(isClick: Bool) {
+    static func shouldFilterUrgentByAnchor(kind: InputMonitor.UrgentInputKind) -> Bool {
+        kind == .move
+    }
+
+    /// 活跃 DisplayLink 态下非点击输入不再抢跑双推帧；低频态下仅移动受锚点距离过滤，点击/滚轮直通唤醒
+    private func handleUrgentInput(_ kind: InputMonitor.UrgentInputKind) {
         guard running && !isSystemSuspended && !pausedForFullscreen else { return }
-        if !isClick && displayLink != nil { return }
-        if !isClick && follower.typingHidden {
-            let ptr = NSEvent.mouseLocation
-            if follower.distanceFromTypingAnchor(ptr) <= 2.0 {
-                return
-            }
-        } else if !isClick && follower.isDeepIdleOrSleeping {
-            let ptr = NSEvent.mouseLocation
-            if follower.distanceFromRestAnchor(ptr) < Follower.wakePx {
-                return
+        if kind != .click && displayLink != nil { return }
+        if Self.shouldFilterUrgentByAnchor(kind: kind) {
+            if follower.typingHidden {
+                let ptr = NSEvent.mouseLocation
+                if follower.distanceFromTypingAnchor(ptr) <= 2.0 {
+                    return
+                }
+            } else if follower.isDeepIdleOrSleeping {
+                let ptr = NSEvent.mouseLocation
+                if follower.distanceFromRestAnchor(ptr) < Follower.wakePx {
+                    return
+                }
             }
         }
         let now = CACurrentMediaTime()
         let elapsed = now - lastTime
         guard renderer.hasAvailableSlot else { return }
-        if (isClick && elapsed >= 0.004) || (displayLink == nil && elapsed >= 0.012) {
+        if (kind == .click && elapsed >= 0.004) || (displayLink == nil && elapsed >= 0.012) {
             stepAndRender(now: now, fromLowRateTimer: false)
         }
     }
@@ -686,12 +699,13 @@ final class OverlayCoordinator {
             )
 
             if yarnPanel.isPresent {
+                let yarnScreenScale = screenManager.screenContaining(yarnPanel.physics.center)?.scale ?? screenScale
                 yarnPanel.step(
                     dt: dt,
                     pointer: sample.position,
                     leftHeld: sample.leftHeld,
                     scale: prefs.scale,
-                    screenScale: screenScale,
+                    screenScale: yarnScreenScale,
                     catPos: follower.catPos,
                     catWindowNumber: curPanel.windowNumber,
                     screenBounds: screenManager.cachedScreenBounds

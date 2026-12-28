@@ -1,17 +1,7 @@
 import Foundation
 
-/// 内置猫咪外观配置
-enum CoatId: String, CaseIterable {
-    case black
-    case orange
-
-    var displayName: String {
-        switch self {
-        case .black: return "Black cat"
-        case .orange: return "Orange striped cat"
-        }
-    }
-
+/// 内置猫咪外观色板映射（CoatId 定义已下沉至 Sources/Common/SharedTypes.swift）
+extension CoatId {
     var config: CoatStyle {
         switch self {
         case .black: return .black

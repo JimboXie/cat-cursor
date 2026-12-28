@@ -116,8 +116,9 @@ final class YarnPhysics {
 
         if grabbed {
             if leftHeld {
-                velocity.dx += (pv.dx - velocity.dx) * 0.35
-                velocity.dy += (pv.dy - velocity.dy) * 0.35
+                let smoothAlpha = CGFloat(1.0 - exp(-26.0 * dt))
+                velocity.dx += (pv.dx - velocity.dx) * smoothAlpha
+                velocity.dy += (pv.dy - velocity.dy) * smoothAlpha
                 spin -= Float(pointer.x - center.x) / max(radius, 1.0)
                 center = pointer
                 height += (24.0 - height) * (1.0 - exp(-12.0 * dt))

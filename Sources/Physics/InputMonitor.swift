@@ -22,7 +22,13 @@ struct MouseSample {
 /// - 常驻监听仅含低频点击与滚轮；`.mouseMoved/*Dragged` 仅在低频 `lowRateTimer` 态按需开启（消除活跃期 125~1000Hz CSW 风暴）
 /// - 全屏暂停时支持 `setEventMonitorsSuspended(true)` 彻底摘除所有事件监听
 final class InputMonitor {
-    var onUrgentInput: ((_ isClick: Bool) -> Void)?
+    enum UrgentInputKind {
+        case click
+        case scroll
+        case move
+    }
+
+    var onUrgentInput: ((UrgentInputKind) -> Void)?
     var onFullscreenChange: ((Bool) -> Void)?
     var onAppActivated: (() -> Void)?
 
@@ -217,7 +223,7 @@ final class InputMonitor {
             let d = Float(ev.scrollingDeltaY != 0 ? ev.scrollingDeltaY : ev.scrollingDeltaX)
             if !ev.momentumPhase.isEmpty && abs(d) < 2.5 { return }
             self.pendingScroll += ev.hasPreciseScrollingDeltas ? d : d * 12.0
-            self.notifyUrgent(isClick: false)
+            self.notifyUrgent(.scroll)
         }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: onScroll) {
             coreMonitors.append(g)
@@ -242,15 +248,15 @@ final class InputMonitor {
                     return
                 }
                 self.eventClickL += 1
-                self.notifyUrgent(isClick: true)
+                self.notifyUrgent(.click)
             case .rightMouseDown:
                 guard self.dedupR.accept(eventNumber: ev.eventNumber) else { return }
                 self.eventClickR += 1
-                self.notifyUrgent(isClick: true)
+                self.notifyUrgent(.click)
             case .otherMouseDown:
                 guard self.dedupO.accept(eventNumber: ev.eventNumber) else { return }
                 self.eventClickO += 1
-                self.notifyUrgent(isClick: true)
+                self.notifyUrgent(.click)
             default:
                 break
             }
@@ -281,7 +287,7 @@ final class InputMonitor {
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
         let onMove: (NSEvent) -> Void = { [weak self] _ in
             guard let self, !self.monitorsSuspended else { return }
-            self.notifyUrgent(isClick: false)
+            self.notifyUrgent(.move)
         }
         if let gm = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: onMove) {
             moveWakeMonitors.append(gm)
@@ -353,16 +359,16 @@ final class InputMonitor {
         }
     }
 
-    private func notifyUrgent(isClick: Bool) {
-        markActivity(force: isClick)
-        if isClick {
-            onUrgentInput?(true)
+    private func notifyUrgent(_ kind: UrgentInputKind) {
+        markActivity(force: kind != .move)
+        if kind == .click {
+            onUrgentInput?(.click)
             return
         }
         let now = CACurrentMediaTime()
         if now - lastMoveWakeTime >= 0.008 {
             lastMoveWakeTime = now
-            onUrgentInput?(false)
+            onUrgentInput?(kind)
         }
     }
 

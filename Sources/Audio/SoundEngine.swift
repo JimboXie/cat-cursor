@@ -686,6 +686,10 @@ final class SoundEngine {
         }
     }
 
+    static func shortPreviewDelay(forDuration dur: Double) -> Double {
+        max(0.35, min(3.5, dur + 0.08))
+    }
+
     func previewSound(_ kind: SoundPreviewKind, coat: CoatId, onFinish: (() -> Void)? = nil) {
         queue.async { [weak self] in
             autoreleasepool {
@@ -757,7 +761,7 @@ final class SoundEngine {
                         self.previewLoopActive = false
                         self.previewStopWork = nil
                         self.setLoopLocked(nil, fadeOut: 0.35)
-                        // 延后 0.38s 待淡出归零再恢复主音量，防静音态硬切爆音
+                        // 延后 0.48s 确保先于恢复主音量完成 350ms 淡出（含 10ms leeway），防静音态硬切爆音
                         let rv = DispatchWorkItem { [weak self] in
                             guard let self, self.previewStopWork == nil, !self.previewLoopActive else { return }
                             self.restoreVolumeWork = nil
@@ -769,7 +773,7 @@ final class SoundEngine {
                         }
                         self.restoreVolumeWork?.cancel()
                         self.restoreVolumeWork = rv
-                        self.queue.asyncAfter(deadline: .now() + 0.38, execute: rv)
+                        self.queue.asyncAfter(deadline: .now() + 0.48, execute: rv)
                         if let cb = self.previewOnFinish {
                             self.previewOnFinish = nil
                             DispatchQueue.main.async(execute: cb)
@@ -806,8 +810,8 @@ final class SoundEngine {
                     self.previewOnFinish = onFinish
                     self.lastActivityTime = playNow
 
-                    // 放宽上限至 3.5s，避免 fall.m4a (2.51s) 试听被提前截断
-                    let delay = max(0.35, min(3.5, dur))
+                    // 留出 80ms 硬件管线余量并放宽上限至 3.5s，避免静音态试听尾音或 fall.m4a 被提前截断
+                    let delay = Self.shortPreviewDelay(forDuration: dur)
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.previewStopWork = nil

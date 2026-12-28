@@ -11,6 +11,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onCoatChanged: (() -> Void)?
     var onScaleChanged: (() -> Void)?
     var onCursorHideChanged: (() -> Void)?
+    var onHideTypingChanged: (() -> Void)?
     var onPauseFullscreenChanged: (() -> Void)?
     var onSoundEnabledChanged: ((Bool) -> Void)?
     var onThemeChanged: ((AppTheme) -> Void)?
@@ -467,6 +468,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func onHideTypingSwitch(_ sender: NSSwitch) {
         preferences.hideTyping = (sender.state == .on)
+        onHideTypingChanged?()
     }
 
     @objc func onPauseFullscreenSwitch(_ sender: NSSwitch) {

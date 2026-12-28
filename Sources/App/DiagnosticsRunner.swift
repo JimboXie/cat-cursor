@@ -279,7 +279,7 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 自动化全链路自检（共 67 项断言：第 1~24 组含 28 项，#29~#67 各 1 项）
+    /// 自动化全链路自检（共 72 项断言：第 1~24 组含 28 项，#29~#72 各 1 项）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -1674,6 +1674,100 @@ enum DiagnosticsRunner {
         fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
         let exitedOnToggleOff = enteredHidden && !fHideOff.typingHidden
         check(volRecoveredOk && exitedOnToggleOff, "试听失败早退音量恢复(0.15)与关闭打字隐藏即刻复显通过 (vol=\(String(format: "%.2f", volRec.restoredVolume)), sched=\(volRec.scheduledIdle), exited=\(exitedOnToggleOff))")
+
+        // 68. WindowStateProbe 中文/日文系统全屏白名单（Bundle ID 兜底，第三方真全屏不受影响）
+        let t68Scr = [CGRect(x: 0, y: 0, width: 1512, height: 982)]
+        func makeFSDict(owner: String, pid: Int32) -> CFDictionary {
+            [
+                kCGWindowLayer as String: Int32(0),
+                kCGWindowOwnerPID as String: pid,
+                kCGWindowAlpha as String: 1.0,
+                kCGWindowOwnerName as String: owner,
+                kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
+            ] as CFDictionary
+        }
+        let zhFinderIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "访达", pid: 100), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in nil }).isFullscreen
+        let jpFinderIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "ファインダー", pid: 101), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.finder" }).isFullscreen
+        let wmIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "WindowManager", pid: 102), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.WindowManager" }).isFullscreen
+        let thirdPartyFS = WindowStateProbe.parseWindowDict(makeFSDict(owner: "Safari浏览器", pid: 103), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.Safari" }).isFullscreen
+        check(zhFinderIgnored && jpFinderIgnored && wmIgnored && thirdPartyFS, "WindowStateProbe 多语言系统白名单与第三方真全屏区分通过 (zh=\(zhFinderIgnored), jp=\(jpFinderIgnored), wm=\(wmIgnored), third=\(thirdPartyFS))")
+
+        // 69. ShakeDetector 折返初始弧长修正（大半径画圆不误触且不破坏现有直线摇晃判定）
+        let sdCircle = ShakeDetector()
+        var cTime = 0.0
+        var circleTriggered = false
+        for i in 1...72 {
+            cTime += 15.0
+            let ang = Float(i) * (CatMath.tau / 36.0)
+            if sdCircle.add(x: 400 + cos(ang) * 80.0, y: 400 + sin(ang) * 80.0, timeMs: cTime) {
+                if sdCircle.read(nowMs: cTime + 5.0) != .none {
+                    circleTriggered = true
+                    break
+                }
+            }
+        }
+        check(!circleTriggered, "ShakeDetector 大半径画圆轨迹零误触摇晃通过")
+
+        // 70. 滚轮/点击紧急唤醒不被移动锚点过滤 + Follower.step animDt>=0.07 不误触发瞬移冲刺
+        let anchorFilterOk = OverlayCoordinator.shouldFilterUrgentByAnchor(kind: .move)
+            && !OverlayCoordinator.shouldFilterUrgentByAnchor(kind: .click)
+            && !OverlayCoordinator.shouldFilterUrgentByAnchor(kind: .scroll)
+        let fWakeSlow = Follower()
+        fWakeSlow.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fWakeSlow.step(dt: 0.05, animDt: 0.20, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
+        for _ in 0..<12 {
+            fWakeSlow.step(dt: 0.016, animDt: 0.016, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let slowWakeNoDash = (fWakeSlow.state != .run)
+
+        let fWakeFast = Follower()
+        fWakeFast.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        fWakeFast.step(dt: 0.016, animDt: 0.016, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
+        for _ in 0..<12 {
+            fWakeFast.step(dt: 0.016, animDt: 0.016, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
+        }
+        let fastSnapDashed = (fWakeFast.state == .run)
+        check(anchorFilterOk && slowWakeNoDash && fastSnapDashed, "滚轮/点击绕过锚点过滤且 animDt>=0.07 不误冲刺 (filter=\(anchorFilterOk), noDash=\(slowWakeNoDash), fastDash=\(fastSnapDashed))")
+
+        // 71. YarnPhysics 60/120Hz 拖拽速度一致性 (<3%) + YarnPanel 120Hz 60Hz节流重绘与停稳补画
+        let t71Bounds = [(frame: CGRect(x: 0, y: 0, width: 1600, height: 1000), visibleFrame: CGRect(x: 0, y: 0, width: 1600, height: 1000))]
+        let y60 = YarnPhysics(), y120 = YarnPhysics()
+        y60.spawn(at: CGPoint(x: 300, y: 300), scale: 1.0); y60.grabbed = true; y60.velocity = .zero
+        y120.spawn(at: CGPoint(x: 300, y: 300), scale: 1.0); y120.grabbed = true; y120.velocity = .zero
+        for i in 1...12 {
+            let x = 300.0 + Double(i) * 10.0 // 600 pt/s
+            y60.step(dt: 1.0 / 60.0, pointer: CGPoint(x: x, y: 300), leftHeld: true, screenBounds: t71Bounds)
+        }
+        for i in 1...24 {
+            let x = 300.0 + Double(i) * 5.0 // 600 pt/s
+            y120.step(dt: 1.0 / 120.0, pointer: CGPoint(x: x, y: 300), leftHeld: true, screenBounds: t71Bounds)
+        }
+        let dragDiffRatio = abs(y120.velocity.dx - y60.velocity.dx) / max(1.0, abs(y60.velocity.dx))
+        let dragRateIndependent = dragDiffRatio < 0.03
+
+        let yp71 = YarnPanel()
+        yp71.spawn(at: CGPoint(x: 500, y: 500), scale: 1.0, screenScale: 2.0)
+        for _ in 0..<12 {
+            yp71.step(dt: 1.0 / 120.0, pointer: CGPoint(x: 100, y: 100), leftHeld: false, scale: 1.0, screenScale: 2.0, catPos: CGPoint(x: 200, y: 200), catWindowNumber: 0, screenBounds: t71Bounds)
+        }
+        let rendersDuring12 = yp71.renderCountForTest
+        // 置为刚好超过 moving 阈值(3.0)的微弱残速，并以 < 节流间隔(0.012s)的单步自然阻尼归零，确保补画由 justStopped 触发
+        yp71.physics.velocity = CGVector(dx: 3.05, dy: 0); yp71.physics.height = 0; yp71.physics.vy = 0
+        yp71.step(dt: 0.012, pointer: CGPoint(x: 100, y: 100), leftHeld: false, scale: 1.0, screenScale: 2.0, catPos: CGPoint(x: 200, y: 200), catWindowNumber: 0, screenBounds: t71Bounds)
+        let stoppedNow = !yp71.physics.moving
+        let rendersAfterStop = yp71.renderCountForTest
+        yp71.dismiss()
+        check(dragRateIndependent && (5...7).contains(rendersDuring12) && stoppedNow && rendersAfterStop == rendersDuring12 + 1, "Yarn 帧率无关拖拽平滑与 120Hz->60Hz 节流补画通过 (diff=\(String(format: "%.2f%%", dragDiffRatio * 100)), r12=\(rendersDuring12), stopped=\(stoppedNow), rStop=\(rendersAfterStop))")
+
+        // 72. PointerOverlay 节流补刷决策 + SoundEngine 短音试听尾音延时余量校验
+        let pDeferTooSoon = !PointerOverlay.shouldPollSeed(movedDist: 0, urgentCheck: false, deferredCheck: true, hasSeedFn: true, now: 1.010, lastSeedPollTime: 1.000, lastCursorPollTime: 1.000)
+        let pDeferDue = PointerOverlay.shouldPollSeed(movedDist: 0, urgentCheck: false, deferredCheck: true, hasSeedFn: true, now: 1.066, lastSeedPollTime: 1.000, lastCursorPollTime: 1.000)
+        let pIdleSkip = !PointerOverlay.shouldPollSeed(movedDist: 0, urgentCheck: false, deferredCheck: false, hasSeedFn: true, now: 1.066, lastSeedPollTime: 1.000, lastCursorPollTime: 1.000)
+        let pIdleDue = PointerOverlay.shouldPollSeed(movedDist: 0, urgentCheck: false, deferredCheck: false, hasSeedFn: true, now: 1.500, lastSeedPollTime: 1.000, lastCursorPollTime: 1.000)
+        let dMin = abs(SoundEngine.shortPreviewDelay(forDuration: 0.1) - 0.35) < 1e-6
+        let dMid = abs(SoundEngine.shortPreviewDelay(forDuration: 0.5) - 0.58) < 1e-6
+        let dMax = abs(SoundEngine.shortPreviewDelay(forDuration: 4.0) - 3.5) < 1e-6
+        check(pDeferTooSoon && pDeferDue && pIdleSkip && pIdleDue && dMin && dMid && dMax, "PointerOverlay deferred 补刷决策与 SoundEngine 短音试听 80ms 尾音余量通过")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

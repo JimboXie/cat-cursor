@@ -30,6 +30,19 @@ final class RenderGate: @unchecked Sendable {
     }
 }
 
+/// 内置猫咪外观配置标识（下沉至 Common，解除 Common -> Rig 反向依赖）
+enum CoatId: String, CaseIterable {
+    case black
+    case orange
+
+    var displayName: String {
+        switch self {
+        case .black: return "Black cat"
+        case .orange: return "Orange striped cat"
+        }
+    }
+}
+
 /// Overlay 层只读偏好协议（解除 Overlay -> App 反向依赖）
 protocol OverlayPreferencesProviding: AnyObject {
     var coat: CoatId { get }

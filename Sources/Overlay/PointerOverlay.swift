@@ -123,6 +123,9 @@ final class PointerOverlay {
     static let panelSide: CGFloat = 96.0
     static let originDeadzone: CGFloat = 20.0
     private static let maxCachedGlyphs = 24
+    private static let scale1xHints: [NSImageRep.HintKey: Any] = [
+        .ctm: NSAffineTransform(transform: AffineTransform(scale: 1.0))
+    ]
 
     private var panel: OverlayPanelBase?
     private var dotLayer: CALayer?
@@ -205,11 +208,8 @@ final class PointerOverlay {
         var hash: UInt64 = 14695981039346656037
         var rect = CGRect(origin: .zero, size: sz)
         // 固定按 1x 提取代表图像，杜绝合盖/跨 DPI 切换后 arrowSignature 与 currentSystem 永久失配
-        let hints: [NSImageRep.HintKey: Any] = [
-            .ctm: NSAffineTransform(transform: AffineTransform(scale: 1.0))
-        ]
         if sz.width > 0, sz.height > 0,
-           let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: hints),
+           let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: Self.scale1xHints),
            let data = cg.dataProvider?.data {
             let len = CFDataGetLength(data)
             if let ptr = CFDataGetBytePtr(data), len > 0 {
@@ -231,6 +231,21 @@ final class PointerOverlay {
     func forceCursorHideCheck() {
         guard shown else { return }
         SystemPointer.hide(forceCheck: true)
+    }
+
+    static func shouldPollSeed(
+        movedDist: CGFloat,
+        urgentCheck: Bool,
+        deferredCheck: Bool,
+        hasSeedFn: Bool,
+        now: CFTimeInterval,
+        lastSeedPollTime: CFTimeInterval,
+        lastCursorPollTime: CFTimeInterval
+    ) -> Bool {
+        if !urgentCheck && !deferredCheck && movedDist < 0.5 {
+            return hasSeedFn && (now - lastCursorPollTime) >= 0.50
+        }
+        return urgentCheck || (now - lastSeedPollTime) >= 0.065
     }
 
     func update(dt: Double, pointer: CGPoint, screenScale: CGFloat, hideRequested: Bool, typingHidden: Bool, pointerSpeedPtPerSec: Float = 0) {
@@ -330,17 +345,21 @@ final class PointerOverlay {
         }
 
         let hasSeedFn = (SystemPointer.cursorSeed != nil)
-        let shouldForceCheck = recoveredFromTyping || scaleChanged || deferredCursorCheck
-        if !shouldForceCheck && movedDist < 0.5 {
-            guard hasSeedFn && (now - lastCursorPollTime) >= 0.50 else { return }
-        }
-
-        if (now - lastSeedPollTime) >= 0.065 || shouldForceCheck {
+        let urgentCheck = recoveredFromTyping || scaleChanged
+        if Self.shouldPollSeed(
+            movedDist: movedDist,
+            urgentCheck: urgentCheck,
+            deferredCheck: deferredCursorCheck,
+            hasSeedFn: hasSeedFn,
+            now: now,
+            lastSeedPollTime: lastSeedPollTime,
+            lastCursorPollTime: lastCursorPollTime
+        ) {
             lastSeedPollTime = now
             lastCursorPollTime = now
             deferredCursorCheck = false
             if let seed = SystemPointer.cursorSeed {
-                if seed != lastCursorSeed || scaleChanged || recoveredFromTyping {
+                if seed != lastCursorSeed || urgentCheck {
                     if seed != lastCursorSeed {
                         if now - rapidSeedWindowStart > 0.25 {
                             rapidSeedWindowStart = now
@@ -350,17 +369,19 @@ final class PointerOverlay {
                         }
                     }
                     let minInterval: CFTimeInterval = rapidSeedBurstCount >= 4 ? 0.25 : 0.06
-                    if (now - lastCursorRefreshTime) >= minInterval || scaleChanged || recoveredFromTyping {
+                    if (now - lastCursorRefreshTime) >= minInterval || urgentCheck {
                         let seedChanged = (seed != lastCursorSeed)
                         lastCursorSeed = seed
                         lastCursorRefreshTime = now
                         refreshSemanticCursor(scale: screenScale, localX: localX, localY: localY)
                         if seedChanged { SystemPointer.hide(forceCheck: true) }
+                    } else {
+                        deferredCursorCheck = true
                     }
                 }
             } else {
                 pollAccum += dt
-                if pollAccum >= 0.15 || scaleChanged || recoveredFromTyping {
+                if pollAccum >= 0.15 || urgentCheck {
                     pollAccum = 0
                     lastCursorRefreshTime = now
                     refreshSemanticCursor(scale: screenScale, localX: localX, localY: localY)

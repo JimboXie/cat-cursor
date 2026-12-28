@@ -3,6 +3,8 @@ import CoreGraphics
 
 /// 按需创建的独立毛线球透明浮窗（继承 OverlayPanelBase，与猫同层 2001，收起即脱离视图树销毁）
 final class YarnPanel {
+    static let maxRenderInterval: Double = 1.0 / 60.0
+
     let physics = YarnPhysics()
     private var panel: OverlayPanelBase?
     private var view: YarnView?
@@ -11,6 +13,8 @@ final class YarnPanel {
     private var lastRelativeWindowNumber = 0
     private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var lastScale: CGFloat = 0
+    private var renderAccum: Double = 0
+    private(set) var renderCountForTest: Int = 0
 
     private static func targetPanelSide(for scale: Float) -> CGFloat {
         max(180.0, (250.0 * CGFloat(scale / 1.16)).rounded(.up))
@@ -50,6 +54,8 @@ final class YarnPanel {
         lastRelativeWindowNumber = 0
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         lastScale = max(1.0, screenScale)
+        renderAccum = 0
+        renderCountForTest = 0
         view?.layer?.contentsScale = lastScale
         physics.spawn(at: pos, scale: scale)
         placeWindow(screenScale: lastScale)
@@ -61,6 +67,8 @@ final class YarnPanel {
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        renderAccum = 0
+        renderCountForTest = 0
         physics.dismiss()
         panel?.orderOut(nil)
         panel?.contentView = nil
@@ -82,17 +90,26 @@ final class YarnPanel {
             needsPlace = true
         }
         let bs = max(1.0, screenScale)
-        if abs(bs - lastScale) >= 0.01 {
+        let scaleChanged = abs(bs - lastScale) >= 0.01
+        if scaleChanged {
             lastScale = bs
             view.layer?.contentsScale = bs
-            view.needsDisplay = true
         }
         let wasMoving = physics.moving
         physics.step(dt: dt, pointer: pointer, leftHeld: leftHeld, screenBounds: screenBounds)
-
-        if needsPlace || wasMoving || physics.moving {
+        let nowMoving = physics.moving
+        let justStopped = wasMoving && !nowMoving
+        if nowMoving || wasMoving {
+            renderAccum += dt
+        } else {
+            renderAccum = 0
+        }
+        let throttleDue = (wasMoving || nowMoving) && renderAccum >= Self.maxRenderInterval * 0.92
+        if needsPlace || scaleChanged || justStopped || throttleDue {
+            renderAccum = 0
             placeWindow(screenScale: bs)
             view.needsDisplay = true
+            renderCountForTest += 1
         }
         let shouldBeAbove = physics.center.y < catPos.y
         if lastOrderedAboveCat != shouldBeAbove || lastRelativeWindowNumber != catWindowNumber {
