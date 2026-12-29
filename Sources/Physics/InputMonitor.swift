@@ -72,14 +72,13 @@ final class InputMonitor {
     }
 
     static func shouldQueryWindowList(idleSeconds: Double, checkFullscreen: Bool, menuCurrentlyOpen: Bool, idleTick: Int) -> Bool {
-        if idleSeconds > 2.5 && !menuCurrentlyOpen {
-            return checkFullscreen ? (idleTick % 3 == 0) : false
-        }
-        return true
+        if menuCurrentlyOpen { return true }
+        guard checkFullscreen else { return false }
+        return idleSeconds > 2.5 ? (idleTick % 3 == 0) : true
     }
 
     static func shouldSuspendPollTimer(idleSeconds: Double, checkFullscreen: Bool, menuOpen: Bool, volumeWatching: Bool) -> Bool {
-        idleSeconds > 2.5 && !checkFullscreen && !menuOpen && volumeWatching
+        !checkFullscreen && !menuOpen && volumeWatching
     }
 
     static func shouldIgnoreLocalEvent(windowLevelRaw: Int?) -> Bool {
@@ -168,12 +167,6 @@ final class InputMonitor {
         shared.withLock {
             $0.screenFramesCG = cgFrames
             $0.screenFramesCocoa = frames
-        }
-    }
-
-    private func isNearMenubarTop(_ pt: CGPoint) -> Bool {
-        shared.withLock { st in
-            st.screenFramesCocoa.contains { $0.contains(pt) && ($0.maxY - pt.y) <= 44.0 }
         }
     }
 
@@ -297,15 +290,26 @@ final class InputMonitor {
     }
 
     private func maybeScheduleMenuBurst(for ev: NSEvent) {
-        guard ev.type == .leftMouseDown || ev.type == .leftMouseUp || ev.type == .rightMouseDown || ev.type == .rightMouseUp else {
+        let evType = ev.type
+        guard evType == .leftMouseDown || evType == .leftMouseUp || evType == .rightMouseDown || evType == .rightMouseUp else {
             return
         }
-        let menuNow = shared.withLock { $0.menuOpen }
-        let nearTop = isNearMenubarTop(NSEvent.mouseLocation)
+        let control = ev.modifierFlags.contains(.control)
+        let info = shared.withLock { st -> (enabled: Bool, menuOpen: Bool, cocoaFrames: [CGRect]) in
+            let needFrames = (evType == .leftMouseDown && !st.menuOpen && !control && st.menuCheckEnabled)
+            return (st.menuCheckEnabled, st.menuOpen, needFrames ? st.screenFramesCocoa : [])
+        }
+        guard info.enabled else { return }
+        if evType == .leftMouseUp && !info.menuOpen { return }
+        var nearTop = false
+        if !info.cocoaFrames.isEmpty {
+            let pt = NSEvent.mouseLocation
+            nearTop = info.cocoaFrames.contains { $0.contains(pt) && ($0.maxY - pt.y) <= 44.0 }
+        }
         if Self.shouldTriggerMenuBurst(
-            eventType: ev.type,
-            controlPressed: ev.modifierFlags.contains(.control),
-            menuCurrentlyOpen: menuNow,
+            eventType: evType,
+            controlPressed: control,
+            menuCurrentlyOpen: info.menuOpen,
             nearMenubarTop: nearTop
         ) {
             scheduleMenuProbeBurst()
@@ -584,10 +588,13 @@ final class InputMonitor {
             pendingScroll = 0
         } else {
             resetInputBaselines()
+            let volWatching = volumeWatcher.isWatching
             shared.withLock { st in
                 st.pendingVolume = nil
                 st.lastActivityUptime = ProcessInfo.processInfo.systemUptime
-                resumePollTimerIfNeededLocked(&st)
+                if st.fullscreenCheckEnabled || st.menuOpen || !volWatching {
+                    resumePollTimerIfNeededLocked(&st)
+                }
             }
             installCoreMonitors()
             syncMoveWakeMonitors()
@@ -595,6 +602,9 @@ final class InputMonitor {
     }
 
     private func scheduleWorkspacePoll(expectedGen gen: UInt64) {
+        let volWatching = volumeWatcher.isWatching
+        let needPoll = shared.withLock { $0.fullscreenCheckEnabled || $0.menuOpen || !volWatching }
+        guard needPoll else { return }
         workspaceDebounceWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -610,9 +620,12 @@ final class InputMonitor {
         let now = ProcessInfo.processInfo.systemUptime
         if force || (now - lastActivityWriteUptime) > 0.25 {
             lastActivityWriteUptime = now
+            let volWatching = volumeWatcher.isWatching
             shared.withLock { st in
                 st.lastActivityUptime = now
-                resumePollTimerIfNeededLocked(&st)
+                if st.fullscreenCheckEnabled || st.menuOpen || !volWatching {
+                    resumePollTimerIfNeededLocked(&st)
+                }
             }
         }
     }
@@ -761,7 +774,7 @@ final class InputMonitor {
         }
     }
 
-    func sample(dt: Double, shouldPollTyping: Bool = true) -> MouseSample {
+    func sample(shouldPollTyping: Bool = true) -> MouseSample {
         var s = MouseSample()
         let pos = NSEvent.mouseLocation
         s.position = pos

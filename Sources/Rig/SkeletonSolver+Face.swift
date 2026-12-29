@@ -164,7 +164,15 @@ extension SkeletonSolver {
             strokeDecal(scratchFaceDecals, closed: true, width: dim.eyeW * CatMath.lerp(1.0, 1.12, happy), color: strokeCol, useRibbon: true)
         }
 
-        let mOpen = CatMath.clamp(pose.mouth.open, 0, 1.15)
+        if coat.id.speciesId == .hamster {
+            let dec = makeProjector(0, -0.2, bias: 0.4)
+            SpeciesHamster.drawFace(pose: pose, coat: coat, scratch: speciesScratch, project: { dec.project($0, $1, solver: self) }, out: &out)
+        } else if coat.id.speciesId == .rabbit {
+            let dec = makeProjector(0, -0.17, bias: 0.4)
+            SpeciesRabbit.drawFace(pose: pose, coat: coat, scratch: speciesScratch, project: { dec.project($0, $1, solver: self) }, out: &out)
+        }
+
+        let mOpen = coat.spec.mouthEnabled ? CatMath.clamp(pose.mouth.open, 0, 1.15) : 0
         if mOpen > 0.03 {
             let dec = makeProjector(0, -0.3, bias: 0.6)
             let visAlpha = CatMath.smoothstep(0.06, 0.24, dec.project(0, 0, solver: self).f)

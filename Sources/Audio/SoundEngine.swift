@@ -49,8 +49,31 @@ final class SoundEngine {
     private var meta: [String: SoundMeta] = [:]
     private var lastPlayedAt: [String: TimeInterval] = [:]
 
-    private static let loopKeys: Set<String> = ["purr", "roll", "sleep"]
+    private struct VoiceSpec {
+        let loud: [String]
+        let soft: [String]
+        let happy: String
+        let sleep: String
+        let wait: Double
+        let again: Double
+    }
+
+    private static let voices: [AnimalSpeciesId: VoiceSpec] = [
+        .cat:       VoiceSpec(loud: ["meow1", "meow2", "meow3", "meow4"], soft: ["mew1", "mew2"], happy: "purr", sleep: "sleep", wait: 0.0, again: 0.0),
+        .dog:       VoiceSpec(loud: ["bark1", "bark2", "bark3", "bark4"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
+        .pug:       VoiceSpec(loud: ["arf1", "arf2", "arf3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
+        .dachshund: VoiceSpec(loud: ["ruff1", "ruff2", "ruff3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
+        .golden:    VoiceSpec(loud: ["wuf1", "wuf2", "wuf3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
+        .hamster:   VoiceSpec(loud: ["squeak1", "squeak2", "squeak3", "squeak4"], soft: ["peep1", "peep2"], happy: "nibble", sleep: "hamsleep", wait: 0.0, again: 0.30),
+        .rabbit:    VoiceSpec(loud: ["thump1", "thump2", "thump3"], soft: ["thumplow1", "thumplow2"], happy: "munch", sleep: "rabbitsleep", wait: 0.10, again: 0.36),
+    ]
+
+    private static let loopKeys: Set<String> = ["purr", "roll", "sleep", "pant", "dogsleep", "nibble", "hamsleep", "munch", "rabbitsleep"]
     private static let residentKeys: Set<String> = ["pat", "pats"]
+
+    private static func voiceSpec(for coat: CoatId) -> VoiceSpec {
+        voices[coat.speciesId] ?? voices[.cat]!
+    }
 
     private var isSetup = false
     private var engineNeedsStop = false
@@ -70,6 +93,9 @@ final class SoundEngine {
     private var previewOnFinish: (() -> Void)?
     private var previewLoopActive = false
     private var previewMeowCursor = 0
+    private var activeSpecies: AnimalSpeciesId = .cat
+    private var pendingVoiceWaitWork: DispatchWorkItem?
+    private var pendingVoiceAgainWork: DispatchWorkItem?
     private var configObserver: NSObjectProtocol?
 
     init(initialConfig: AudioSettingsSnapshot = AudioSettingsSnapshot(soundEnabled: true, volume: 0.8)) {
@@ -83,6 +109,7 @@ final class SoundEngine {
             NotificationCenter.default.removeObserver(obs)
         }
         cancelIdleLifecycleLocked()
+        cancelPendingVoiceWorksLocked()
         restoreVolumeWork?.cancel()
         if let t = fadeTimer {
             if !fadeTimerRunning { t.resume() }
@@ -166,8 +193,16 @@ final class SoundEngine {
     }
 
     /// 彻底卸载 AVAudioEngine 与全部 AudioUnit 节点（释放 ~1.5~3.0 MB 常驻内存）
+    private func cancelPendingVoiceWorksLocked() {
+        pendingVoiceWaitWork?.cancel()
+        pendingVoiceWaitWork = nil
+        pendingVoiceAgainWork?.cancel()
+        pendingVoiceAgainWork = nil
+    }
+
     private func teardownEngineLocked() {
         cancelIdleLifecycleLocked()
+        cancelPendingVoiceWorksLocked()
         restoreVolumeWork?.cancel()
         restoreVolumeWork = nil
         finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
@@ -460,15 +495,16 @@ final class SoundEngine {
         }
     }
 
-    private func playShortLocked(_ key: String, rate: Float = 1.0, vary: Float = 0.1, gain: Float = 1.0, gap: Double = 0.04, group: String? = nil) {
-        guard cfgSoundEnabled else { return }
+    @discardableResult
+    private func playShortLocked(_ key: String, rate: Float = 1.0, vary: Float = 0.1, gain: Float = 1.0, gap: Double = 0.04, group: String? = nil) -> Bool {
+        guard cfgSoundEnabled else { return false }
         let checkNow = ProcessInfo.processInfo.systemUptime
         let gKey = group ?? key
-        if let last = lastPlayedAt[gKey], checkNow - last < gap { return }
-        guard startEngineIfNeededLocked() else { return }
+        if let last = lastPlayedAt[gKey], checkNow - last < gap { return false }
+        guard startEngineIfNeededLocked() else { return false }
         guard let buf = loadBufferLocked(key), !shortNodes.isEmpty else {
             recoverFromAbortedPlayLocked()
-            return
+            return false
         }
 
         let idx = shortIdx
@@ -488,7 +524,7 @@ final class SoundEngine {
         guard ensureEngineRunningBeforePlayLocked() else {
             // 失败路径已 teardown 清空 shortNodes，必须做越界保护
             if shortNodes.indices.contains(idx) { shortNodes[idx].playToken = 0 }
-            return
+            return false
         }
         shortNodes[idx].player.play()
         // 冷启动/解码后重新采样时钟，防止刚开播 50ms 即被误判空闲截断
@@ -502,6 +538,7 @@ final class SoundEngine {
             activeFallToken = token
         }
         scheduleIdleLifecycleLocked()
+        return true
     }
 
     private func setLoopLocked(_ desiredKey: String?, rate: Float = 1.0, fadeIn: Float = 0.35, fadeOut: Float = 0.6) {
@@ -593,22 +630,77 @@ final class SoundEngine {
 
     // MARK: - 公开调用接口
 
+    /// 切物种时仅驱逐非当前物种且非驻留的短音/循环 PCM，杜绝多动物轮切囤积 ~3~4MB 缓冲
+    private func evictOtherSpeciesCachesLocked(keeping spec: VoiceSpec) {
+        var keepShort = Self.residentKeys
+        keepShort.formUnion(spec.loud)
+        keepShort.formUnion(spec.soft)
+        keepShort.formUnion(["rub", "drop", "fall"])
+        for key in Array(buffers.keys) where !keepShort.contains(key) {
+            buffers.removeValue(forKey: key)
+        }
+        var keepLoop: Set<String> = ["roll", spec.happy, spec.sleep]
+        if let cur = activeLoopKey, loopPlaying { keepLoop.insert(cur) }
+        for key in Array(loopBuffers.keys) where !keepLoop.contains(key) {
+            loopBuffers.removeValue(forKey: key)
+        }
+    }
+
     func playMeow(loud: Float, coat: CoatId) {
-        queue.async {
+        queue.async { [weak self] in
             autoreleasepool {
-                let loudKeys = ["meow1", "meow2", "meow3", "meow4"]
-                let softKeys = ["mew1", "mew2"]
-                let key: String
-                let gap: Double
-                if loud > 0.5 {
-                    self.meowIndex = (self.meowIndex + 1 + Int.random(in: 0...1)) % loudKeys.count
-                    key = loudKeys[self.meowIndex]
-                    gap = 0.7
-                } else {
-                    key = softKeys.randomElement() ?? "mew1"
-                    gap = 0.35
+                guard let self else { return }
+                guard self.cfgSoundEnabled else {
+                    self.cancelPendingVoiceWorksLocked()
+                    return
                 }
-                self.playShortLocked(key, rate: coat.config.playbackRate, vary: 0.1, gain: 1.0, gap: gap, group: "meow")
+                let species = coat.speciesId
+                let spec = Self.voiceSpec(for: coat)
+                if self.activeSpecies != species {
+                    self.cancelPendingVoiceWorksLocked()
+                    self.activeSpecies = species
+                    self.evictOtherSpeciesCachesLocked(keeping: spec)
+                }
+                let fire: () -> Void = { [weak self] in
+                    guard let self, self.activeSpecies == species else { return }
+                    let key: String
+                    let gap: Double
+                    let chosenIdx: Int
+                    if loud > 0.5 {
+                        self.meowIndex = (self.meowIndex + 1 + Int.random(in: 0...1)) % spec.loud.count
+                        chosenIdx = self.meowIndex
+                        key = spec.loud[chosenIdx]
+                        gap = 0.7
+                    } else {
+                        chosenIdx = 0
+                        key = spec.soft.randomElement() ?? spec.soft[0]
+                        gap = 0.35
+                    }
+                    let didPlay = self.playShortLocked(key, rate: coat.config.playbackRate, vary: 0.1, gain: 1.0, gap: gap, group: "meow")
+                    if didPlay && loud > 0.5 && spec.again > 0 {
+                        let nextKey = spec.loud[(chosenIdx + 1) % spec.loud.count]
+                        self.pendingVoiceAgainWork?.cancel()
+                        let againWork = DispatchWorkItem { [weak self] in
+                            guard let self, self.activeSpecies == species else { return }
+                            self.pendingVoiceAgainWork = nil
+                            _ = self.playShortLocked(nextKey, rate: coat.config.playbackRate, vary: 0.1, gain: 0.8, gap: 0.04, group: "meowAgain")
+                        }
+                        self.pendingVoiceAgainWork = againWork
+                        self.queue.asyncAfter(deadline: .now() + spec.again, execute: againWork)
+                    }
+                }
+                if spec.wait > 0 {
+                    self.pendingVoiceWaitWork?.cancel()
+                    let waitWork = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.pendingVoiceWaitWork = nil
+                        fire()
+                    }
+                    self.pendingVoiceWaitWork = waitWork
+                    self.queue.asyncAfter(deadline: .now() + spec.wait, execute: waitWork)
+                } else {
+                    fire()
+                }
             }
         }
     }
@@ -616,7 +708,7 @@ final class SoundEngine {
     func playPaw(_ side: PawSide) {
         queue.async {
             autoreleasepool {
-                self.playShortLocked(side == .both ? "pats" : "pat", rate: 1.0, vary: 0.16, gain: 1.0, gap: 0.04)
+                _ = self.playShortLocked(side == .both ? "pats" : "pat", rate: 1.0, vary: 0.16, gain: 1.0, gap: 0.04)
             }
         }
     }
@@ -651,21 +743,30 @@ final class SoundEngine {
     func syncLoops(state: ClipId, coat: CoatId, allowSleepLoop: Bool? = nil) {
         queue.async {
             autoreleasepool {
+                let spec = Self.voiceSpec(for: coat)
+                if self.activeSpecies != coat.speciesId {
+                    self.cancelPendingVoiceWorksLocked()
+                    self.activeSpecies = coat.speciesId
+                    if let cur = self.activeLoopKey, cur != "roll" && cur != spec.happy && cur != spec.sleep {
+                        self.setLoopLocked(nil, fadeOut: 0.15)
+                    }
+                    self.evictOtherSpeciesCachesLocked(keeping: spec)
+                }
                 if self.previewLoopActive { return }
                 let rate = coat.config.playbackRate
                 if state == .purr360 {
-                    self.setLoopLocked("purr", rate: rate, fadeIn: 0.35, fadeOut: 0.6)
+                    self.setLoopLocked(spec.happy, rate: rate, fadeIn: 0.35, fadeOut: 0.6)
                 } else if state == .roll {
                     self.setLoopLocked("roll", rate: 1.0, fadeIn: 0.08, fadeOut: 0.12)
                 } else if state == .sleep {
                     let sleepOk = allowSleepLoop ?? ((ProcessInfo.processInfo.systemUptime - self.sleepEnteredAt) < 14.0)
                     if sleepOk {
-                        self.setLoopLocked("sleep", rate: rate, fadeIn: 1.2, fadeOut: 1.6)
+                        self.setLoopLocked(spec.sleep, rate: rate, fadeIn: 1.2, fadeOut: 1.6)
                     } else {
                         self.setLoopLocked(nil, fadeOut: 1.6)
                     }
                 } else {
-                    let fadeOut: Float = (self.activeLoopKey == "roll") ? 0.12 : (self.activeLoopKey == "sleep" ? 1.6 : 0.6)
+                    let fadeOut: Float = (self.activeLoopKey == "roll") ? 0.12 : (self.activeLoopKey == spec.sleep ? 1.6 : 0.6)
                     self.setLoopLocked(nil, fadeOut: fadeOut)
                 }
             }
@@ -677,6 +778,10 @@ final class SoundEngine {
         queue.async {
             self.cfgSoundEnabled = enabled
             self.cfgVolume = clamped
+            if !enabled {
+                // 必须在 guard isSetup 之前取消挂起的 wait/again，防止静音后仍定时复活引擎
+                self.cancelPendingVoiceWorksLocked()
+            }
             guard self.isSetup else { return }
             if !enabled {
                 self.teardownEngineLocked()
@@ -694,6 +799,7 @@ final class SoundEngine {
         queue.async { [weak self] in
             autoreleasepool {
                 guard let self else { return }
+                self.cancelPendingVoiceWorksLocked()
                 self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: false)
 
                 guard self.startEngineIfNeededLocked(), let eng = self.engine else {
@@ -702,29 +808,32 @@ final class SoundEngine {
                 }
                 eng.mainMixerNode.outputVolume = max(0.4, self.cfgVolume)
 
+                let spec = Self.voiceSpec(for: coat)
+                if self.activeSpecies != coat.speciesId {
+                    self.activeSpecies = coat.speciesId
+                    self.evictOtherSpeciesCachesLocked(keeping: spec)
+                }
                 let catRate = coat.config.playbackRate
                 let isLoop: Bool
                 let key: String
                 let rate: Float
                 switch kind {
                 case .meowLoud:
-                    let list = ["meow1", "meow2", "meow3", "meow4"]
-                    key = list[self.previewMeowCursor % list.count]
+                    key = spec.loud[self.previewMeowCursor % spec.loud.count]
                     self.previewMeowCursor += 1
                     rate = catRate; isLoop = false
                 case .meowSoft:
-                    let list = ["mew1", "mew2"]
-                    key = list[self.previewMeowCursor % list.count]
+                    key = spec.soft[self.previewMeowCursor % spec.soft.count]
                     self.previewMeowCursor += 1
                     rate = catRate; isLoop = false
-                case .pat:   key = "pat";   rate = 1.0;     isLoop = false
-                case .pats:  key = "pats";  rate = 1.0;     isLoop = false
-                case .rub:   key = "rub";   rate = 1.0;     isLoop = false
-                case .drop:  key = "drop";  rate = 1.0;     isLoop = false
-                case .fall:  key = "fall";  rate = 1.0;     isLoop = false
-                case .purr:  key = "purr";  rate = catRate; isLoop = true
-                case .roll:  key = "roll";  rate = 1.0;     isLoop = true
-                case .sleep: key = "sleep"; rate = catRate; isLoop = true
+                case .pat:   key = "pat";       rate = 1.0;     isLoop = false
+                case .pats:  key = "pats";      rate = 1.0;     isLoop = false
+                case .rub:   key = "rub";       rate = 1.0;     isLoop = false
+                case .drop:  key = "drop";      rate = 1.0;     isLoop = false
+                case .fall:  key = "fall";      rate = 1.0;     isLoop = false
+                case .purr:  key = spec.happy;  rate = catRate; isLoop = true
+                case .roll:  key = "roll";      rate = 1.0;     isLoop = true
+                case .sleep: key = spec.sleep;  rate = catRate; isLoop = true
                 }
 
                 let actualRate = max(0.5, min(2.0, rate))
@@ -835,6 +944,7 @@ final class SoundEngine {
 
     func stopPreview() {
         queue.async {
+            self.cancelPendingVoiceWorksLocked()
             self.finishPreviewStateLocked(stopLoop: true, stopShorts: true, restoreVolume: true)
             if !self.cfgSoundEnabled && !self.loopPlaying {
                 self.teardownEngineLocked()
@@ -921,8 +1031,27 @@ final class SoundEngine {
         }
     }
 
+    var activeLoopKeyForTest: String? {
+        queue.sync { activeLoopKey }
+    }
+
+    var hasPendingVoiceWorkForTest: Bool {
+        queue.sync { pendingVoiceWaitWork != nil || pendingVoiceAgainWork != nil }
+    }
+
+    var cachedBufferCountsForTest: (short: Int, loop: Int) {
+        queue.sync { (buffers.count, loopBuffers.count) }
+    }
+
     func verifyAllSounds() -> [String] {
-        let required = ["meow1", "meow2", "meow3", "meow4", "mew1", "mew2", "purr", "sleep", "pat", "pats", "rub", "drop", "fall", "roll"]
+        var requiredSet: Set<String> = ["pat", "pats", "rub", "drop", "fall", "roll"]
+        for (_, v) in Self.voices {
+            requiredSet.formUnion(v.loud)
+            requiredSet.formUnion(v.soft)
+            requiredSet.insert(v.happy)
+            requiredSet.insert(v.sleep)
+        }
+        let required = requiredSet.sorted()
         return queue.sync {
             let broken = required.filter { key in
                 Self.loopKeys.contains(key) ? (loadLoopBufferLocked(key) == nil) : (loadBufferLocked(key) == nil)

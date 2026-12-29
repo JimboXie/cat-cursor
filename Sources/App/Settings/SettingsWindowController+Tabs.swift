@@ -74,7 +74,8 @@ extension SettingsWindowController {
         badge.wantsLayer = true
         badge.layer?.cornerRadius = 10
         badge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
-        let badgeTxt = NSTextField(labelWithString: "打呼噜转圈 · Purr and turn")
+        let initAnimal = preferences.coat.speciesId
+        let badgeTxt = NSTextField(labelWithString: "\(PreviewActionSequencer.chineseName(for: selectedPreviewClip, animal: initAnimal)) · \(selectedPreviewClip.englishName(for: initAnimal))")
         badgeTxt.font = .systemFont(ofSize: 11.5, weight: .medium)
         badgeTxt.textColor = .white
         badgeTxt.translatesAutoresizingMaskIntoConstraints = false
@@ -98,7 +99,7 @@ extension SettingsWindowController {
         triggerTag.setContentCompressionResistancePriority(.required, for: .horizontal)
         triggerTag.translatesAutoresizingMaskIntoConstraints = false
 
-        let triggerLbl = NSTextField(wrappingLabelWithString: PreviewActionSequencer.triggerDescription(for: .purr360))
+        let triggerLbl = NSTextField(wrappingLabelWithString: PreviewActionSequencer.triggerDescription(for: selectedPreviewClip, animal: initAnimal))
         triggerLbl.font = .systemFont(ofSize: 11.5)
         triggerLbl.textColor = .secondaryLabelColor
         triggerLbl.translatesAutoresizingMaskIntoConstraints = false
@@ -171,7 +172,7 @@ extension SettingsWindowController {
                 let idx = rowIdx * 4 + colIdx
                 guard idx < allClips.count else { continue }
                 let clip = allClips[idx]
-                let btn = NSButton(title: PreviewActionSequencer.chineseName(for: clip), target: self, action: #selector(onActionPillClicked(_:)))
+                let btn = NSButton(title: PreviewActionSequencer.chineseName(for: clip, animal: preferences.coat.speciesId), target: self, action: #selector(onActionPillClicked(_:)))
                 btn.isBordered = false
                 btn.wantsLayer = true
                 btn.layer?.cornerRadius = 7
@@ -194,22 +195,33 @@ extension SettingsWindowController {
         refreshActionPillSelection(active: selectedPreviewClip)
         stack.addArrangedSubview(gridCard)
 
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader("外观选择"))
-        let bCard = CoatChoiceCard(coat: .black, subtitle: "金黄眼瞳 · 音调 1.06x")
-        let oCard = CoatChoiceCard(coat: .orange, subtitle: "橘色虎斑 · 音调 0.88x")
-        bCard.onSelect = { [weak self] c in self?.applyCoat(c) }
-        oCard.onSelect = { [weak self] c in self?.applyCoat(c) }
-        bCard.setSelected(preferences.coat == .black)
-        oCard.setSelected(preferences.coat == .orange)
-        blackCard = bCard
-        orangeCard = oCard
-
-        let coatRow = NSStackView(views: [bCard, oCard])
-        coatRow.orientation = .horizontal
-        coatRow.distribution = .fillEqually
-        coatRow.spacing = 12
-        coatRow.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(coatRow)
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader("外观选择（8 款原版萌宠，切换同步声音与专属动作）"))
+        coatCards.removeAll()
+        let allCoats = CoatId.allCases
+        let coatGrid = NSStackView()
+        coatGrid.orientation = .vertical
+        coatGrid.spacing = 10
+        coatGrid.translatesAutoresizingMaskIntoConstraints = false
+        for rowIdx in 0..<2 {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.distribution = .fillEqually
+            rowStack.spacing = 10
+            rowStack.translatesAutoresizingMaskIntoConstraints = false
+            for colIdx in 0..<4 {
+                let idx = rowIdx * 4 + colIdx
+                guard idx < allCoats.count else { continue }
+                let c = allCoats[idx]
+                let card = CoatChoiceCard(coat: c)
+                card.onSelect = { [weak self] picked in self?.applyCoat(picked) }
+                card.setSelected(preferences.coat == c)
+                coatCards[c] = card
+                rowStack.addArrangedSubview(card)
+            }
+            coatGrid.addArrangedSubview(rowStack)
+            rowStack.widthAnchor.constraint(equalTo: coatGrid.widthAnchor).isActive = true
+        }
+        stack.addArrangedSubview(coatGrid)
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("尺寸缩放"))
         let pct = Int((preferences.scale * 100).rounded())
@@ -288,17 +300,35 @@ extension SettingsWindowController {
             SettingsUI.makeRow(title: "播放音量", subtitle: "支持悬停滚轮微调（0% ~ 100%）", right: volRight).view,
         ]))
 
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader("触发场景与试听（跟随当前猫外观音调）"))
+        let soundHdrWrap = SettingsUI.makeSectionHeader("触发场景与试听（跟随当前外观原声）")
+        soundHeaderLabel = soundHdrWrap.subviews.first as? NSTextField
+        stack.addArrangedSubview(soundHdrWrap)
+
+        func makeLabeledSoundRow(_ title: String, subtitle: String, right: NSView) -> (NSView, NSTextField?) {
+            let r = SettingsUI.makeRow(title: title, subtitle: subtitle, right: right)
+            let titleLbl = (r.view.subviews.first as? NSStackView)?.arrangedSubviews.first as? NSTextField
+            return (r.view, titleLbl)
+        }
+        let rLoud = makeLabeledSoundRow("大声叫声", subtitle: "调高系统音量时随机播放（连叫/变体）", right: makePreviewBtn("试听", kind: .meowLoud))
+        let rSoft = makeLabeledSoundRow("轻声回应", subtitle: "调低系统音量或开启音效时随机播放", right: makePreviewBtn("试听", kind: .meowSoft))
+        let rHappy = makeLabeledSoundRow("开心循环音", subtitle: "轻柔往复晃动鼠标触发开心专属动作时循环播放", right: makePreviewBtn("试听", kind: .purr))
+        let rSleep = makeLabeledSoundRow("打盹睡眠音", subtitle: "静止超 2.2s 入睡后的前 14 秒轻柔播放", right: makePreviewBtn("试听", kind: .sleep))
+        soundLoudTitleLabel = rLoud.1
+        soundSoftTitleLabel = rSoft.1
+        soundHappyTitleLabel = rHappy.1
+        soundSleepTitleLabel = rSleep.1
+
         let soundRows: [NSView] = [
-            SettingsUI.makeRow(title: "大声喵叫 (meow1~4)", subtitle: "调高系统音量时随机播放（4 段变化）", right: makePreviewBtn("试听", kind: .meowLoud)).view,
-            SettingsUI.makeRow(title: "轻声咪叫 (mew1~2)", subtitle: "调低系统音量或开启音效时随机播放", right: makePreviewBtn("试听", kind: .meowSoft)).view,
+            rLoud.0,
+            rSoft.0,
             SettingsUI.makeRow(title: "拍爪声 (pat / pats)", subtitle: "左/右键单爪拍击，中键双爪齐拍", right: makeBtnPair([("单爪", .pat), ("双爪", .pats)])).view,
-            SettingsUI.makeRow(title: "开心打呼噜 (purr 循环)", subtitle: "轻柔往复晃动鼠标转圈撒娇时循环播放", right: makePreviewBtn("试听", kind: .purr)).view,
+            rHappy.0,
             SettingsUI.makeRow(title: "翻滚滚动声 (roll 循环)", subtitle: "滑动鼠标滚轮或触控板翻滚时循环播放", right: makePreviewBtn("试听", kind: .roll)).view,
-            SettingsUI.makeRow(title: "打盹呼噜 (sleep 循环)", subtitle: "静止超 2.2s 入睡后的前 14 秒轻柔播放", right: makePreviewBtn("试听", kind: .sleep)).view,
+            rSleep.0,
             SettingsUI.makeRow(title: "拖拽 / 落地 / 晕倒", subtitle: "长按左键拖拽 (rub)、松开 (drop)、剧烈摇晃 (fall)", right: makeBtnPair([("伸展", .rub), ("落地", .drop), ("晕倒", .fall)])).view,
         ]
         stack.addArrangedSubview(SettingsUI.makeCard(rows: soundRows))
+        refreshSpeciesLabels()
 
         return makeScrollContainer(stack)
     }
@@ -338,7 +368,7 @@ extension SettingsWindowController {
             SettingsUI.makeRow(title: "渲染架构", subtitle: "纯 Swift + AppKit + Metal GPU SDF（零 SwiftUI/WebKit）", right: NSView()).view,
             SettingsUI.makeRow(title: "隐私与权限", subtitle: "完全离线零网络请求，无需辅助功能或输入监控权限", right: NSView()).view,
             SettingsUI.makeRow(title: "全局快捷键", subtitle: "⌃⌥⌘C 快速暂停或启用猫咪", right: NSView()).view,
-            SettingsUI.makeRow(title: "核心特性", subtitle: "多屏无缝切换、16 种动作、毛线球互动与 14 段动态音效", right: NSView()).view,
+            SettingsUI.makeRow(title: "核心特性", subtitle: "8 款萌宠、多屏无缝切换、16 种专属动作、毛线球互动与 46 段原声音效", right: NSView()).view,
         ])
         stack.addArrangedSubview(infoCard)
         infoCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

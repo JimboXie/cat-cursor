@@ -44,9 +44,9 @@ final class CatRenderer {
     static let shared = CatRenderer(inflightCount: 2)
 
     static let liveGridRes = 160
-    static let maxUnifiedVerts = 8192
+    static let maxUnifiedVerts = 16384
     static let maxEllipsoids = SkeletonSolver.maxEllipsoids
-    static let maxSegments = 200
+    static let maxSegments = 260
 
     private let ctx = MetalContext.shared
     private let gridRes = liveGridRes
@@ -365,51 +365,48 @@ final class CatRenderer {
         defer { rpd.colorAttachments[0].texture = nil }
 
         if let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
-            re.setRenderPipelineState(ctx.psoShadow)
-            re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
+            let uniformLen = MemoryLayout<SDFUniforms>.stride
+            // 顶部单次绑定共享 Uniform 与主 SDF 纹理，消除 Encoder 内重复绑定开销
+            re.setVertexBytes(&sampleUniforms, length: uniformLen, index: 0)
+            re.setVertexBytes(&sampleUniforms, length: uniformLen, index: 1)
+            re.setFragmentBytes(&sampleUniforms, length: uniformLen, index: 0)
             re.setFragmentTexture(curTexOut, index: 0)
+
+            re.setRenderPipelineState(ctx.psoShadow)
             re.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             if job.backCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFXPlain)
                 re.setVertexBuffer(vBuf, offset: job.backOffset, index: 0)
-                re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.backCount)
+                re.setVertexBytes(&sampleUniforms, length: uniformLen, index: 0)
             }
 
             re.setRenderPipelineState(ctx.psoBody)
-            re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentTexture(curTexOut, index: 0)
             re.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             if job.stripeCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFX)
                 re.setVertexBuffer(vBuf, offset: job.stripeOffset, index: 0)
-                re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
-                re.setFragmentTexture(curTexOut, index: 0)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.stripeCount)
             }
 
             if job.faceCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFXPlain)
                 re.setVertexBuffer(vBuf, offset: job.faceOffset, index: 0)
-                re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.faceCount)
             }
 
             re.setRenderPipelineState(ctx.psoRim)
-            re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 0)
-            re.setFragmentTexture(curTexOut, index: 0)
+            if job.stripeCount > 0 || job.faceCount > 0 {
+                re.setVertexBytes(&sampleUniforms, length: uniformLen, index: 0)
+            }
             re.setFragmentTexture(curTexRim, index: 1)
             re.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             if job.frontCount > 0 {
                 re.setRenderPipelineState(ctx.psoVectorFXPlain)
                 re.setVertexBuffer(vBuf, offset: job.frontOffset, index: 0)
-                re.setVertexBytes(&sampleUniforms, length: MemoryLayout<SDFUniforms>.stride, index: 1)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: job.frontCount)
             }
 

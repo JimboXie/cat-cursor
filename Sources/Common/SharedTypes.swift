@@ -30,17 +30,88 @@ final class RenderGate: @unchecked Sendable {
     }
 }
 
-/// 内置猫咪外观配置标识（下沉至 Common，解除 Common -> Rig 反向依赖）
+/// 物种核心分组标识（对应骨骼/动作/声音组）
+enum AnimalSpeciesId: String, CaseIterable {
+    case cat
+    case dog
+    case pug
+    case dachshund
+    case golden
+    case hamster
+    case rabbit
+
+    var isCanine: Bool {
+        switch self {
+        case .dog, .pug, .dachshund, .golden: return true
+        case .cat, .hamster, .rabbit: return false
+        }
+    }
+
+    var bubbleWord: String {
+        switch self {
+        case .cat: return "MEOW"
+        case .dog, .dachshund, .golden: return "WOOF"
+        case .pug: return "ARF"
+        case .hamster: return "SQUEAK"
+        case .rabbit: return "THUMP"
+        }
+    }
+}
+
+/// 内置全部 8 款宠物外观配置标识（下沉至 Common，解除 Common -> Rig 反向依赖）
 enum CoatId: String, CaseIterable {
     case black
     case orange
+    case dog
+    case pug
+    case dachshund
+    case golden
+    case hamster
+    case rabbit
 
-    var displayName: String {
+    var speciesId: AnimalSpeciesId {
+        switch self {
+        case .black, .orange: return .cat
+        case .dog: return .dog
+        case .pug: return .pug
+        case .dachshund: return .dachshund
+        case .golden: return .golden
+        case .hamster: return .hamster
+        case .rabbit: return .rabbit
+        }
+    }
+
+    var isCanine: Bool { speciesId.isCanine }
+
+    var englishName: String {
         switch self {
         case .black: return "Black cat"
         case .orange: return "Orange striped cat"
+        case .dog: return "Brown dog"
+        case .pug: return "Pug"
+        case .dachshund: return "Dachshund"
+        case .golden: return "Golden retriever"
+        case .hamster: return "Golden hamster"
+        case .rabbit: return "Grey rabbit"
         }
     }
+
+    var chineseName: String {
+        switch self {
+        case .black: return "黑猫"
+        case .orange: return "橘猫"
+        case .dog: return "棕狗"
+        case .pug: return "巴哥犬"
+        case .dachshund: return "腊肠犬"
+        case .golden: return "金毛"
+        case .hamster: return "仓鼠"
+        case .rabbit: return "灰兔"
+        }
+    }
+
+    var displayName: String { englishName }
+
+    var bubbleWord: String { speciesId.bubbleWord }
 }
 
 /// Overlay 层只读偏好协议（解除 Overlay -> App 反向依赖）

@@ -5,6 +5,7 @@ import QuartzCore
 final class PreviewActionSequencer {
     static let fixedDemoDuration: Float = 30.0
 
+    var animal: AnimalSpeciesId = .cat
     private(set) var currentClip: ClipId = .idle
     private(set) var clipTime: Float = 0
     private(set) var elapsedInClip: Float = 0
@@ -21,14 +22,23 @@ final class PreviewActionSequencer {
     }
 
     var chineseName: String {
-        Self.chineseName(for: currentClip)
+        Self.chineseName(for: currentClip, animal: animal)
     }
 
     var triggerDescription: String {
-        Self.triggerDescription(for: currentClip)
+        Self.triggerDescription(for: currentClip, animal: animal)
     }
 
-    static func chineseName(for clip: ClipId) -> String {
+    static func chineseName(for clip: ClipId, animal: AnimalSpeciesId = .cat) -> String {
+        if clip == .purr360 {
+            if animal.isCanine { return "摇尾转圈" }
+            if animal == .hamster { return "直立洗脸" }
+            if animal == .rabbit { return "欢乐兔跳" }
+        } else if clip == .meow {
+            if animal.isCanine { return "汪汪叫" }
+            if animal == .hamster { return "吱吱叫" }
+            if animal == .rabbit { return "后腿跺脚" }
+        }
         switch clip {
         case .idle: return "站立呼吸"
         case .walk: return "散步"
@@ -49,7 +59,17 @@ final class PreviewActionSequencer {
         }
     }
 
-    static func triggerDescription(for clip: ClipId) -> String {
+    static func triggerDescription(for clip: ClipId, animal: AnimalSpeciesId = .cat) -> String {
+        if clip == .purr360 {
+            if animal.isCanine { return "轻柔往复晃动鼠标触发开心摇尾转圈与吐舌喘气" }
+            if animal == .hamster { return "轻柔往复晃动鼠标触发直立起来双爪洗脸" }
+            if animal == .rabbit { return "轻柔往复晃动鼠标触发两次 180° 腾空欢乐跳" }
+        } else if clip == .meow {
+            if animal == .pug { return "调节系统音量变化时，冒出 ARF! 气泡并短促吠叫" }
+            if animal.isCanine { return "调节系统音量变化时，冒出 WOOF! 气泡并汪汪叫" }
+            if animal == .hamster { return "调节系统音量变化时，冒出 SQUEAK! 气泡并吱吱叫" }
+            if animal == .rabbit { return "调节系统音量变化时，冒出 THUMP! 气泡并重跺后腿" }
+        }
         switch clip {
         case .idle: return "鼠标停下片刻未进入端坐时，站立呼吸、轻摆尾巴并偶尔眨眼"
         case .walk: return "缓慢或常规速度移动鼠标时，四足交替跟步行走"
@@ -57,7 +77,7 @@ final class PreviewActionSequencer {
         case .sit: return "鼠标静止超过 1.0 秒时，自动端坐下来休息"
         case .loading: return "启动其他应用且系统处于加载忙碌状态时触发"
         case .lieDown: return "端坐静止超过 2.2 秒时，自动蜷缩趴下准备入睡"
-        case .sleep: return "趴下后进入闭眼沉睡，飘起 Z z 并在前 14 秒轻打呼噜"
+        case .sleep: return "趴下后进入闭眼沉睡，飘起 Z z 并在前 14 秒播放对应睡眠音"
         case .wake: return "趴下或沉睡时，移动鼠标超过 5pt 或点击即可唤醒起身"
         case .pawLeft: return "点击鼠标左键（或触控板轻点）时，挥动左爪快速拍击"
         case .pawRight: return "点击鼠标右键时，挥动右爪快速拍击"
@@ -138,7 +158,7 @@ final class PreviewActionSequencer {
         }
         clipTime = sampleT
 
-        var pose = CatClips.sample(currentClip, t: sampleT, heading: heading)
+        var pose = CatClips.sample(currentClip, t: sampleT, animal: animal, heading: heading)
         if currentClip != .purr360 && currentClip != .spinFall {
             pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
         } else {
@@ -170,7 +190,8 @@ final class CatPreviewMetalView: NSView {
 
     var coat: CoatId {
         didSet {
-            if isRunning { renderNow() }
+            sequencer.animal = coat.speciesId
+            if isRunning { renderStep(dt: 0.001) }
         }
     }
     var onClipChanged: ((ClipId, String, String) -> Void)?
@@ -190,6 +211,7 @@ final class CatPreviewMetalView: NSView {
     init(frame: NSRect, initialCoat: CoatId = .black) {
         self.coat = initialCoat
         super.init(frame: frame)
+        sequencer.animal = initialCoat.speciesId
         metalLayer.device = MetalContext.shared.device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.isOpaque = false
@@ -321,12 +343,13 @@ final class CatPreviewMetalView: NSView {
         autoreleasepool {
             guard bounds.width > 4, bounds.height > 4 else { return }
             syncDrawable()
-            let halfH: Float = 86.0
+            let room = coat.spec.roomScale
+            let halfH: Float = 86.0 * max(1.0, room * 0.92)
             let aspect = Float(bounds.width / max(1.0, bounds.height))
             solver.solve(
                 pose: lastPose,
                 coat: coat.config,
-                renderScale: 1.25,
+                renderScale: 1.25 / max(1.0, room * 0.92),
                 highDetail: false,
                 gridRes: CatRenderer.liveGridRes,
                 viewScale: V4(halfH * aspect, halfH, 0, -36),

@@ -39,9 +39,9 @@ enum DiagnosticsRunner {
         return CGImageDestinationFinalize(dest)
     }
 
-    /// 离线渲染 8 方向双猫对照验收图
+    /// 离线渲染 8 款动物 × 5 代表姿态对照验收图（端坐 / 站立 / 散步 / 专属开心动作 / 发声气泡）
     static func dumpSheet(to path: String) -> Int32 {
-        let cell = 240, cols = 8, rows = 2
+        let cell = 240, cols = 5, rows = CoatId.allCases.count
         let totalW = cell * cols, totalH = cell * rows
         let solver = SkeletonSolver()
         let frame = SolvedCatFrame()
@@ -49,19 +49,35 @@ enum DiagnosticsRunner {
         ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
-        for (rowIdx, coatId) in [CoatId.black, CoatId.orange].enumerated() {
-            for colIdx in 0..<cols {
-                let yaw = Float(colIdx) * (.pi / 4.0)
-                var pose = CatClips.walk(Float(colIdx) * 0.125)
-                pose.root.yaw = yaw
-                solver.solve(pose: pose, coat: coatId.config, renderScale: 1.6, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(78, 78, 0, -30), out: frame)
+        let poses: [(ClipId, Float, Float)] = [
+            (.sit,     0.0,  -35 * CatMath.deg),
+            (.idle,    0.0,  -50 * CatMath.deg),
+            (.walk,    0.15, -75 * CatMath.deg),
+            (.purr360, 0.45, -25 * CatMath.deg),
+            (.meow,    0.40, -30 * CatMath.deg),
+        ]
+        for (rowIdx, coatId) in CoatId.allCases.enumerated() {
+            let room = coatId.spec.roomScale
+            let half = 78.0 * max(1.0, room * 0.95)
+            for (colIdx, spec) in poses.enumerated() {
+                var pose = CatClips.sample(spec.0, t: spec.1, animal: coatId.speciesId)
+                pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + spec.2)
+                solver.solve(
+                    pose: pose,
+                    coat: coatId.config,
+                    renderScale: 1.6 / max(1.0, room * 0.95),
+                    highDetail: true,
+                    gridRes: CatRenderer.liveGridRes,
+                    viewScale: V4(half, half, 0, -38),
+                    out: frame
+                )
                 if let img = CatRenderer.renderToCGImage(frame, pixelSize: cell) {
                     ctx.draw(img, in: CGRect(x: colIdx * cell, y: (rows - 1 - rowIdx) * cell, width: cell, height: cell))
                 }
             }
         }
         guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
-        print("已导出 8 方向视觉验收图: \(path) (\(totalW)x\(totalH))")
+        print("已导出 8 动物视觉验收图: \(path) (\(totalW)x\(totalH))")
         return 0
     }
 
@@ -256,14 +272,14 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 离线预渲染 4 张静态头像 PNG 至指定目录（构建期打包，暂停态启动零触碰 MetalContext）
+    /// 离线预渲染全部 8 款外观静态头像 PNG（status/card/about 各 8 张，共 24 张）至指定目录
     static func dumpAvatars(to dir: String) -> Int32 {
-        let specs: [(name: String, coat: CoatId, px: Int, highDetail: Bool, viewScale: V4)] = [
-            ("avatar_status_black.png",  .black,  44,  false, V4(42, 42, 0, -48)),
-            ("avatar_status_orange.png", .orange, 44,  false, V4(42, 42, 0, -48)),
-            ("avatar_about_black.png",   .black,  176, true,  V4(46, 46, 0, -48)),
-            ("avatar_about_orange.png",  .orange, 176, true,  V4(46, 46, 0, -48)),
-        ]
+        var specs: [(name: String, coat: CoatId, px: Int, highDetail: Bool, viewScale: V4)] = []
+        for c in CoatId.allCases {
+            specs.append(("avatar_status_\(c.rawValue).png", c, 44, false, CatAvatarRenderer.viewScale(kind: "status", coat: c)))
+            specs.append(("avatar_card_\(c.rawValue).png", c, 88, false, CatAvatarRenderer.viewScale(kind: "card", coat: c)))
+            specs.append(("avatar_about_\(c.rawValue).png", c, 176, true, CatAvatarRenderer.viewScale(kind: "about", coat: c)))
+        }
         for sp in specs {
             guard let cg = CatAvatarRenderer.renderIcon(coat: sp.coat, pixelSize: sp.px, highDetail: sp.highDetail, viewScale: sp.viewScale) else {
                 print("[FAIL] 无法渲染头像: \(sp.name)")
@@ -275,11 +291,11 @@ enum DiagnosticsRunner {
                 return 1
             }
         }
-        print("已预渲染 4 张静态头像 PNG 至: \(dir)")
+        print("已预渲染 \(specs.count) 张静态头像 PNG 至: \(dir)")
         return 0
     }
 
-    /// 自动化全链路自检（共 87 项断言：第 1~24 组含 28 项，#29~#87 各 1 项）
+    /// 自动化全链路自检（共 98 项断言）
     static func runSelfTest() -> Int32 {
         var failed = false
         func check(_ cond: Bool, _ msg: String) {
@@ -294,13 +310,58 @@ enum DiagnosticsRunner {
         // 1. 私有光标 API 探测
         print("[INFO] SystemPointer.isAvailable = \(SystemPointer.isAvailable)")
 
-        // 2. 14 段音频解码检验 + 真实管线排程校验
+        // 2. 46 段全物种音频解码检验 + 真实管线排程校验 + 切物种循环音防串音
         let brokenAudio = SoundEngine.shared.verifyAllSounds()
-        check(brokenAudio.isEmpty, "14 段内置音频全量加载解码（失败: \(brokenAudio)）")
+        check(brokenAudio.isEmpty, "46 段全物种内置音频全量加载解码（失败: \(brokenAudio)）")
         SoundEngine.shared.playPaw(.left)
         SoundEngine.shared.playMeow(loud: 0.8, coat: .black)
+        SoundEngine.shared.syncLoops(state: .purr360, coat: .dog, allowSleepLoop: false)
+        Thread.sleep(forTimeInterval: 0.08)
+        let dogLoopKey = SoundEngine.shared.activeLoopKeyForTest
+        SoundEngine.shared.syncLoops(state: .idle, coat: .rabbit, allowSleepLoop: false)
         Thread.sleep(forTimeInterval: 0.15)
-        check(true, "AVAudioEngine 短音管线排程播放无崩溃")
+        check(dogLoopKey == "pant", "物种循环音按犬类切换正确 (active=\(dogLoopKey ?? "nil"))")
+
+        // 2b. 全部 8 款动物 × 16 动作容量上限压测与零 NaN 检查
+        do {
+            let spSolver = SkeletonSolver()
+            let spFrame = SolvedCatFrame()
+            var peakEl = 0, peakSeg = 0, peakVerts = 0
+            var nanHit = false
+            for c in CoatId.allCases {
+                for id in ClipId.allCases {
+                    let p = CatClips.sample(id, t: 0.42, animal: c.speciesId)
+                    spSolver.solve(pose: p, coat: c.config, renderScale: 1.16, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(110, 110, 0, -34), out: spFrame)
+                    let el = spFrame.ellipsoids.count
+                    let seg = spFrame.segments.count
+                    let vt = spFrame.backFXVertices.count + spFrame.stripeVertices.count + spFrame.faceVertices.count + spFrame.frontFXVertices.count
+                    peakEl = max(peakEl, el); peakSeg = max(peakSeg, seg); peakVerts = max(peakVerts, vt)
+                    if p.head.y.isNaN || p.pelvis.y.isNaN || p.tail.lift.isNaN || spFrame.uniforms.totalBounds.x.isNaN {
+                        nanHit = true
+                    }
+                }
+            }
+            check(
+                !nanHit && peakEl <= SkeletonSolver.maxEllipsoids && peakSeg <= CatRenderer.maxSegments && peakVerts <= CatRenderer.maxUnifiedVerts,
+                "8 动物×16 动作压测零 NaN 且未超限 (el=\(peakEl)/\(SkeletonSolver.maxEllipsoids), seg=\(peakSeg)/\(CatRenderer.maxSegments), verts=\(peakVerts)/\(CatRenderer.maxUnifiedVerts))"
+            )
+
+            // 8 动物实时模式（highDetail: false）单帧平均 CPU solve 耗时基线输出
+            let liveFrame = SolvedCatFrame()
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let rounds = 40
+            var livePeakVerts = 0
+            for c in CoatId.allCases {
+                let p = CatClips.sample(.walk, t: 0.25, animal: c.speciesId)
+                for _ in 0..<rounds {
+                    spSolver.solve(pose: p, coat: c.config, renderScale: 1.16, highDetail: false, gridRes: CatRenderer.liveGridRes, viewScale: V4(110, 110, 0, -34), out: liveFrame)
+                    let vt = liveFrame.backFXVertices.count + liveFrame.stripeVertices.count + liveFrame.faceVertices.count + liveFrame.frontFXVertices.count
+                    if vt > livePeakVerts { livePeakVerts = vt }
+                }
+            }
+            let elapsedUs = (ProcessInfo.processInfo.systemUptime - t0) * 1_000_000.0 / Double(CoatId.allCases.count * rounds)
+            print(String(format: "[INFO] 8 动物实时模式单帧平均 CPU solve = %.1f µs, walk 峰值顶点 = %d/%d", elapsedUs, livePeakVerts, CatRenderer.maxUnifiedVerts))
+        }
 
         // 3. 16 个 Clip 全程无 NaN
         var nanFound = false
@@ -742,7 +803,7 @@ enum DiagnosticsRunner {
         // 24. SolvedCatFrame 峰值容量收缩 + CatPreviewMetalView 防卡顿配置 + InputMonitor 过滤设置窗点击
         let bigFrame = SolvedCatFrame()
         let dummyV = VectorVertex(pos: .zero, color: .zero)
-        bigFrame.stripeVertices = Array(repeating: dummyV, count: 6000)
+        bigFrame.stripeVertices = Array(repeating: dummyV, count: 10000)
         bigFrame.shrinkToBaseline()
         let shrinkOk = bigFrame.stripeVertices.capacity <= 2048
 
@@ -815,7 +876,7 @@ enum DiagnosticsRunner {
         let reDashFinalDist = abs(targetX - fReDash.catPos.x)
         check(enteredBrake && maxReDashSpd > 1000.0 && reDashFinalDist < 65.0, "刹车区再甩鼠标解除锁存重新提速追回 (entered=\(enteredBrake), maxSpd=\(Int(maxReDashSpd))pt/s, final=\(String(format: "%.1f", reDashFinalDist))pt)")
 
-        // 31. maxUnifiedVerts=8192 容量校验 + SystemVolumeWatcher 异步两轮启停生命周期校验
+        // 31. maxUnifiedVerts=16384 容量校验 + SystemVolumeWatcher 异步两轮启停生命周期校验
         let watcherQ = DispatchQueue(label: "catcursor.test.vol")
         let watcher = SystemVolumeWatcher()
         watcher.start(queue: watcherQ) { _ in }
@@ -824,7 +885,7 @@ enum DiagnosticsRunner {
         watcher.start(queue: watcherQ) { _ in }
         watcherQ.sync {}
         watcher.stop()
-        check(CatRenderer.maxUnifiedVerts == 8192 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=8192 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
+        check(CatRenderer.maxUnifiedVerts == 16384 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=16384 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
 
         // 32. RenderSlotPool 确定性乱序归还防踩踏 + 4 线程 2,000 次互斥压测
         let detPool = RenderSlotPool(count: 2)
@@ -969,14 +1030,14 @@ enum DiagnosticsRunner {
         let constrainOk = testPanel.constrainFrameRect(topRect, to: NSScreen.main) == topRect
         check(paceSkip && pacePass && paceImm && constrainOk, "软件帧率门控(5Hz公约数)与 CatPanel 无约束顶栏放行通过")
 
-        // 37. InputMonitor 闲置零 WindowServer 轮询门控校验
+        // 37. InputMonitor 默认关闭全屏检测时 0Hz 零定期 WindowServer 轮询门控校验
         let qIdleNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 0)
-        let qActiveNoFS = InputMonitor.shouldQueryWindowList(idleSeconds: 0.4, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 5)
+        let qActiveNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 0.4, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 5)
         let qMenuOpen = InputMonitor.shouldQueryWindowList(idleSeconds: 10.0, checkFullscreen: false, menuCurrentlyOpen: true, idleTick: 5)
         let qIdleFS0 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 0)
         let qIdleFS1 = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 1)
         let qIdleFS3 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 3)
-        check(qIdleNoFS && qActiveNoFS && qMenuOpen && qIdleFS0 && qIdleFS1 && qIdleFS3, "InputMonitor 闲置零 WindowServer 轮询门控校验通过")
+        check(qIdleNoFS && qActiveNoFS && qMenuOpen && qIdleFS0 && qIdleFS1 && qIdleFS3, "InputMonitor 活跃/闲置零定期 WindowServer 轮询门控校验通过")
 
         // 38. 睡眠静止零浮点漂移收敛 + 复数旋转递推版橘猫条纹全 16 动作有限性与容量校验
         let fDrift = Follower()
@@ -1209,9 +1270,8 @@ enum DiagnosticsRunner {
             }
             return opaqueCount > 500
         }
-        let blackPixelsOk = hasNonTransparentCenter(.black)
-        let orangePixelsOk = hasNonTransparentCenter(.orange)
-        check(stride16 && blackPixelsOk && orangePixelsOk, "VectorVertex 16B 对齐且融合 Pass 双猫渲染像素饱满 (stride=\(MemoryLayout<VectorVertex>.stride), black=\(blackPixelsOk), orange=\(orangePixelsOk))")
+        let allPixelsOk = CoatId.allCases.allSatisfy { hasNonTransparentCenter($0) }
+        check(stride16 && allPixelsOk, "VectorVertex 16B 对齐且全部 8 款外观渲染像素饱满 (stride=\(MemoryLayout<VectorVertex>.stride), allOk=\(allPixelsOk))")
 
         // 47. WindowStateProbe 刘海屏全屏高度容差校验 (<= 44pt，需同屏无常驻菜单栏)
         let notchFrames = [CGRect(x: 0, y: 0, width: 1512, height: 982)]
@@ -1769,9 +1829,9 @@ enum DiagnosticsRunner {
         let dMax = abs(SoundEngine.shortPreviewDelay(forDuration: 4.0) - 3.5) < 1e-6
         check(pDeferTooSoon && pDeferDue && pIdleSkip && pIdleDue && dMin && dMid && dMax, "PointerOverlay deferred 补刷决策与 SoundEngine 短音试听 80ms 尾音余量通过")
 
-        // 73. InputMonitor.pollTimer 静止期 0Hz 挂起真值表与安全恢复/取消生命周期
+        // 73. InputMonitor.pollTimer 无需轮询时即刻 0Hz 挂起真值表与安全恢复/取消生命周期
         let suspTableOk = InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
-            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 1.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
+            && InputMonitor.shouldSuspendPollTimer(idleSeconds: 1.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
             && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: true, menuOpen: false, volumeWatching: true)
             && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: true, volumeWatching: true)
             && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: false, volumeWatching: false)
@@ -1779,7 +1839,7 @@ enum DiagnosticsRunner {
         im73.setFullscreenCheckEnabled(false)
         im73.start()
         im73.waitVolumeWatcherReadyForTest()
-        im73.forceIdlePollForTest(idleSeconds: 5.0)
+        im73.forceIdlePollForTest(idleSeconds: 0.5)
         let volWatch73 = im73.isVolumeWatchingForTest
         let susp1 = im73.isPollTimerSuspendedForTest
         im73.setFullscreenCheckEnabled(true)
@@ -1790,7 +1850,7 @@ enum DiagnosticsRunner {
         im73.stop()
         let stoppedClean73 = !im73.isPollTimerSuspendedForTest
         let imLifeOk = (!volWatch73 || (susp1 && susp2)) && resumedOnFS && stoppedClean73
-        check(suspTableOk && imLifeOk, "InputMonitor 静止期 pollTimer 挂起/恢复/安全取消通过 (table=\(suspTableOk), volWatch=\(volWatch73), susp1=\(susp1), resumed=\(resumedOnFS), susp2=\(susp2), stopClean=\(stoppedClean73))")
+        check(suspTableOk && imLifeOk, "InputMonitor 无需轮询态即刻挂起/恢复/安全取消通过 (table=\(suspTableOk), volWatch=\(volWatch73), susp1=\(susp1), resumed=\(resumedOnFS), susp2=\(susp2), stopClean=\(stoppedClean73))")
 
         // 74. SettingsWindowController 滑块整数百分比去重与重置同步
         let dedupSuite = "local.catcursor.sliderdedup"
@@ -2238,6 +2298,185 @@ enum DiagnosticsRunner {
             hideGateOk88 && obsRegistered88 && obsCleared88,
             "统一隐藏光标门控与设置窗回焦观察者清零通过 (gate=\(hideGateOk88), reg=\(obsRegistered88), clr=\(obsCleared88))"
         )
+
+        // 89. 全 7 物种 sitToLieAt / riseAt O(1) 缓存有效且 ∈ (0, 1)
+        var cacheOk89 = true
+        for sp in AnimalSpeciesId.allCases {
+            let s2l = CatClips.sitToLieAt(for: sp)
+            let rise = CatClips.riseAt(for: sp)
+            if !(s2l > 0 && s2l < 1 && rise > 0 && rise < 1 && s2l == CatClips.sitToLieAt(for: sp) && rise == CatClips.riseAt(for: sp)) {
+                cacheOk89 = false
+                break
+            }
+        }
+        check(cacheOk89, "全 7 物种 sitToLieAt / riseAt O(1) 缓存有效且 ∈ (0, 1)")
+
+        // 90. SkeletonSolver.nextLiveSpan 三档双边滞回无乒乓校验
+        let h1 = SkeletonSolver.nextLiveSpan(current: 152, need: 74) == 152
+        let h2 = SkeletonSolver.nextLiveSpan(current: 152, need: 75) == 196
+        let h3 = SkeletonSolver.nextLiveSpan(current: 196, need: 64) == 196
+        let h4 = SkeletonSolver.nextLiveSpan(current: 196, need: 63) == 152
+        let h5 = SkeletonSolver.nextLiveSpan(current: 196, need: 94) == 196
+        let h6 = SkeletonSolver.nextLiveSpan(current: 196, need: 95) == 236
+        let h7 = SkeletonSolver.nextLiveSpan(current: 236, need: 82) == 236
+        let h8 = SkeletonSolver.nextLiveSpan(current: 236, need: 81) == 196
+        let h9 = SkeletonSolver.nextLiveSpan(current: 152, need: 95) == 236
+        let h10 = SkeletonSolver.nextLiveSpan(current: 236, need: 63) == 152
+        check(
+            h1 && h2 && h3 && h4 && h5 && h6 && h7 && h8 && h9 && h10,
+            "SkeletonSolver.nextLiveSpan 三档双边滞回边界无乒乓通过"
+        )
+
+        // 91. 应用包内 24 张静态头像 PNG（8 款动物 × status/card/about）齐全
+        var avatarCount91 = 0
+        var missingAvatars91: [String] = []
+        for c in CoatId.allCases {
+            for kind in ["status", "card", "about"] {
+                let name = "avatar_\(kind)_\(c.rawValue)"
+                if Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Avatars") != nil {
+                    avatarCount91 += 1
+                } else {
+                    missingAvatars91.append(name)
+                }
+            }
+        }
+        check(avatarCount91 == 24 && missingAvatars91.isEmpty, "包内 24 张静态头像 PNG 齐全 (\(avatarCount91)/24, missing=\(missingAvatars91))")
+
+        // 92. SoundEngine 切物种驱逐旧非 resident 缓冲 + 静音立即取消挂起 pendingVoiceWaitWork
+        let s92 = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.0))
+        s92.playMeow(loud: 1.0, coat: .black)
+        Thread.sleep(forTimeInterval: 0.08)
+        let afterCat92 = s92.cachedBufferCountsForTest
+        s92.playMeow(loud: 1.0, coat: .dog)
+        Thread.sleep(forTimeInterval: 0.08)
+        let afterDog92 = s92.cachedBufferCountsForTest
+        s92.playMeow(loud: 1.0, coat: .rabbit)
+        Thread.sleep(forTimeInterval: 0.02)
+        let hadPending92 = s92.hasPendingVoiceWorkForTest
+        s92.applyConfig(enabled: false, volume: 0.0)
+        Thread.sleep(forTimeInterval: 0.05)
+        let clearedPending92 = !s92.hasPendingVoiceWorkForTest
+        s92.stopAll(wait: true)
+        check(
+            afterCat92.short >= 1 && afterDog92.short <= 2 && hadPending92 && clearedPending92,
+            "SoundEngine 切物种驱逐旧缓冲与静音取消挂起叫声通过 (cat=\(afterCat92), dog=\(afterDog92), pend=\(hadPending92), clr=\(clearedPending92))"
+        )
+
+        // 93. SettingsWindowController 8 张外观卡片头像按 Tab 懒加载与离页清零 (0 -> 8 -> 0)
+        let c93Suite = "local.catcursor.cardlazy"
+        guard let c93Defaults = makeIsolatedDefaults(c93Suite) else {
+            print("[FAIL] 无法创建卡片懒加载测试 UserDefaults suite")
+            return 1
+        }
+        var cardLazyOk93 = false
+        var cardCounts93 = (-1, -1, -1, -1)
+        autoreleasepool {
+            let sc93 = SettingsWindowController(preferences: Preferences(defaults: c93Defaults), soundEngine: SoundEngine())
+            let c0 = sc93.loadedCoatCardAvatarCountForTest
+            sc93.selectTab(1)
+            let c1 = sc93.loadedCoatCardAvatarCountForTest
+            sc93.selectTab(0)
+            let c2 = sc93.loadedCoatCardAvatarCountForTest
+            sc93.selectTab(1)
+            sc93.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: sc93.window))
+            let c3 = sc93.loadedCoatCardAvatarCountForTest
+            cardCounts93 = (c0, c1, c2, c3)
+            cardLazyOk93 = (c0 == 0 && c1 == CoatId.allCases.count && c2 == 0 && c3 == 0)
+        }
+        c93Defaults.removePersistentDomain(forName: c93Suite)
+        check(
+            cardLazyOk93,
+            "SettingsWindowController 8 张外观卡片头像按 Tab 懒加载与关窗清零通过 \(cardCounts93)"
+        )
+
+        // 94. 设置页切物种后动作胶囊 attributedTitle 随物种更新且点击/换主题不还原为猫文案
+        let p94Suite = "local.catcursor.pill94"
+        guard let p94Defaults = makeIsolatedDefaults(p94Suite) else {
+            print("[FAIL] 无法创建胶囊文案测试 UserDefaults suite")
+            return 1
+        }
+        var pillOk94 = false
+        autoreleasepool {
+            let sc94 = SettingsWindowController(preferences: Preferences(defaults: p94Defaults), soundEngine: SoundEngine())
+            sc94.applyCoat(.dog)
+            let dogOk = sc94.actionPillTitleForTest(.purr360) == "摇尾转圈" && sc94.actionPillTitleForTest(.meow) == "汪汪叫"
+            sc94.applyCoat(.hamster)
+            let hamOk = sc94.actionPillTitleForTest(.purr360) == "直立洗脸" && sc94.actionPillTitleForTest(.meow) == "吱吱叫"
+            sc94.applyCoat(.rabbit)
+            let rabOk = sc94.actionPillTitleForTest(.purr360) == "欢乐兔跳" && sc94.actionPillTitleForTest(.meow) == "后腿跺脚"
+            sc94.refreshActionPillSelection(active: .meow)
+            sc94.applyTheme(.dark)
+            let keptAfterTheme = sc94.actionPillTitleForTest(.purr360) == "欢乐兔跳" && sc94.actionPillTitleForTest(.meow) == "后腿跺脚"
+            pillOk94 = dogOk && hamOk && rabOk && keptAfterTheme
+            sc94.close()
+        }
+        p94Defaults.removePersistentDomain(forName: p94Suite)
+        check(pillOk94, "设置页动作胶囊 attributedTitle 随物种切换准确更新且换主题不还原")
+
+        // 95. 睡眠期调音量按 animDt 正常结束气泡（不慢放 4.4s）且打字隐身期调音量仅发声不挂气泡
+        let f95 = Follower()
+        let p95 = CGPoint(x: 400, y: 400)
+        f95.reset(at: p95, scale: 1.16)
+        for _ in 0..<240 {
+            f95.step(dt: 0.02, sample: MouseSample(position: p95), scale: 1.16, hideTyping: false)
+        }
+        var volSample95 = MouseSample(position: p95)
+        volSample95.volumeChanged = 0.8; volSample95.volumeIncreased = true
+        f95.step(dt: 0.05, animDt: 0.20, sample: volSample95, scale: 1.16, hideTyping: false)
+        let startedMeow95 = f95.isMeowing
+        for _ in 0..<6 {
+            f95.step(dt: 0.05, animDt: 0.20, sample: MouseSample(position: p95), scale: 1.16, hideTyping: false)
+        }
+        let endedInAnimDt95 = startedMeow95 && !f95.isMeowing
+
+        let f95Hide = Follower()
+        var hideMeowFired95 = false
+        f95Hide.onMeow = { _ in hideMeowFired95 = true }
+        f95Hide.reset(at: p95, scale: 1.16)
+        for _ in 0..<25 {
+            f95Hide.step(dt: 0.02, sample: MouseSample(position: p95), scale: 1.16, hideTyping: true)
+        }
+        f95Hide.step(dt: 0.02, sample: MouseSample(position: p95, keyPresses: 1), scale: 1.16, hideTyping: true)
+        var hideVol95 = MouseSample(position: p95)
+        hideVol95.volumeChanged = 0.5; hideVol95.volumeIncreased = false
+        f95Hide.step(dt: 0.02, sample: hideVol95, scale: 1.16, hideTyping: true)
+        let hideNoBubble95 = f95Hide.typingHidden && hideMeowFired95 && !f95Hide.isMeowing
+        check(
+            endedInAnimDt95 && hideNoBubble95,
+            "睡眠调音量按 animDt 正常结束气泡且打字隐身仅播音不挂气泡通过 (animEnd=\(endedInAnimDt95), hideNoBubble=\(hideNoBubble95))"
+        )
+
+        // 96. SoundEngine.previewSound 连续切换试听物种时立即驱逐旧非驻留短音与循环缓冲
+        let s96 = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.0))
+        s96.previewSound(.meowLoud, coat: .black)
+        Thread.sleep(forTimeInterval: 0.08)
+        let cCat96 = s96.cachedBufferCountsForTest
+        s96.previewSound(.meowLoud, coat: .dog)
+        Thread.sleep(forTimeInterval: 0.08)
+        let cDog96 = s96.cachedBufferCountsForTest
+        s96.previewSound(.purr, coat: .rabbit)
+        Thread.sleep(forTimeInterval: 0.08)
+        let cRab96 = s96.cachedBufferCountsForTest
+        s96.stopAll(wait: true)
+        check(
+            cCat96.short >= 1 && cDog96.short <= 1 && cRab96.short == 0 && cRab96.loop <= 1,
+            "SoundEngine.previewSound 切物种试听驱逐旧缓冲通过 (cat=\(cCat96), dog=\(cDog96), rab=\(cRab96))"
+        )
+
+        // 97. CatAvatarRenderer.viewScale 单一事实源校验（黑/橘 status 精确匹配，8 动物 × 3 kind 全有效）
+        let blkSt = CatAvatarRenderer.viewScale(kind: "status", coat: .black)
+        let orgSt = CatAvatarRenderer.viewScale(kind: "status", coat: .orange)
+        var allVSValid = (blkSt == V4(42, 42, 0, -48) && orgSt == V4(42, 42, 0, -48))
+        for c in CoatId.allCases {
+            for k in ["status", "card", "about"] {
+                let vs = CatAvatarRenderer.viewScale(kind: k, coat: c)
+                if !(vs.x > 0 && vs.y > 0 && vs.x.isFinite && vs.y.isFinite && vs.z.isFinite && vs.w.isFinite) {
+                    allVSValid = false
+                    break
+                }
+            }
+        }
+        check(allVSValid, "CatAvatarRenderer.viewScale 单一事实源 8×3 全有效通过")
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

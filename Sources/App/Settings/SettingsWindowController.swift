@@ -40,8 +40,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var previewCountdownLabel: NSTextField?
     var previewTriggerLabel: NSTextField?
     var actionPillButtons: [ClipId: NSButton] = [:]
-    var blackCard: CoatChoiceCard?
-    var orangeCard: CoatChoiceCard?
+    var coatCards: [CoatId: CoatChoiceCard] = [:]
     var scaleSlider: ScrollableSlider?
     var scaleValueLabel: NSTextField?
     var selectedPreviewClip: ClipId = .purr360
@@ -52,6 +51,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var volumeValueLabel: NSTextField?
     var previewButtons: [SoundPreviewKind: NSButton] = [:]
     var playingPreviewKind: SoundPreviewKind?
+    var soundLoudTitleLabel: NSTextField?
+    var soundSoftTitleLabel: NSTextField?
+    var soundHappyTitleLabel: NSTextField?
+    var soundSleepTitleLabel: NSTextField?
+    var soundHeaderLabel: NSTextField?
 
     // 关于 tab 控件（离页释放位图）
     weak var aboutIconView: NSImageView?
@@ -69,9 +73,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// 供回归测试检查按 Tab 懒加载与关音效复位状态
     var isPreviewLoadedForTest: Bool { previewView != nil }
     var isAboutIconLoadedForTest: Bool { aboutIconView?.image != nil }
+    var loadedCoatCardAvatarCountForTest: Int {
+        coatCards.values.reduce(0) { $0 + ($1.hasLoadedAvatar ? 1 : 0) }
+    }
     var playingPreviewKindForTest: SoundPreviewKind? { playingPreviewKind }
     var previewSessionTokenForTest: UInt64 { previewSessionToken }
     var windowObserverCountForTest: Int { windowObservers.count }
+    func actionPillTitleForTest(_ clip: ClipId) -> String? { actionPillButtons[clip]?.attributedTitle.string }
 
     func beginPreviewSessionForTest(_ kind: SoundPreviewKind) -> UInt64 {
         previewSessionToken &+= 1
@@ -189,7 +197,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         pv.onClipChanged = { [weak self] clip, cn, trigger in
             guard let self else { return }
             self.selectedPreviewClip = clip
-            self.previewBadgeLabel?.stringValue = "\(cn) · \(clip.displayName)"
+            self.previewBadgeLabel?.stringValue = "\(cn) · \(clip.englishName(for: self.preferences.coat.speciesId))"
             self.previewTriggerLabel?.stringValue = trigger
             self.refreshActionPillSelection(active: clip)
         }
@@ -214,6 +222,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         previewView = nil
     }
 
+    private func updateCoatCardAvatarsState() {
+        if currentTab == 1 {
+            for card in coatCards.values { card.loadAvatarIfNeeded() }
+        } else {
+            for card in coatCards.values { card.releaseAvatar() }
+        }
+    }
+
     private func updateAboutIconState() {
         guard let iv = aboutIconView else { return }
         if currentTab == 3 {
@@ -223,8 +239,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                     coat: preferences.coat,
                     pixelSize: Self.aboutAvatarPixelSize,
                     pointSize: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize),
-                    highDetail: true,
-                    viewScale: V4(46, 46, 0, -48)
+                    highDetail: true
                 )
             }
         } else {
@@ -255,6 +270,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         flushPendingPreferences()
         removeWindowObservers()
         teardownPreviewView()
+        for card in coatCards.values { card.releaseAvatar() }
         aboutIconView?.image = nil
         previewSessionToken &+= 1
         soundEngine.stopPreview()
@@ -337,6 +353,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         for (i, b) in tabButtons.enumerated() { b.setSelected(i == index) }
         for (i, v) in tabViews.enumerated() { v.isHidden = (i != index) }
         updatePreviewPlaybackState()
+        updateCoatCardAvatarsState()
         updateAboutIconState()
         if index != 2 && playingPreviewKind != nil {
             previewSessionToken &+= 1
@@ -358,20 +375,22 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func refreshActionPillSelection(active: ClipId) {
+        let animal = preferences.coat.speciesId
         let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
         appearance.performAsCurrentDrawingAppearance {
             for (clip, btn) in actionPillButtons {
                 let selected = (clip == active)
+                let title = PreviewActionSequencer.chineseName(for: clip, animal: animal)
                 if selected {
                     btn.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
                     btn.attributedTitle = NSAttributedString(
-                        string: PreviewActionSequencer.chineseName(for: clip),
+                        string: title,
                         attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11.8, weight: .semibold)]
                     )
                 } else {
                     btn.layer?.backgroundColor = SettingsTheme.pillNormalBgColor.cgColor
                     btn.attributedTitle = NSAttributedString(
-                        string: PreviewActionSequencer.chineseName(for: clip),
+                        string: title,
                         attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11.8, weight: .medium)]
                     )
                 }
@@ -381,10 +400,54 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func handleAppearanceDidChange() {
         for (i, b) in tabButtons.enumerated() { b.setSelected(i == currentTab) }
-        blackCard?.setSelected(preferences.coat == .black)
-        orangeCard?.setSelected(preferences.coat == .orange)
+        for (c, card) in coatCards { card.setSelected(preferences.coat == c) }
         themeControl?.refreshAppearance()
         refreshActionPillSelection(active: selectedPreviewClip)
+    }
+
+    func refreshSpeciesLabels() {
+        let animal = preferences.coat.speciesId
+        refreshActionPillSelection(active: selectedPreviewClip)
+        previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: selectedPreviewClip, animal: animal)) · \(selectedPreviewClip.englishName(for: animal))"
+        previewTriggerLabel?.stringValue = PreviewActionSequencer.triggerDescription(for: selectedPreviewClip, animal: animal)
+        soundHeaderLabel?.stringValue = "触发场景与试听（当前：\(preferences.coat.chineseName)原声）"
+        switch animal {
+        case .cat:
+            soundLoudTitleLabel?.stringValue = "大声喵叫 (meow1~4)"
+            soundSoftTitleLabel?.stringValue = "轻声咪叫 (mew1~2)"
+            soundHappyTitleLabel?.stringValue = "开心打呼噜 (purr 循环)"
+            soundSleepTitleLabel?.stringValue = "打盹呼噜 (sleep 循环)"
+        case .dog:
+            soundLoudTitleLabel?.stringValue = "大声汪叫 (bark1~4)"
+            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
+            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
+            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
+        case .pug:
+            soundLoudTitleLabel?.stringValue = "短促汪叫 (arf1~3)"
+            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
+            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
+            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
+        case .dachshund:
+            soundLoudTitleLabel?.stringValue = "清亮吠叫 (ruff1~3)"
+            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
+            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
+            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
+        case .golden:
+            soundLoudTitleLabel?.stringValue = "醇厚汪叫 (wuf1~3)"
+            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
+            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
+            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
+        case .hamster:
+            soundLoudTitleLabel?.stringValue = "清脆吱叫 (squeak1~4)"
+            soundSoftTitleLabel?.stringValue = "轻声啾叫 (peep1~2)"
+            soundHappyTitleLabel?.stringValue = "啃食欢响 (nibble 循环)"
+            soundSleepTitleLabel?.stringValue = "仓鼠轻鼾 (hamsleep 循环)"
+        case .rabbit:
+            soundLoudTitleLabel?.stringValue = "后腿重跺 (thump1~3)"
+            soundSoftTitleLabel?.stringValue = "轻跺提示 (thumplow1~2)"
+            soundHappyTitleLabel?.stringValue = "嚼草欢响 (munch 循环)"
+            soundSleepTitleLabel?.stringValue = "兔兔轻呼吸 (rabbitsleep 循环)"
+        }
     }
 
     func applyTheme(_ theme: AppTheme) {
@@ -457,8 +520,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if let pv = ensurePreviewView() {
             pv.selectClip(clip)
         } else {
-            previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: clip)) · \(clip.displayName)"
-            previewTriggerLabel?.stringValue = PreviewActionSequencer.triggerDescription(for: clip)
+            let animal = preferences.coat.speciesId
+            previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: clip, animal: animal)) · \(clip.englishName(for: animal))"
+            previewTriggerLabel?.stringValue = PreviewActionSequencer.triggerDescription(for: clip, animal: animal)
             refreshActionPillSelection(active: clip)
         }
     }
@@ -515,17 +579,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func applyCoat(_ coat: CoatId) {
         preferences.coat = coat
-        blackCard?.setSelected(coat == .black)
-        orangeCard?.setSelected(coat == .orange)
+        for (c, card) in coatCards { card.setSelected(c == coat) }
         previewView?.coat = coat
+        refreshSpeciesLabels()
         if currentTab == 3, let iv = aboutIconView {
             iv.image = CatAvatarRenderer.loadBundledOrRender(
                 kind: "about",
                 coat: coat,
                 pixelSize: Self.aboutAvatarPixelSize,
                 pointSize: NSSize(width: Self.aboutAvatarSize, height: Self.aboutAvatarSize),
-                highDetail: true,
-                viewScale: V4(46, 46, 0, -48)
+                highDetail: true
             )
         }
         onCoatChanged?()

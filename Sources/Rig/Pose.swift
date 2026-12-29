@@ -32,6 +32,10 @@ struct CatPose {
     struct EarState {
         var pitch: Float = 0
         var splay: Float = 0
+        /// 犬类垂耳解算重力方向（仅 canine pose 钩子填充，其余保持默认向下）
+        var gravity: V3 = V3(0, -1, 0)
+        /// 犬类垂耳相对头骨的地面防穿模高度
+        var floor: Float = 99
     }
 
     struct LegTarget {
@@ -103,6 +107,11 @@ struct CatPose {
     var spinner = SpinnerState()
     var shadow = ShadowState()
     var fx = FXState()
+    // 物种轻量纯值扩展状态（零堆分配）
+    var hamCheek: Float = 0
+    var hamNose: Float = 0
+    var rabTip: Float = 0
+    var rabNose: Float = 0
 
     static func rest() -> CatPose { CatPose() }
 
@@ -140,11 +149,15 @@ struct CatPose {
         )
         o.earL = EarState(
             pitch: CatMath.lerp(a.earL.pitch, b.earL.pitch, t),
-            splay: CatMath.lerp(a.earL.splay, b.earL.splay, t)
+            splay: CatMath.lerp(a.earL.splay, b.earL.splay, t),
+            gravity: CatMath.lerpV(a.earL.gravity, b.earL.gravity, t),
+            floor: CatMath.lerp(a.earL.floor, b.earL.floor, t)
         )
         o.earR = EarState(
             pitch: CatMath.lerp(a.earR.pitch, b.earR.pitch, t),
-            splay: CatMath.lerp(a.earR.splay, b.earR.splay, t)
+            splay: CatMath.lerp(a.earR.splay, b.earR.splay, t),
+            gravity: CatMath.lerpV(a.earR.gravity, b.earR.gravity, t),
+            floor: CatMath.lerp(a.earR.floor, b.earR.floor, t)
         )
         func lerpLeg(_ l: LegTarget, _ r: LegTarget) -> LegTarget {
             LegTarget(x: CatMath.lerp(l.x, r.x, t), y: CatMath.lerp(l.y, r.y, t), z: CatMath.lerp(l.z, r.z, t), curl: CatMath.lerp(l.curl, r.curl, t))
@@ -185,6 +198,10 @@ struct CatPose {
             boil: CatMath.lerp(a.fx.boil, b.fx.boil, t),
             phase: CatMath.lerp(a.fx.phase, b.fx.phase, t)
         )
+        o.hamCheek = CatMath.lerp(a.hamCheek, b.hamCheek, t)
+        o.hamNose = CatMath.lerp(a.hamNose, b.hamNose, t)
+        o.rabTip = CatMath.lerp(a.rabTip, b.rabTip, t)
+        o.rabNose = CatMath.lerp(a.rabNose, b.rabNose, t)
         return o
     }
 }

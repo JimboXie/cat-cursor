@@ -93,8 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coat: coat,
             pixelSize: 44,
             pointSize: NSSize(width: 22, height: 22),
-            highDetail: false,
-            viewScale: V4(42, 42, 0, -48)
+            highDetail: false
         ) else {
             return nil
         }
@@ -111,11 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 btn.title = ""
             } else {
                 btn.image = nil
-                btn.title = coat == .orange ? "橘" : "猫"
+                btn.title = String(coat.chineseName.prefix(1))
             }
             btn.alphaValue = preferences.enabled ? 1.0 : 0.45
             btn.toolTip = preferences.enabled
-                ? "Cat Cursor（\(coat.displayName)）· 左击暂停 · 右击菜单"
+                ? "Cat Cursor（\(coat.chineseName)）· 左击暂停 · 右击菜单"
                 : "Cat Cursor（已暂停）· 左击启用 · 右击菜单"
         }
     }

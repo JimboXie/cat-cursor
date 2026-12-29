@@ -259,68 +259,74 @@ final class ScrollableSlider: NSSlider {
     }
 }
 
-/// 可点击的外观选择卡片（黑猫 / 橘猫）
+/// 可点击的外观选择卡片（全部 8 款萌宠预渲染头像 + 中文名）
 final class CoatChoiceCard: NSView {
     let coat: CoatId
     var onSelect: ((CoatId) -> Void)?
     private let checkView = NSImageView()
+    private let avatarView = NSImageView()
     private var isSelected = false
 
-    init(coat: CoatId, subtitle: String) {
+    init(coat: CoatId) {
         self.coat = coat
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 12
 
-        let swatch = NSView()
-        swatch.translatesAutoresizingMaskIntoConstraints = false
-        swatch.wantsLayer = true
-        swatch.layer?.cornerRadius = 15
-        swatch.layer?.borderWidth = 2.0
-        if coat == .black {
-            swatch.layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.06, blue: 0.06, alpha: 1).cgColor
-            swatch.layer?.borderColor = NSColor(srgbRed: 0xEA / 255, green: 0xB7 / 255, blue: 0x3C / 255, alpha: 1).cgColor
-        } else {
-            swatch.layer?.backgroundColor = NSColor(srgbRed: 0xEE / 255, green: 0x8E / 255, blue: 0x35 / 255, alpha: 1).cgColor
-            swatch.layer?.borderColor = NSColor(srgbRed: 0xB4 / 255, green: 0x52 / 255, blue: 0x0F / 255, alpha: 1).cgColor
-        }
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        avatarView.imageScaling = .scaleProportionallyUpOrDown
 
-        let titleLabel = NSTextField(labelWithString: coat == .black ? "黑猫" : "橘猫")
-        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        let titleLabel = NSTextField(labelWithString: coat.chineseName)
+        titleLabel.font = .systemFont(ofSize: 12.2, weight: .semibold)
         titleLabel.textColor = .labelColor
-
-        let subLabel = NSTextField(labelWithString: subtitle)
-        subLabel.font = .systemFont(ofSize: 11)
-        subLabel.textColor = .secondaryLabelColor
-
-        let textStack = NSStackView(views: [titleLabel, subLabel])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.alignment = .center
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         checkView.translatesAutoresizingMaskIntoConstraints = false
         checkView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
         checkView.contentTintColor = .controlAccentColor
 
-        addSubview(swatch)
-        addSubview(textStack)
+        addSubview(avatarView)
+        addSubview(titleLabel)
         addSubview(checkView)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 58),
-            swatch.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            swatch.centerYAnchor.constraint(equalTo: centerYAnchor),
-            swatch.widthAnchor.constraint(equalToConstant: 30),
-            swatch.heightAnchor.constraint(equalToConstant: 30),
-            textStack.leadingAnchor.constraint(equalTo: swatch.trailingAnchor, constant: 10),
-            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            checkView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            checkView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            checkView.widthAnchor.constraint(equalToConstant: 18),
-            checkView.heightAnchor.constraint(equalToConstant: 18),
+            heightAnchor.constraint(equalToConstant: 78),
+            avatarView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            avatarView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 44),
+            avatarView.heightAnchor.constraint(equalToConstant: 44),
+            titleLabel.topAnchor.constraint(equalTo: avatarView.bottomAnchor, constant: 2),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            checkView.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            checkView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            checkView.widthAnchor.constraint(equalToConstant: 15),
+            checkView.heightAnchor.constraint(equalToConstant: 15),
         ])
         setSelected(false)
+    }
+
+    var hasLoadedAvatar: Bool { avatarView.image != nil }
+
+    func loadAvatarIfNeeded() {
+        guard avatarView.image == nil else { return }
+        avatarView.image = Self.loadAvatar(for: coat)
+    }
+
+    func releaseAvatar() {
+        avatarView.image = nil
+    }
+
+    private static func loadAvatar(for coat: CoatId) -> NSImage? {
+        let name = "avatar_card_\(coat.rawValue)"
+        if let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Avatars"),
+           let img = NSImage(contentsOf: url) {
+            img.size = NSSize(width: 44, height: 44)
+            img.isTemplate = false
+            return img
+        }
+        return nil
     }
 
     required init?(coder: NSCoder) { fatalError() }

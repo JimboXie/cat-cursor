@@ -28,6 +28,7 @@ final class Follower {
     }
 
     // 输出状态
+    var animal: AnimalSpeciesId = .cat
     private(set) var catPos: CGPoint = .zero         // 脚底屏幕坐标（Cocoa Y 向上）
     private(set) var heading: Float = -45 * CatMath.deg // 朝向角（0=+Z屏幕下方, +pi/2=+X右, ±pi=-Z屏幕上方）
     private(set) var state: ClipId = .idle
@@ -51,6 +52,10 @@ final class Follower {
 
     var isDeepIdleOrSleeping: Bool {
         state == .sleep || state == .lieDown || state == .sit
+    }
+
+    var isMeowing: Bool {
+        meowTimer >= 0
     }
 
     var wakeThresholdForCurrentState: Float {
@@ -126,6 +131,20 @@ final class Follower {
     private var hitRingWorld: [(pos: CGPoint, age: Float)] = []
     private var loadingIdleSec: Double = 0
 
+    /// 切换动物物种；若处于静止态且无过渡混合，立即重采新物种姿态消除首帧旧姿态残留
+    func setAnimal(_ next: AnimalSpeciesId) {
+        guard animal != next else { return }
+        animal = next
+        if blendFromPose == nil && activePaw == nil && meowTimer < 0
+            && (state == .idle || state == .sit || state == .sleep || state == .loading) {
+            let local = CatClips.sample(state, t: clipTime, animal: animal, heading: heading, liftY: isDragging ? 8 : 0)
+            currentLocalPose = local
+            var p = local
+            p.root.yaw = CatMath.wrapAngle(p.root.yaw + heading)
+            currentPose = p
+        }
+    }
+
     func reset(at pointer: CGPoint, scale: Float) {
         let k = CGFloat(scale)
         catPos = CGPoint(x: pointer.x + 48 * k, y: pointer.y - 20 * k)
@@ -163,7 +182,7 @@ final class Follower {
         rollAccum = 0
         demoHoldUntil = -1
         meowTimer = -1
-        currentLocalPose = Self.cachedRestStand
+        currentLocalPose = (animal == .cat) ? Self.cachedRestStand : CatClips.sample(.idle, t: 0, animal: animal)
         var p = currentLocalPose
         p.root.yaw = CatMath.wrapAngle(p.root.yaw + heading)
         currentPose = p
@@ -390,9 +409,14 @@ final class Follower {
         let targetRollRate = CatMath.lerp(1.15, 3.0, CatMath.smoothstep(250, 4500, instScrollRate))
         scrollRate += (targetRollRate - scrollRate) * (1.0 - exp(-8.0 * dtF))
 
-        // 音量变化触发喵叫（调高大声喵叫，调低轻声咪叫）
+        // 音量变化触发喵叫（调高大声喵叫，调低轻声咪叫；打字全透明隐身时仅播音效不挂气泡防复显陈旧弹窗）
         if let _ = s.volumeChanged {
-            triggerMeow(loud: s.volumeIncreased ? 0.9 : 0.35)
+            let loud: Float = s.volumeIncreased ? 0.9 : 0.35
+            if typingHidden {
+                onMeow?(loud)
+            } else {
+                triggerMeow(loud: loud)
+            }
         }
 
         // 鼠标左键拖拽检测（长按 > 220ms 或移动 > 4px）
@@ -652,9 +676,10 @@ final class Follower {
                 finishLockedState(ptrGx: ptrGx, ptrGz: ptrGz, catGx: catGx, catGz: catGz)
             }
         } else if state == .wake {
+            let rise = CatClips.riseAt(for: animal)
             let fast = wakeDist > Self.runWakePx || movePx > Self.runWakePx
-            clipTime += dtF / (fast ? 0.26 / CatClips.riseAt : info.duration)
-            if (fast && clipTime >= CatClips.riseAt) || clipTime >= 1.0 {
+            clipTime += dtF / (fast ? 0.26 / rise : info.duration)
+            if (fast && clipTime >= rise) || clipTime >= 1.0 {
                 transition(to: .idle, blend: 0.14)
             }
         } else if state == .lieDown {
@@ -676,7 +701,7 @@ final class Follower {
             } else if wakeDist > Self.sitWakePx || anyClick || isDragging {
                 transition(to: isDragging ? .stretch : .idle, blend: 0.12)
             } else if idleDuration > Self.sleepAfter {
-                transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt)
+                transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt(for: animal))
             }
         } else if state == .loading {
             clipTime += animDtF / info.duration
@@ -716,8 +741,8 @@ final class Follower {
     }
 
     private func composePoseAndHitRings(dtF: Float, animDtF: Float, sample s: MouseSample, effScale: Float) {
-        // 局部姿态先混合，再叠加独立拍爪层与喵叫，最后统一叠加全局 heading
-        var localPose = CatClips.sample(state, t: clipTime, heading: heading, liftY: isDragging ? 8 : 0)
+        // 局部姿态先混合，再叠加独立拍爪层与发声，最后统一叠加全局 heading
+        var localPose = CatClips.sample(state, t: clipTime, animal: animal, heading: heading, liftY: isDragging ? 8 : 0)
 
         if let from = blendFromPose {
             blendTimer += dtF
@@ -749,8 +774,8 @@ final class Follower {
             } else {
                 // 在接力替换 paw 之后重算 activeClipId，消除首帧姿态错位
                 let activeClipId: ClipId = paw.side == .left ? .pawLeft : (paw.side == .right ? .pawRight : .pawBoth)
-                let uPose = CatClips.sample(activeClipId, t: paw.t, heading: heading)
-                let dPose = CatClips.sample(activeClipId, t: 0.0, heading: heading)
+                let uPose = CatClips.sample(activeClipId, t: paw.t, animal: animal, heading: heading)
+                let dPose = CatClips.sample(activeClipId, t: 0.0, animal: animal, heading: heading)
                 let movingTarget: Float = (state == .walk || state == .run) ? 1.0 : 0.0
                 paw.moveWeight += (movingTarget - paw.moveWeight) * (1.0 - exp(-dtF / 0.05))
                 let v = paw.moveWeight
@@ -800,12 +825,12 @@ final class Follower {
         }
 
         if meowTimer >= 0 {
-            meowTimer += dtF
+            meowTimer += animDtF
             let mNorm = meowTimer / 1.1
             if mNorm >= 1.0 {
                 meowTimer = -1
             } else {
-                CatClips.applyMeowOverlay(to: &localPose, amount: CatClips.meowAmount(mNorm), loud: meowLoud, timeSec: meowTimer)
+                CatClips.applyMeowOverlay(to: &localPose, amount: CatClips.meowAmount(mNorm), loud: meowLoud, timeSec: meowTimer, animal: animal)
             }
         }
 

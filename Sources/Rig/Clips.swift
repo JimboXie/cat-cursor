@@ -20,6 +20,19 @@ enum ClipId: String, CaseIterable {
     case roll
 
     var displayName: String {
+        englishName(for: .cat)
+    }
+
+    func englishName(for animal: AnimalSpeciesId) -> String {
+        if self == .purr360 {
+            if animal.isCanine { return "Wag and turn" }
+            if animal == .hamster { return "Wash the face" }
+            if animal == .rabbit { return "Jump for joy" }
+        } else if self == .meow {
+            if animal.isCanine { return "Bark" }
+            if animal == .hamster { return "Squeak" }
+            if animal == .rabbit { return "Thump" }
+        }
         switch self {
         case .idle: return "Idle"
         case .walk: return "Walk"
@@ -325,6 +338,10 @@ enum CatClips {
         p.chest.roll += 4 * deg * env * sinT(turns * w - 0.1)
         p.tail.curlSide -= 14 * deg * env * sinT(turns * w - 0.3)
         p.eyes.open *= 1.0 - 0.95 * smooth(0, 0.2, w) * (1 - smooth(0.8, 1, w))
+    }
+
+    static func turnFeetPublic(_ p: inout CatPose, _ yaw: Float, _ stepArc: Float, _ duty: Float, _ lift: Float, _ weight: Float, _ phases: (Float, Float, Float, Float)) {
+        turnFeet(&p, yaw, stepArc, duty, lift, weight, phases)
     }
 
     private static func turnFeet(_ p: inout CatPose, _ yaw: Float, _ stepArc: Float, _ duty: Float, _ lift: Float, _ weight: Float, _ phases: (Float, Float, Float, Float)) {
@@ -900,8 +917,18 @@ enum CatClips {
         smooth(0.03, 0.17, q) * (1 - smooth(0.72, 0.95, q)) - 0.16 * bump(q, 0.03, 0.05)
     }
 
-    /// 叠层喵叫：可叠加在任意姿势上（如行走中音量按键触发）
-    static func applyMeowOverlay(to pose: inout CatPose, amount: Float, loud: Float, timeSec: Float) {
+    /// 叠层发声：按物种自动分发喵叫 / 汪叫 / 仓鼠吱吱 / 灰兔后腿跺脚
+    static func applyMeowOverlay(to pose: inout CatPose, amount: Float, loud: Float, timeSec: Float, animal: AnimalSpeciesId = .cat) {
+        if animal.isCanine {
+            SpeciesCanine.applyBarkOverlay(to: &pose, amount: amount, loud: loud, timeSec: timeSec)
+        } else if animal == .rabbit {
+            SpeciesRabbit.applyThumpOverlay(to: &pose, amount: amount, loud: loud, timeSec: timeSec)
+        } else {
+            applyCatMeowOverlay(to: &pose, amount: amount, loud: loud, timeSec: timeSec)
+        }
+    }
+
+    static func applyCatMeowOverlay(to pose: inout CatPose, amount: Float, loud: Float, timeSec: Float) {
         let c = amount * (0.6 + 0.4 * loud)
         let w = clamp(amount, 0, 1)
         let l = max(0, amount) * loud
@@ -938,25 +965,87 @@ enum CatClips {
         return v
     }
 
-    static func sample(_ id: ClipId, t: Float, heading: Float = -45 * deg, liftY: Float = 0) -> CatPose {
+    private static func computeSitToLieAt(_ animal: AnimalSpeciesId) -> Float {
+        if animal == .cat { return sitToLieAt }
+        let target = sample(.sit, t: 0, animal: animal)
+        var bestT: Float = 0.26
+        var bestErr: Float = 1e9
+        for i in 0...80 {
+            let t = Float(i) / 80.0 * 0.6
+            let p = sample(.lieDown, t: t, animal: animal)
+            let dp = p.pelvis.y - target.pelvis.y
+            let dc = p.chest.y - target.chest.y
+            let dh = p.head.y - target.head.y
+            let dz = p.head.z - target.head.z
+            let err = dp * dp + dc * dc + dh * dh + dz * dz
+            if err < bestErr { bestErr = err; bestT = t }
+        }
+        return bestT
+    }
+
+    private static func computeRiseAt(_ animal: AnimalSpeciesId) -> Float {
+        if animal == .cat { return riseAt }
+        let idleY = sample(.idle, t: 0, animal: animal).pelvis.y
+        for i in 0...100 {
+            let t = Float(i) / 100.0
+            if sample(.wake, t: t, animal: animal).pelvis.y > 0.8 * idleY {
+                return t
+            }
+        }
+        return riseAt
+    }
+
+    /// 启动按需一次性预计算全 7 物种衔接点（消除 .wake 120Hz 下 101× 循环采样）
+    private static let sitToLieCache: [AnimalSpeciesId: Float] = {
+        var map: [AnimalSpeciesId: Float] = [:]
+        map.reserveCapacity(AnimalSpeciesId.allCases.count)
+        for sp in AnimalSpeciesId.allCases { map[sp] = computeSitToLieAt(sp) }
+        return map
+    }()
+
+    private static let riseAtCache: [AnimalSpeciesId: Float] = {
+        var map: [AnimalSpeciesId: Float] = [:]
+        map.reserveCapacity(AnimalSpeciesId.allCases.count)
+        for sp in AnimalSpeciesId.allCases { map[sp] = computeRiseAt(sp) }
+        return map
+    }()
+
+    static func sitToLieAt(for animal: AnimalSpeciesId) -> Float {
+        sitToLieCache[animal] ?? sitToLieAt
+    }
+
+    static func riseAt(for animal: AnimalSpeciesId) -> Float {
+        riseAtCache[animal] ?? riseAt
+    }
+
+    static func sample(_ id: ClipId, t: Float, animal: AnimalSpeciesId = .cat, heading: Float = -45 * deg, liftY: Float = 0) -> CatPose {
         let u = (id == .walk || id == .run || id == .idle || id == .sit || id == .loading || id == .sleep || id == .stretch || id == .roll) ? frac(t) : clamp(t, 0, 1)
+        let base: CatPose
         switch id {
-        case .idle:     return idle(u)
-        case .walk:     return walk(u)
-        case .run:      return run(u)
-        case .sit:      return sit(u)
-        case .loading:  return loading(u)
-        case .lieDown:  return lieDown(u)
-        case .sleep:    return sleep(u)
-        case .wake:     return wake(u)
-        case .pawLeft:  return pawLeft(u, heading: heading)
-        case .pawRight: return pawRight(u, heading: heading)
-        case .pawBoth:  return pawBoth(u, heading: heading)
-        case .spinFall: return spinFall(u)
-        case .purr360:  return purr360(u)
-        case .stretch:  return stretch(u, liftY: liftY)
-        case .meow:     return meow(u)
-        case .roll:     return roll(u)
+        case .idle:     base = idle(u)
+        case .walk:     base = walk(u)
+        case .run:      base = run(u)
+        case .sit:      base = sit(u)
+        case .loading:  base = loading(u)
+        case .lieDown:  base = lieDown(u)
+        case .sleep:    base = sleep(u)
+        case .wake:     base = wake(u)
+        case .pawLeft:  base = pawLeft(u, heading: heading)
+        case .pawRight: base = pawRight(u, heading: heading)
+        case .pawBoth:  base = pawBoth(u, heading: heading)
+        case .spinFall: base = spinFall(u)
+        case .purr360:  base = purr360(u)
+        case .stretch:  base = stretch(u, liftY: liftY)
+        case .meow:     base = meow(u)
+        case .roll:     base = roll(u)
+        }
+        if animal == .cat { return base }
+        if animal.isCanine {
+            return SpeciesCanine.sample(id, t: u, base: base, species: animal, liftY: liftY)
+        } else if animal == .hamster {
+            return SpeciesHamster.sample(id, t: u, base: base, heading: heading)
+        } else {
+            return SpeciesRabbit.sample(id, t: u, base: base, liftY: liftY)
         }
     }
 }

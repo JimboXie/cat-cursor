@@ -167,6 +167,13 @@ final class CatPanel: OverlayPanelBase {
         lastAppliedOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     }
 
+    /// 必须在禁用隐式动画的 `CATransaction` 内调用，补齐位置未变时的延迟 bounds 原子更新
+    func syncPendingBoundsInTransaction() {
+        if usesScreenHost {
+            metalView.syncBoundsInTransaction()
+        }
+    }
+
     /// 屏宿主模式下仅更新紧致子层 bounds/position（不单开事务，供上层与 `drawable.present()` 同帧原子提交）
     func applyOriginIfNeeded(_ globalOrigin: CGPoint) {
         if usesScreenHost {

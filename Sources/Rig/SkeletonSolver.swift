@@ -25,11 +25,11 @@ final class SolvedCatFrame {
     )
 
     init() {
-        ellipsoids.reserveCapacity(150)
-        segments.reserveCapacity(200)
+        ellipsoids.reserveCapacity(240)
+        segments.reserveCapacity(260)
         backFXVertices.reserveCapacity(256)
         stripeVertices.reserveCapacity(1024)
-        faceVertices.reserveCapacity(256)
+        faceVertices.reserveCapacity(1024)
         frontFXVertices.reserveCapacity(512)
     }
 
@@ -44,18 +44,18 @@ final class SolvedCatFrame {
 
     /// 收缩超出基线的历史峰值顶点缓冲，避免常驻内存只涨不缩
     func shrinkToBaseline() {
-        if ellipsoids.capacity > 256 { ellipsoids.removeAll(keepingCapacity: false); ellipsoids.reserveCapacity(150) }
-        if segments.capacity > 320 { segments.removeAll(keepingCapacity: false); segments.reserveCapacity(200) }
+        if ellipsoids.capacity > 400 { ellipsoids.removeAll(keepingCapacity: false); ellipsoids.reserveCapacity(240) }
+        if segments.capacity > 400 { segments.removeAll(keepingCapacity: false); segments.reserveCapacity(260) }
         if backFXVertices.capacity > 512 { backFXVertices.removeAll(keepingCapacity: false); backFXVertices.reserveCapacity(256) }
-        if stripeVertices.capacity > 2048 { stripeVertices.removeAll(keepingCapacity: false); stripeVertices.reserveCapacity(1024) }
-        if faceVertices.capacity > 512 { faceVertices.removeAll(keepingCapacity: false); faceVertices.reserveCapacity(256) }
+        if stripeVertices.capacity > 8192 { stripeVertices.removeAll(keepingCapacity: false); stripeVertices.reserveCapacity(2040) }
+        if faceVertices.capacity > 2048 { faceVertices.removeAll(keepingCapacity: false); faceVertices.reserveCapacity(1024) }
         if frontFXVertices.capacity > 1024 { frontFXVertices.removeAll(keepingCapacity: false); frontFXVertices.reserveCapacity(512) }
     }
 }
 
 /// 3D 骨骼解算、椭球采样、条纹与面部矢量生成器
 final class SkeletonSolver {
-    static let maxEllipsoids = 150
+    static let maxEllipsoids = 240
     static let partBody: Int = 0
     static let partLegBase: Int = 1 // 1..4 = FL, FR, BL, BR
     static let partTail: Int = 5
@@ -183,6 +183,7 @@ final class SkeletonSolver {
     var scratchBandArcLen: [Float] = []
     var scratchFaceDecals: [FaceDecalPt] = []
     var fxScratch = VectorFXScratch()
+    let speciesScratch = SpeciesScratch()
     private var scratchLegEndIndices: [Int] = []
     private var scratchLegs: [SolvedLeg] = []
     private var allEllipsoidMinX: Float = 0
@@ -270,9 +271,27 @@ final class SkeletonSolver {
         scratchLegs.reserveCapacity(4)
     }
 
-    /// 完整解算一帧骨骼 + GPU SDF 图元 + 橘猫条纹/眼睛/口腔/加载圈 + 全部前后层特效顶点
+    /// 实时模式三档双边滞回档位（消除临界阈值乒乓抖动）
+    static func nextLiveSpan(current: Float, need: Float) -> Float {
+        switch current {
+        case ...160:
+            if need > 94.0 { return 236.0 }
+            if need > 74.0 { return 196.0 }
+            return 152.0
+        case ...204:
+            if need > 94.0 { return 236.0 }
+            if need < 64.0 { return 152.0 }
+            return 196.0
+        default:
+            if need < 64.0 { return 152.0 }
+            if need < 82.0 { return 196.0 }
+            return 236.0
+        }
+    }
+
+    /// 完整解算一帧骨骼 + GPU SDF 图元 + 物种色块/条纹/眼睛/口腔/加载圈 + 全部前后层特效顶点
     func solve(
-        pose: CatPose,
+        pose rawPose: CatPose,
         coat: CoatStyle,
         renderScale: Float,
         highDetail: Bool = false,
@@ -286,8 +305,20 @@ final class SkeletonSolver {
         rawRanges.removeAll(keepingCapacity: true)
         tailPoints.removeAll(keepingCapacity: true)
         scratchLegEndIndices.removeAll(keepingCapacity: true)
+        speciesScratch.resetFrame()
 
-        let species = CatSpecies.shared
+        let species = coat.spec
+        let spId = species.id
+        let pose: CatPose
+        if spId.isCanine {
+            pose = SpeciesCanine.adaptPose(rawPose, species: spId)
+        } else if spId == .hamster {
+            pose = SpeciesHamster.adaptPose(rawPose)
+        } else if spId == .rabbit {
+            pose = SpeciesRabbit.adaptPose(rawPose)
+        } else {
+            pose = rawPose
+        }
         let dim = species.dimensions
         let bodyR = species.body
         let se = CatMath.sinElev
@@ -420,13 +451,14 @@ final class SkeletonSolver {
         let legBL = buildLeg(1, false, pose.legBL)
         let legBR = buildLeg(-1, false, pose.legBR)
 
-        // 4. 12 节软尾链（查静态半径表消除循环 pow）
+        // 4. 12 节软尾链（猫查静态半径表，其余物种按 dim 插值）
         let tailState = pose.tail
         let tailN = dim.tailN
         let segLen = dim.tailLen / Float(tailN)
         @inline(__always)
         func tailRadius(_ i: Float) -> Float {
-            Self.lookupTailRadius(i)
+            if spId == .cat { return Self.lookupTailRadius(i) }
+            return CatMath.lerp(dim.tailR0, dim.tailR1, pow(max(0, i / Float(tailN)), 0.9))
         }
         var tFwd = V3(-fwdAxis.x * cos(tailState.lift), sin(tailState.lift), -fwdAxis.z * cos(tailState.lift))
         var tUp  = V3(fwdAxis.x * sin(tailState.lift), cos(tailState.lift), fwdAxis.z * sin(tailState.lift))
@@ -661,12 +693,56 @@ final class SkeletonSolver {
         }
         rawRanges.append(RawPartRange(part: Self.partTail, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 1))
 
-        // 颅骨
+        // 颅骨 + 物种附加头骨组（零堆分配回调，严格保持主颅骨 rimKind=2、附加组 rimKind=0）
         startIdx = rawEllipsoids.count
         addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x, skull.y, skull.z)
-        rawRanges.append(RawPartRange(part: Self.partSkull, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 2))
+        if rawEllipsoids.count > startIdx {
+            rawRanges.append(RawPartRange(part: Self.partSkull, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 2))
+        }
+        func beginSkullGroup() { startIdx = rawEllipsoids.count }
+        func addSkullEllipsoid(_ item: LocalEllipsoid) {
+            addOriented(Self.partSkull, headPt(item.x, item.y, item.z), headAxisX, headAxisY, headAxisZ, item.r.x, item.r.y, item.r.z)
+        }
+        func endSkullGroup() {
+            if rawEllipsoids.count > startIdx {
+                rawRanges.append(RawPartRange(part: Self.partSkull, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 0))
+            }
+        }
+        if spId.isCanine {
+            SpeciesCanine.emitSkullGroups(pose, species: spId, beginGroup: beginSkullGroup, addEllipsoid: addSkullEllipsoid, endGroup: endSkullGroup)
+        } else if spId == .hamster {
+            SpeciesHamster.emitSkullGroups(pose, beginGroup: beginSkullGroup, addEllipsoid: addSkullEllipsoid, endGroup: endSkullGroup)
+        } else if spId == .rabbit {
+            SpeciesRabbit.emitSkullGroups(beginGroup: beginSkullGroup, addEllipsoid: addSkullEllipsoid, endGroup: endSkullGroup)
+        }
 
-        // 双耳（使用预计算弯曲叶形截面静态表）
+        // 物种附加躯干/尾羽/脚掌毛团（全部零堆分配回调）
+        if spId.isCanine {
+            SpeciesCanine.emitLumps(
+                species: spId, chestW: chestW, headPos: headPos, legs: scratchLegs, tailPts: tailPoints,
+                rf: rf, upAmount: upAmount, groundY: groundY, scratch: speciesScratch,
+                beginGroup: { startIdx = rawEllipsoids.count },
+                addBall: { b in addSphere(Self.partBody, b.p, b.r, b.free ? nil : groundY) },
+                endGroup: {
+                    if rawEllipsoids.count > startIdx {
+                        rawRanges.append(RawPartRange(part: Self.partBody, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 0))
+                    }
+                }
+            )
+        } else if spId == .rabbit {
+            SpeciesRabbit.emitLumps(
+                legs: scratchLegs,
+                beginGroup: { startIdx = rawEllipsoids.count },
+                addBall: { b in addSphere(Self.partBody, b.p, b.r, b.free ? nil : groundY) },
+                endGroup: {
+                    if rawEllipsoids.count > startIdx {
+                        rawRanges.append(RawPartRange(part: Self.partBody, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 0))
+                    }
+                }
+            )
+        }
+
+        // 双耳（猫用静态表，犬/仓鼠/兔用物种专属垂耳/圆耳/长耳）
         func earSection(_ sideSign: Float, _ ear: CatPose.EarState, _ c: EarCurveSample) -> EarSection {
             let eX: Float = 15, eY: Float = 13, eZ: Float = -2
             let hA = -ear.pitch * c.bend
@@ -692,35 +768,80 @@ final class SkeletonSolver {
             let sideSign: Float = sideIdx == 0 ? 1.0 : -1.0
             let earState = sideIdx == 0 ? pose.earL : pose.earR
             startIdx = rawEllipsoids.count
-            for sample in earTable {
-                let sec = earSection(sideSign, earState, sample)
-                let ca = cos(sec.a), sa = sin(sec.a)
-                let cb = cos(sec.b), sb = sin(sec.b)
-                func rotE(_ lx: Float, _ ly: Float, _ lz: Float) -> V3 {
-                    let qv = ly * ca - lz * sa
-                    let hv = ly * sa + lz * ca
-                    let yq = lx * cb - qv * sb
-                    let cA = lx * sb + qv * cb
-                    return headAxisX * yq + headAxisY * cA + headAxisZ * hv
+            var hasCustomEars = false
+            if spId.isCanine {
+                hasCustomEars = true
+                if sideIdx == 0 {
+                    SpeciesCanine.earsInto(sideSign, earState, hi: highDetail, species: spId, out: &speciesScratch.earLSecs)
+                } else {
+                    SpeciesCanine.earsInto(sideSign, earState, hi: highDetail, species: spId, out: &speciesScratch.earRSecs)
                 }
-                addOriented(ePart, headPt(sec.x, sec.y, sec.z), rotE(1, 0, 0), rotE(0, 1, 0), rotE(0, 0, 1), sec.hw, 1.0 + 0.03 * sample.tA, sec.th)
-            }
-            if rawEllipsoids.count > startIdx {
-                rawRanges.append(RawPartRange(part: ePart, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 3))
-            }
-            // 内嵌颅骨锚点（确保耳根无缝贴合，带 maxEllipsoids 越界守卫）
-            if rawEllipsoids.count < Self.maxEllipsoids {
-                let bridgeIdx = rawEllipsoids.count
-                addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x * 0.995, skull.y * 0.995, skull.z * 0.995)
-                if rawEllipsoids.count > bridgeIdx {
-                    rawRanges.append(RawPartRange(part: ePart, a: bridgeIdx, b: bridgeIdx, rimKind: 0))
+            } else if spId == .hamster {
+                hasCustomEars = true
+                if sideIdx == 0 {
+                    SpeciesHamster.earsInto(sideSign, earState, out: &speciesScratch.earLSecs)
+                } else {
+                    SpeciesHamster.earsInto(sideSign, earState, out: &speciesScratch.earRSecs)
+                }
+            } else if spId == .rabbit {
+                hasCustomEars = true
+                if sideIdx == 0 {
+                    SpeciesRabbit.earsInto(sideSign, earState, tipBend: pose.rabTip, hi: highDetail, out: &speciesScratch.earLSecs)
+                } else {
+                    SpeciesRabbit.earsInto(sideSign, earState, tipBend: pose.rabTip, hi: highDetail, out: &speciesScratch.earRSecs)
                 }
             }
-
-            let tipS = earSection(sideSign, earState, earTable[0])
-            let tipP = CatMath.project22(headPt(tipS.x, tipS.y, tipS.z))
-            if sideSign > 0 { earTips.x = tipP.x; earTips.y = tipP.y }
-            else { earTips.z = tipP.x; earTips.w = tipP.y }
+            if hasCustomEars {
+                let secs = sideIdx == 0 ? speciesScratch.earLSecs : speciesScratch.earRSecs
+                for sec in secs {
+                    let ca = cos(sec.a), sa = sin(sec.a)
+                    let cb = cos(sec.b), sb = sin(sec.b)
+                    func rotE(_ lx: Float, _ ly: Float, _ lz: Float) -> V3 {
+                        let qv = ly * ca - lz * sa
+                        let hv = ly * sa + lz * ca
+                        let yq = lx * cb - qv * sb
+                        let cA = lx * sb + qv * cb
+                        return headAxisX * yq + headAxisY * cA + headAxisZ * hv
+                    }
+                    addOriented(ePart, headPt(sec.x, sec.y, sec.z), rotE(1, 0, 0), rotE(0, 1, 0), rotE(0, 0, 1), sec.hw, sec.hh, sec.th)
+                }
+                if rawEllipsoids.count > startIdx {
+                    rawRanges.append(RawPartRange(part: ePart, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 3))
+                }
+                if let firstSec = secs.first {
+                    let tipP = CatMath.project22(headPt(firstSec.x, firstSec.y, firstSec.z))
+                    if sideSign > 0 { earTips.x = tipP.x; earTips.y = tipP.y }
+                    else { earTips.z = tipP.x; earTips.w = tipP.y }
+                }
+            } else {
+                for sample in earTable {
+                    let sec = earSection(sideSign, earState, sample)
+                    let ca = cos(sec.a), sa = sin(sec.a)
+                    let cb = cos(sec.b), sb = sin(sec.b)
+                    func rotE(_ lx: Float, _ ly: Float, _ lz: Float) -> V3 {
+                        let qv = ly * ca - lz * sa
+                        let hv = ly * sa + lz * ca
+                        let yq = lx * cb - qv * sb
+                        let cA = lx * sb + qv * cb
+                        return headAxisX * yq + headAxisY * cA + headAxisZ * hv
+                    }
+                    addOriented(ePart, headPt(sec.x, sec.y, sec.z), rotE(1, 0, 0), rotE(0, 1, 0), rotE(0, 0, 1), sec.hw, 1.0 + 0.03 * sample.tA, sec.th)
+                }
+                if rawEllipsoids.count > startIdx {
+                    rawRanges.append(RawPartRange(part: ePart, a: startIdx, b: rawEllipsoids.count - 1, rimKind: 3))
+                }
+                if !species.earLoose && rawEllipsoids.count < Self.maxEllipsoids {
+                    let bridgeIdx = rawEllipsoids.count
+                    addOriented(Self.partSkull, headPos, headAxisX, headAxisY, headAxisZ, skull.x * 0.995, skull.y * 0.995, skull.z * 0.995)
+                    if rawEllipsoids.count > bridgeIdx {
+                        rawRanges.append(RawPartRange(part: ePart, a: bridgeIdx, b: bridgeIdx, rimKind: 0))
+                    }
+                }
+                let tipS = earSection(sideSign, earState, earTable[0])
+                let tipP = CatMath.project22(headPt(tipS.x, tipS.y, tipS.z))
+                if sideSign > 0 { earTips.x = tipP.x; earTips.y = tipP.y }
+                else { earTips.z = tipP.x; earTips.w = tipP.y }
+            }
         }
 
         // 7. 填入 GPU Ellipsoid 数组并计算整帧紧致 SDF 网格包围盒、9 部位剪枝桶与阴影 pG 空间包围盒
@@ -878,11 +999,7 @@ final class SkeletonSolver {
                 abs(minY + 34.0), abs(maxY + 34.0)
             )
             let need = maxExtent + 10.0
-            if need > 74.0 {
-                lastLiveSpan = 196.0
-            } else if need < 64.0 {
-                lastLiveSpan = 152.0
-            }
+            lastLiveSpan = Self.nextLiveSpan(current: lastLiveSpan, need: need)
             let span = lastLiveSpan
             cellSize = span / Float(gridRes)
             gridMinX = -span * 0.5
@@ -897,8 +1014,23 @@ final class SkeletonSolver {
             gridMinY = midY - cellSize * Float(gridRes) * 0.5
         }
 
-        // 9. 生成橘猫条纹顶点（裁剪在猫本体 SDF 内）
-        if let stripeCol = coat.stripe {
+        // 9. 生成物种平面着色块或橘猫条纹顶点（裁剪在本体 SDF 内）
+        if spId != .cat {
+            let pCtx = SpeciesPaintContext(
+                solver: self, scratch: speciesScratch, pose: pose, coat: coat, spec: species, rf: rf,
+                pelvisW: pelvisW, midW: midW, chestW: chestW,
+                headPos: headPos, headAxisX: headAxisX, headAxisY: headAxisY, headAxisZ: headAxisZ,
+                legs: scratchLegs, tailPts: tailPoints, upAmount: upAmount, backDir: backDir,
+                renderScale: renderScale, highDetail: highDetail, groundY: groundY, tailRadius: tailRadius
+            )
+            if spId.isCanine {
+                SpeciesCanine.paint(pCtx, out: &out.stripeVertices)
+            } else if spId == .hamster {
+                SpeciesHamster.paint(pCtx, out: &out.stripeVertices)
+            } else if spId == .rabbit {
+                SpeciesRabbit.paint(pCtx, out: &out.stripeVertices)
+            }
+        } else if let stripeCol = coat.stripe {
             buildStripes(
                 color: stripeCol,
                 pelvisW: pelvisW, midW: midW, chestW: chestW,
@@ -910,7 +1042,7 @@ final class SkeletonSolver {
             )
         }
 
-        // 10. 生成眼睛、瞳孔、口腔与加载圈矢量顶点（不裁剪于内描边，置于条纹之上）
+        // 10. 生成眼睛、瞳孔、口腔/物种鼻牙与加载圈矢量顶点（不裁剪于内描边，置于条纹/色块之上）
         buildFaceAndSpinner(
             pose: pose, coat: coat, dim: dim, headScale: hs,
             headPos: headPos, headAxisX: headAxisX, headAxisY: headAxisY, headAxisZ: headAxisZ,
@@ -918,7 +1050,7 @@ final class SkeletonSolver {
             out: &out.faceVertices
         )
 
-        // 11. 生成全部前后层特效顶点（3D 星星、呼噜、拍击、点击环、Z z、爱心、MEOW! 气泡）
+        // 11. 生成全部前后层特效顶点（3D 星星、呼噜、拍击、点击环、Zz、爱心、物种发声气泡）
         let viewBounds = V4(
             viewScale.z - viewScale.x,
             viewScale.w - viewScale.y,
@@ -941,6 +1073,8 @@ final class SkeletonSolver {
             headScale: hs,
             viewBounds: viewBounds,
             hitRings: hitRings,
+            word: species.word,
+            bubbleOffset: species.bubbleOffset,
             scratch: &fxScratch,
             backOut: &out.backFXVertices,
             frontOut: &out.frontFXVertices
@@ -960,7 +1094,7 @@ final class SkeletonSolver {
             colorsRim: coat.rim,
             colorsSticker: GlobalPalette.sticker,
             viewScale: viewScale,
-            drawFlags: V4(renderScale, max(0.85, 1.0 / max(renderScale, 0.5)), 1.0, 0.0),
+            drawFlags: V4(renderScale, max(0.85, 1.0 / max(renderScale, 0.5)), 1.0, species.earLoose ? 0.0 : 1.0),
             totalBounds: totalBounds,
             shadowBounds: shadowBounds
         )

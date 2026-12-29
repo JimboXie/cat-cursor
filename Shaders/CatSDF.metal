@@ -69,19 +69,21 @@ inline float capsuleSupportDistFast(float2 p, constant float *sup24) {
     return best;
 }
 
-/// 3D 表面最大深度查询（用于内轮廓边缘判定）
+/// 3D 表面最大深度查询（按需读取字段早退，避免跳过前拷贝整块 96B EllipsoidGPU）
 inline float queryDepth(float2 p, constant EllipsoidGPU *ellipsoids, int count, int skipMask) {
     float best = -1e9f;
     for (int i = 0; i < count; ++i) {
-        EllipsoidGPU e = ellipsoids[i];
-        int part = int(e.depthGrad.z + 0.5f);
+        float4 dg = ellipsoids[i].depthGrad;
+        int part = int(dg.z + 0.5f);
         if ((skipMask >> part) & 1) continue;
-        float dx = p.x - e.centerDepthY.x;
-        float dy = p.y - e.centerDepthY.y;
-        if (dx * dx + dy * dy > e.depthGrad.w) continue;
-        float a = 1.0f - (dx * dx * e.invCov.x + 2.0f * dx * dy * e.invCov.y + dy * dy * e.invCov.z);
+        float4 cdy = ellipsoids[i].centerDepthY;
+        float dx = p.x - cdy.x;
+        float dy = p.y - cdy.y;
+        if (dx * dx + dy * dy > dg.w) continue;
+        float4 ic = ellipsoids[i].invCov;
+        float a = 1.0f - (dx * dx * ic.x + 2.0f * dx * dy * ic.y + dy * dy * ic.z);
         if (a <= 0.0f) continue;
-        float d = e.centerDepthY.z + e.depthGrad.x * dx + e.depthGrad.y * dy + sqrt(a * e.invCov.w);
+        float d = cdy.z + dg.x * dx + dg.y * dy + sqrt(a * ic.w);
         best = max(best, d);
     }
     return best;
@@ -161,8 +163,10 @@ kernel void sdf_build_parts(
                 float behindD = queryDepth(p, ellipsoids, elCount, skipMask);
                 if (behindD > -1e7f && behindD < selfD + 0.6f) {
                     float k = smoothstep_fast(eLo, eHi, selfD - behindD) * innerFade;
-                    if (pt == 7) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, length(p - u.earTips.xy)));
-                    if (pt == 8) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, length(p - u.earTips.zw)));
+                    if (u.drawFlags.w > 0.5f) {
+                        if (pt == 7) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, length(p - u.earTips.xy)));
+                        if (pt == 8) k *= (1.0f - smoothstep_fast(7.0f, 15.0f, length(p - u.earTips.zw)));
+                    }
                     float edgeFade = smoothstep_fast(rimW + 0.4f, 0.2f, -pd);
                     rimMask = max(rimMask, k * edgeFade);
                 }
@@ -179,12 +183,13 @@ kernel void sdf_build_parts(
     if (inShadowBox) {
         float minShadowD = 1e9f;
         for (int i = 0; i < elCount; i += 2) {
-            EllipsoidGPU e = ellipsoids[i];
-            float rOverSpread = e.shadowExtra.y;
+            float4 se = ellipsoids[i].shadowExtra;
+            float rOverSpread = se.y;
             if (rOverSpread <= 0.0f) continue;
-            float2 dp = pG - e.shadowPosCov.xy;
-            if (dot(dp, dp) > e.shadowExtra.z) continue;
-            float qVal = dp.x * dp.x * e.shadowPosCov.z + 2.0f * dp.x * dp.y * e.shadowPosCov.w + dp.y * dp.y * e.shadowExtra.x;
+            float4 sp = ellipsoids[i].shadowPosCov;
+            float2 dp = pG - sp.xy;
+            if (dot(dp, dp) > se.z) continue;
+            float qVal = dp.x * dp.x * sp.z + 2.0f * dp.x * dp.y * sp.w + dp.y * dp.y * se.x;
             float dSh = (sqrt(max(0.0f, qVal)) - 1.0f) * rOverSpread;
             minShadowD = min(minShadowD, dSh);
         }
@@ -253,10 +258,12 @@ kernel void sdf_postprocess_fused(
             float rVal = (rTop + 2.0f * rMid + rBot) * 0.0625f;
 
             float2 rg = inTex.read(uint2(cgX, cgY)).rg;
-            float2 p = u.gridBounds.xy + (float2(cgX, cgY) + 0.5f) * u.gridBounds.z;
-            float dTip = min(length(p - u.earTips.xy), length(p - u.earTips.zw));
-            if (dTip < 12.0f) {
-                rVal = mix(rg.r, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
+            if (u.drawFlags.w > 0.5f) {
+                float2 p = u.gridBounds.xy + (float2(cgX, cgY) + 0.5f) * u.gridBounds.z;
+                float dTip = min(length(p - u.earTips.xy), length(p - u.earTips.zw));
+                if (dTip < 12.0f) {
+                    rVal = mix(rg.r, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
+                }
             }
             tileC[ty][tx] = sminPoly(rVal, rg.g, 5.0f);
         }

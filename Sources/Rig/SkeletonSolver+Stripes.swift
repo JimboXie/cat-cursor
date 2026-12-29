@@ -127,7 +127,7 @@ extension SkeletonSolver {
             CatMath.nrm(CatMath.bez2(p0, p1, p2, min(1.0, t + 0.05)) - CatMath.bez2(p0, p1, p2, max(0.0, t - 0.05)))
         }
 
-        let bodyR = CatSpecies.shared.body
+        let bodyR = AnimalSpec.cat.body
         let cS = CatMath.clamp(pow(28.0 / max(spineLen, 8.0), 0.25), 0.93, 1.13)
         let hR = CatMath.lerp(bodyR.pelvis.0, bodyR.pelvis.1, upAmount) * cS
         let mR = CatMath.lerp(bodyR.mid.0, bodyR.mid.1, upAmount) * cS

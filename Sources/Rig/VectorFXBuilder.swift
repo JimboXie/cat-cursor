@@ -39,6 +39,16 @@ enum VectorFXBuilder {
         "O": Glyph(width: 9.4,  strokes: [[V2(5.4, -0.2), V2(1.5, 0.9), V2(-0.1, 5.2), V2(1.8, 9.4), V2(5.2, 10.1), V2(8.8, 8.0), V2(9.3, 4.0), V2(7.3, 0.6), V2(4.0, 0.1)]]),
         "W": Glyph(width: 12.0, strokes: [[V2(0.0, -0.2), V2(2.8, 10.1), V2(6.0, 2.6), V2(8.9, 9.8), V2(12.1, -0.6)]]),
         "!": Glyph(width: 1.2,  strokes: [[V2(0.9, -0.9), V2(0.4, 6.3)], [V2(0.1, 9.7), V2(0.4, 10.0)]]),
+        "F": Glyph(width: 6.4,  strokes: [[V2(6.4, 0.0), V2(0.4, 0.2), V2(0.1, 10.3)], [V2(-0.2, 5.2), V2(5.0, 4.7)]]),
+        "A": Glyph(width: 8.6,  strokes: [[V2(-0.2, 10.2), V2(4.4, -0.3), V2(8.7, 9.9)], [V2(1.9, 6.7), V2(6.9, 6.3)]]),
+        "R": Glyph(width: 7.0,  strokes: [[V2(0.3, 10.3), V2(0.2, 0.1)], [V2(-0.3, 0.3), V2(4.4, -0.2), V2(6.4, 2.4), V2(4.2, 5.1), V2(0.4, 5.5)], [V2(2.9, 5.4), V2(7.1, 10.2)]]),
+        "U": Glyph(width: 8.4,  strokes: [[V2(0.1, -0.2), V2(0.0, 4.2), V2(0.5, 7.6), V2(1.9, 9.6), V2(4.1, 10.2), V2(6.3, 9.6), V2(7.8, 7.5), V2(8.2, 4.0), V2(8.3, -0.4)]]),
+        "S": Glyph(width: 7.0,  strokes: [[V2(6.9, 1.6), V2(5.4, 0.1), V2(2.6, -0.1), V2(0.5, 1.7), V2(1.1, 3.9), V2(3.6, 5.0), V2(6.1, 6.3), V2(6.6, 8.3), V2(4.7, 10.0), V2(2.0, 10.0), V2(-0.2, 8.3)]]),
+        "Q": Glyph(width: 10.2, strokes: [[V2(5.4, -0.2), V2(2.3, 0.4), V2(0.3, 2.8), V2(0.0, 6.0), V2(1.5, 9.0), V2(4.4, 10.2), V2(7.4, 9.0), V2(9.1, 6.2), V2(9.0, 3.0), V2(7.1, 0.6), V2(4.2, -0.1)], [V2(5.4, 6.9), V2(9.8, 10.9)]]),
+        "K": Glyph(width: 7.4,  strokes: [[V2(0.4, -0.3), V2(0.2, 10.2)], [V2(7.0, -0.2), V2(0.6, 5.6)], [V2(2.5, 4.2), V2(7.6, 10.2)]]),
+        "T": Glyph(width: 8.0,  strokes: [[V2(-0.2, 0.3), V2(8.3, -0.1)], [V2(4.2, 0.2), V2(3.9, 10.3)]]),
+        "H": Glyph(width: 8.2,  strokes: [[V2(0.3, -0.3), V2(0.1, 10.2)], [V2(8.0, -0.2), V2(8.1, 10.0)], [V2(0.2, 5.2), V2(8.0, 4.8)]]),
+        "P": Glyph(width: 7.0,  strokes: [[V2(0.4, 10.3), V2(0.2, 0.0)], [V2(0.1, 0.2), V2(4.4, -0.1), V2(6.6, 1.2), V2(6.8, 3.4), V2(5.2, 5.2), V2(0.4, 5.8)]]),
     ]
 
     private static let letterTilt: [(Float, Float)] = [(-7, 0.7), (4, -0.8), (-3, 0.5), (6, -0.3), (9, -0.9)]
@@ -58,6 +68,8 @@ enum VectorFXBuilder {
         headScale: Float,
         viewBounds: V4,
         hitRings: [HitRingEffect],
+        word: String = "MEOW",
+        bubbleOffset: Float = 0,
         scratch: inout VectorFXScratch,
         backOut: inout [VectorVertex],
         frontOut: inout [VectorVertex]
@@ -237,6 +249,8 @@ enum VectorFXBuilder {
         if fx.meow > 0.01 {
             buildMeowBubble(
                 fx: fx,
+                baseWord: word,
+                bubbleOffset: bubbleOffset,
                 headP: V2(headP.x, headP.y),
                 headAxisZ: anchors.headAxisZ,
                 headScale: headScale,
@@ -249,6 +263,8 @@ enum VectorFXBuilder {
 
     private static func buildMeowBubble(
         fx: CatPose.FXState,
+        baseWord: String,
+        bubbleOffset: Float,
         headP: V2,
         headAxisZ: V3,
         headScale: Float,
@@ -261,7 +277,7 @@ enum VectorFXBuilder {
         let alpha = CatMath.smoothstep(0.05, 0.4, meow)
         guard alpha > 0.01 else { return }
 
-        let word = loud > 0.5 ? "MEOW!" : "MEOW"
+        let word = loud > 0.5 ? "\(baseWord)!" : baseWord
         let spacing: Float = 3.1
         let boilSeed = fx.boil * 31.0
         let sc = CatMath.lerp(0.72, 1.0, loud) * CatMath.lerp(0.35, 1.0, meow)
@@ -274,7 +290,7 @@ enum VectorFXBuilder {
         let ry = 13.6 * sc
         let sideOffset = CatMath.clamp(headAxisZ.x / max(headScale, 0.1) * 1.5, -1, 1)
         var cx = headP.x + sideOffset * 24.0
-        var cy = headP.y - 53.5 - 4.0 * loud
+        var cy = headP.y - 53.5 - 4.0 * loud - bubbleOffset
 
         cx = CatMath.clamp(cx, viewBounds.x + rx + 5.0, viewBounds.z - rx - 5.0)
         cy = CatMath.clamp(cy, viewBounds.y + ry + 4.5, viewBounds.w - ry)

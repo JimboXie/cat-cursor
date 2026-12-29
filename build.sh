@@ -87,7 +87,7 @@ if [[ -d Resources/Sounds ]]; then
   done
 fi
 
-# 3.5. 预渲染 4 张静态头像 PNG 至 Resources/Avatars（先临时签名防 Apple Silicon 拒绝执行未签名 lipo 产物）
+# 3.5. 预渲染全部 8 款外观静态头像 PNG（status / card / about 共 24 张）至 Resources/Avatars
 codesign --force --sign - "$APP/Contents/MacOS/CatCursor" >/dev/null
 mkdir -p "$APP/Contents/Resources/Avatars"
 "$APP/Contents/MacOS/CatCursor" --avatars-dump "$APP/Contents/Resources/Avatars"

@@ -1,9 +1,15 @@
 {
   "format": "m4a (aac 64kbps)",
-  "scope": "core-cat",
+  "scope": "all-8-animals",
   "playbackRates": {
     "black": 1.06,
     "orange": 0.88,
+    "dog": 1.0,
+    "pug": 1.0,
+    "dachshund": 1.0,
+    "golden": 1.0,
+    "hamster": 1.0,
+    "rabbit": 1.0,
     "default": 1.0
   },
   "sounds": {
@@ -85,6 +91,294 @@
       "loopStart": 0.1,
       "loopDuration": 0.46,
       "loopEnd": 0.56
+    },
+    "bark1": {
+      "file": "bark1.m4a",
+      "sourceMp3Bytes": 2551,
+      "m4aBytes": 6288
+    },
+    "bark2": {
+      "file": "bark2.m4a",
+      "sourceMp3Bytes": 2969,
+      "m4aBytes": 6476
+    },
+    "bark3": {
+      "file": "bark3.m4a",
+      "sourceMp3Bytes": 3178,
+      "m4aBytes": 6909
+    },
+    "bark4": {
+      "file": "bark4.m4a",
+      "sourceMp3Bytes": 4223,
+      "m4aBytes": 8337
+    },
+    "boof1": {
+      "file": "boof1.m4a",
+      "sourceMp3Bytes": 2551,
+      "m4aBytes": 6171
+    },
+    "boof2": {
+      "file": "boof2.m4a",
+      "sourceMp3Bytes": 3596,
+      "m4aBytes": 6962
+    },
+    "pant": {
+      "file": "pant.m4a",
+      "sourceMp3Bytes": 13863,
+      "m4aBytes": 21108,
+      "loopStart": 0.1,
+      "loopDuration": 2.02249,
+      "loopEnd": 2.12249
+    },
+    "dogsleep": {
+      "file": "dogsleep.m4a",
+      "sourceMp3Bytes": 31051,
+      "m4aBytes": 53322,
+      "loopStart": 0.1,
+      "loopDuration": 5.93,
+      "loopEnd": 6.03
+    },
+    "arf1": {
+      "file": "arf1.m4a",
+      "sourceMp3Bytes": 2342,
+      "m4aBytes": 6448
+    },
+    "arf2": {
+      "file": "arf2.m4a",
+      "sourceMp3Bytes": 2760,
+      "m4aBytes": 6466
+    },
+    "arf3": {
+      "file": "arf3.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 6174
+    },
+    "ruff1": {
+      "file": "ruff1.m4a",
+      "sourceMp3Bytes": 2342,
+      "m4aBytes": 6148
+    },
+    "ruff2": {
+      "file": "ruff2.m4a",
+      "sourceMp3Bytes": 2342,
+      "m4aBytes": 6181
+    },
+    "ruff3": {
+      "file": "ruff3.m4a",
+      "sourceMp3Bytes": 2969,
+      "m4aBytes": 6195
+    },
+    "wuf1": {
+      "file": "wuf1.m4a",
+      "sourceMp3Bytes": 2787,
+      "m4aBytes": 6418
+    },
+    "wuf2": {
+      "file": "wuf2.m4a",
+      "sourceMp3Bytes": 2787,
+      "m4aBytes": 6436
+    },
+    "wuf3": {
+      "file": "wuf3.m4a",
+      "sourceMp3Bytes": 2787,
+      "m4aBytes": 6602
+    },
+    "squeak1": {
+      "file": "squeak1.m4a",
+      "sourceMp3Bytes": 2342,
+      "m4aBytes": 6090
+    },
+    "squeak2": {
+      "file": "squeak2.m4a",
+      "sourceMp3Bytes": 2551,
+      "m4aBytes": 6023
+    },
+    "squeak3": {
+      "file": "squeak3.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 6254
+    },
+    "squeak4": {
+      "file": "squeak4.m4a",
+      "sourceMp3Bytes": 3178,
+      "m4aBytes": 6928
+    },
+    "peep1": {
+      "file": "peep1.m4a",
+      "sourceMp3Bytes": 1506,
+      "m4aBytes": 5342
+    },
+    "peep2": {
+      "file": "peep2.m4a",
+      "sourceMp3Bytes": 3178,
+      "m4aBytes": 6799
+    },
+    "nibble": {
+      "file": "nibble.m4a",
+      "sourceMp3Bytes": 14019,
+      "m4aBytes": 22926,
+      "loopStart": 0.1,
+      "loopDuration": 2.071,
+      "loopEnd": 2.171
+    },
+    "hamsleep": {
+      "file": "hamsleep.m4a",
+      "sourceMp3Bytes": 22692,
+      "m4aBytes": 33994,
+      "loopStart": 0.1,
+      "loopDuration": 4.25333,
+      "loopEnd": 4.35333
+    },
+    "thump1": {
+      "file": "thump1.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 5904
+    },
+    "thump2": {
+      "file": "thump2.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 6036
+    },
+    "thump3": {
+      "file": "thump3.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 5934
+    },
+    "thumplow1": {
+      "file": "thumplow1.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 5994
+    },
+    "thumplow2": {
+      "file": "thumplow2.m4a",
+      "sourceMp3Bytes": 2133,
+      "m4aBytes": 5784
+    },
+    "munch": {
+      "file": "munch.m4a",
+      "sourceMp3Bytes": 15273,
+      "m4aBytes": 23014,
+      "loopStart": 0.1,
+      "loopDuration": 2.27601,
+      "loopEnd": 2.37601
+    },
+    "rabbitsleep": {
+      "file": "rabbitsleep.m4a",
+      "sourceMp3Bytes": 18774,
+      "m4aBytes": 32058,
+      "loopStart": 0.1,
+      "loopDuration": 3.47172,
+      "loopEnd": 3.57172
+    }
+  },
+  "voices": {
+    "cat": {
+      "loud": [
+        "meow1",
+        "meow2",
+        "meow3",
+        "meow4"
+      ],
+      "soft": [
+        "mew1",
+        "mew2"
+      ],
+      "happy": "purr",
+      "sleep": "sleep",
+      "wait": 0.0,
+      "again": 0.0
+    },
+    "dog": {
+      "loud": [
+        "bark1",
+        "bark2",
+        "bark3",
+        "bark4"
+      ],
+      "soft": [
+        "boof1",
+        "boof2"
+      ],
+      "happy": "pant",
+      "sleep": "dogsleep",
+      "wait": 0.0,
+      "again": 0.36
+    },
+    "pug": {
+      "loud": [
+        "arf1",
+        "arf2",
+        "arf3"
+      ],
+      "soft": [
+        "boof1",
+        "boof2"
+      ],
+      "happy": "pant",
+      "sleep": "dogsleep",
+      "wait": 0.0,
+      "again": 0.36
+    },
+    "dachshund": {
+      "loud": [
+        "ruff1",
+        "ruff2",
+        "ruff3"
+      ],
+      "soft": [
+        "boof1",
+        "boof2"
+      ],
+      "happy": "pant",
+      "sleep": "dogsleep",
+      "wait": 0.0,
+      "again": 0.36
+    },
+    "golden": {
+      "loud": [
+        "wuf1",
+        "wuf2",
+        "wuf3"
+      ],
+      "soft": [
+        "boof1",
+        "boof2"
+      ],
+      "happy": "pant",
+      "sleep": "dogsleep",
+      "wait": 0.0,
+      "again": 0.36
+    },
+    "hamster": {
+      "loud": [
+        "squeak1",
+        "squeak2",
+        "squeak3",
+        "squeak4"
+      ],
+      "soft": [
+        "peep1",
+        "peep2"
+      ],
+      "happy": "nibble",
+      "sleep": "hamsleep",
+      "wait": 0.0,
+      "again": 0.3
+    },
+    "rabbit": {
+      "loud": [
+        "thump1",
+        "thump2",
+        "thump3"
+      ],
+      "soft": [
+        "thumplow1",
+        "thumplow2"
+      ],
+      "happy": "munch",
+      "sleep": "rabbitsleep",
+      "wait": 0.1,
+      "again": 0.36
     }
   }
 }

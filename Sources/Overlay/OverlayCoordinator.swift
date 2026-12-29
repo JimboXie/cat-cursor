@@ -192,7 +192,7 @@ final class OverlayCoordinator {
     }
 
     private func targetWindowSize() -> CGSize {
-        let s = CGFloat(preferences.scale / 1.16)
+        let s = CGFloat(preferences.scale / 1.16 * max(1.0, preferences.coat.spec.roomScale))
         let side = max(160.0, (Self.baseWindowSize * s).rounded(.up))
         return CGSize(width: side, height: side)
     }
@@ -243,6 +243,7 @@ final class OverlayCoordinator {
         let cur = scrInfo.map { screenManager.activatePanel(for: $0, targetSize: sz) } ?? activePanel
         screenManager.hideInactivePanels()
 
+        follower.animal = preferences.coat.speciesId
         follower.reset(at: ptr, scale: preferences.scale)
         inputMonitor.resetFullscreenState()
         inputMonitor.updateScreenFrames(screenManager.cachedScreens.map(\.frame))
@@ -345,10 +346,6 @@ final class OverlayCoordinator {
                 forceNextRender = false
             } else {
                 forceNextRender = true
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                applyPlacement(placement, to: cur)
-                CATransaction.commit()
             }
         } else {
             CATransaction.begin()
@@ -359,9 +356,23 @@ final class OverlayCoordinator {
     }
 
     func refreshCoat() {
+        let prefs = preferences
         lastSyncLoopCoat = nil
-        guard running && !isSystemSuspended && !pausedForFullscreen && follower.typingAlpha > 0.01 else { return }
-        if renderCurrentFrame(into: activePanel, prefs: preferences, applyLayout: {}) {
+        follower.setAnimal(prefs.coat.speciesId)
+        guard running && !isSystemSuspended && !pausedForFullscreen else { return }
+        let cur = activePanel
+        let sz = targetWindowSize()
+        if abs(cur.cachedSize.width - sz.width) > 0.5 || abs(cur.cachedSize.height - sz.height) > 0.5 {
+            screenManager.refreshScale(targetSize: sz)
+        }
+        let sleepWithin14s = (follower.state == .sleep) && ((CACurrentMediaTime() - sleepEnteredAt) < 14.0)
+        soundEngine.syncLoops(state: follower.state, coat: prefs.coat, allowSleepLoop: sleepWithin14s)
+        lastSyncLoopState = follower.state
+        lastSyncLoopCoat = prefs.coat
+        lastSyncSleepWithin14s = sleepWithin14s
+        guard follower.typingAlpha > 0.01 else { return }
+        let placement = computeWindowPlacement(panel: cur, screen: screenManager.activeScreenInfo, forceTight: true)
+        if renderCurrentFrame(into: cur, prefs: prefs, applyLayout: { self.applyPlacement(placement, to: cur) }) {
             lastRenderTimestamp = CACurrentMediaTime()
             forceNextRender = false
         } else {
@@ -669,6 +680,8 @@ final class OverlayCoordinator {
             currentPanelOrigin = placement.origin
             lastOriginPanelNum = panel.windowNumber
             panel.applyOriginIfNeeded(placement.origin)
+        } else {
+            panel.syncPendingBoundsInTransaction()
         }
     }
 
@@ -727,7 +740,7 @@ final class OverlayCoordinator {
 
             let prefs = preferences
             let shouldPollTyping = prefs.hideTyping && !follower.typingHidden && follower.idleDuration > 0.2
-            let sample = overrideSample ?? inputMonitor.sample(dt: dt, shouldPollTyping: shouldPollTyping)
+            let sample = overrideSample ?? inputMonitor.sample(shouldPollTyping: shouldPollTyping)
 
             var switchedScreen: ScreenPanelManager.CachedScreen?
             var previousPanelToHide: CatPanel?
@@ -828,11 +841,13 @@ final class OverlayCoordinator {
                 soundEngine.syncLoops(state: desiredLoopState, coat: prefs.coat, allowSleepLoop: sleepWithin14s)
             }
 
-            let placement = computeWindowPlacement(panel: curPanel, screen: screenManager.activeScreenInfo, forceTight: switchedScreen != nil)
+            let placement = computeWindowPlacement(panel: curPanel, screen: screenManager.activeScreenInfo, forceTight: switchedScreen != nil || forceNextRender)
 
             let maxHz = screenManager.activeScreenInfo?.maxHz ?? 60
             let isResting = (follower.state == .sleep || follower.state == .lieDown)
             let active = follower.activePaw != nil
+                || follower.isMeowing
+                || follower.state == .wake
                 || yarnPanel.isMoving
                 || shrinkAnimating
                 || follower.state == .walk || follower.state == .run
@@ -867,18 +882,19 @@ final class OverlayCoordinator {
                 || abs(sample.scrollDelta) > 0.01
                 || sample.volumeChanged != nil
                 || follower.activePaw != nil
+                || follower.isMeowing
                 || yarnPanel.isMoving
                 || follower.state != prevFollowerState
                 || movedMeaningfully
                 || abs(follower.typingAlpha - prevTypingAlpha) > 0.002
 
             if switchedScreen != nil {
-                curPanel.metalView.syncBackingScale(explicitScale: screenScale)
+                curPanel.metalView.prepareDrawableSize(curPanel.cachedSize, explicitScale: screenScale)
             }
             let targetAlpha = resolvedPanelAlpha
             let needAlphaUpdate = (targetAlpha == 0 && lastAppliedPanelAlpha != 0) || abs(targetAlpha - lastAppliedPanelAlpha) > 0.002
             if follower.typingAlpha > 0.01 && Self.shouldRenderFrame(now: now, lastRender: lastRenderTimestamp, targetHz: targetHz, immediate: needImmediateRender) {
-                curPanel.metalView.syncBackingScale(explicitScale: screenScale)
+                curPanel.metalView.prepareDrawableSize(curPanel.cachedSize, explicitScale: screenScale)
                 // 位置、alpha、切屏旧面板隐藏与 PointerOverlay 子层全部绑定同一 CATransaction 原子呈递
                 let presented = renderCurrentFrame(into: curPanel, prefs: prefs) {
                     self.applyPlacement(placement, to: curPanel)
