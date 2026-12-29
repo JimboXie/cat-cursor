@@ -28,7 +28,7 @@ struct SDFUniforms {
     float4 colorsRim;
     float4 colorsSticker;
     float4 viewScale;     // viewHalfW, viewHalfH, centerOffsetX, centerOffsetY
-    float4 drawFlags;     // renderScale, rimWidthLogic, showRim, reserved
+    float4 drawFlags;     // renderScale, rimWidthLogic, showRim, sharpEar
     float4 totalBounds;   // minX, minY, maxX, maxY（整猫线段并集包围盒）
     float4 shadowBounds;  // minX, minY, maxX, maxY（地面投影 pG 空间包围盒）
 };

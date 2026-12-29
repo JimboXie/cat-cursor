@@ -133,7 +133,7 @@ struct SDFUniforms {
     var colorsSticker: V4
     /// x=viewHalfW(逻辑), y=viewHalfH(逻辑), z=centerOffsetX(逻辑), w=centerOffsetY(逻辑)
     var viewScale: V4
-    /// x=renderScale(用于耳/轮廓线宽计算), y=rimWidthLogic, z=showRim(0/1), w=reserved
+    /// x=renderScale(用于耳/轮廓线宽计算), y=rimWidthLogic, z=showRim(0/1), w=sharpEar(0/1)
     var drawFlags: V4
     /// x=minX, y=minY, z=maxX, w=maxY（整猫线段并集包围盒，供本体与内轮廓早退）
     var totalBounds: V4
