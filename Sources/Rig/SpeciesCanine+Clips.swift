@@ -192,7 +192,9 @@ extension SpeciesCanine {
             case .run:     freq = 2;  amp = 0.20; env = 1
             case .sit:     freq = 10; amp = 0.36; env = 1
             case .loading: freq = 5;  amp = 0.26; env = 1
-            case .stretch: freq = 8;  amp = 0.50; env = 1
+            case .drag:    freq = 8;  amp = 0.50; env = 1
+            case .stretch: freq = 6;  amp = 0.24; env = plateau(t, 0.20, 0.84, 0.08)
+            case .play:    freq = 9;  amp = 0.42; env = 1
             case .purr360: freq = 12; amp = 0.60; env = plateau(t, 0.05, 0.97, 0.06)
             case .wake:    freq = 20; amp = 0.40; env = plateau(t, 0.46, 1.0, 0.06)
             case .lieDown: freq = 14; amp = 0.30; env = plateau(t, 0.02, 0.26, 0.06)
@@ -312,8 +314,21 @@ extension SpeciesCanine {
             flareEars(&p, 0.75 * w, 0.75 * w)
             p.earL.pitch *= (1.0 - w); p.earR.pitch *= (1.0 - w)
             pant(&p, plateau(t, 0.6, 0.87, 0.04), t, 14)
-        case .stretch:
+        case .drag:
             applyStretch(&p, t: t, liftY: liftY)
+        case .stretch:
+            let w = plateau(t, 0.18, 0.84, 0.10)
+            p.earL.pitch = 0.06; p.earR.pitch = 0.06
+            flareEars(&p, 0.14 * w, 0.14 * w)
+            wagTail(&p, t, 3, 20 * CatMath.deg * w)
+        case .play:
+            wagTail(&p, t, 5, 28 * CatMath.deg)
+            pant(&p, 0.55, t, 4)
+            if abs(p.root.roll) > 1.2 {
+                flareEars(&p, 0.28, 0.28, pitch: 0.1)
+            } else {
+                flareEars(&p, 0.12, 0.12)
+            }
         case .meow:
             p = cachedIdle0
             applyBreedTrait(&p, species: species, clip: .idle, t: 0)

@@ -550,6 +550,17 @@ enum SpeciesHamster {
             }
             tuck(&p.legFL); tuck(&p.legFR); tuck(&p.legBL); tuck(&p.legBR)
             return p
+        case .play:
+            var p = base
+            // 仓鼠短腿适配：翻肚皮蹬腿时收紧后腿蹬幅防止过伸
+            if abs(p.root.roll) > 1.2 {
+                p.legBL.y *= 0.75
+                p.legBR.y *= 0.75
+                p.legBL.z *= 0.75
+                p.legBR.z *= 0.75
+            }
+            p.tail.wave = 0.35 + 0.2 * abs(sin(CatMath.tau * 3 * t))
+            return p
         default:
             return base
         }

@@ -81,9 +81,16 @@ enum DiagnosticsRunner {
         return 0
     }
 
-    /// 离线渲染 4×4 全 16 动作与全部特效视觉验收图
+    /// 离线渲染全部动作与特效视觉验收图（动态分行覆盖 ClipId.allCases）
     static func dumpActions(to path: String) -> Int32 {
-        let cell = 240, cols = 4, rows = 4
+        let items: [(ClipId, Float, CoatId)] = [
+            (.idle,     0.2,  .black),  (.walk,     0.25, .orange), (.run,      0.30, .orange), (.sit,      0.1,  .black),
+            (.loading,  0.35, .black),  (.lieDown,  0.65, .orange), (.sleep,    0.35, .black),  (.wake,     0.55, .orange),
+            (.pawLeft,  0.46, .black),  (.pawRight, 0.46, .orange), (.pawBoth,  0.46, .black),  (.spinFall, 0.68, .orange),
+            (.purr360,  0.45, .black),  (.drag,     0.30, .orange), (.stretch,  0.50, .black),  (.meow,     0.40, .black),
+            (.roll,     0.35, .orange),
+        ]
+        let cell = 240, cols = 4, rows = (items.count + cols - 1) / cols
         let totalW = cell * cols, totalH = cell * rows
         let solver = SkeletonSolver()
         let frame = SolvedCatFrame()
@@ -91,16 +98,10 @@ enum DiagnosticsRunner {
         ctx.setFillColor(red: 0.925, green: 0.925, blue: 0.918, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
-        let items: [(ClipId, Float, CoatId)] = [
-            (.idle,     0.2,  .black),  (.walk,     0.25, .orange), (.run,      0.30, .orange), (.sit,      0.1,  .black),
-            (.loading,  0.35, .black),  (.lieDown,  0.65, .orange), (.sleep,    0.35, .black),  (.wake,     0.55, .orange),
-            (.pawLeft,  0.46, .black),  (.pawRight, 0.46, .orange), (.pawBoth,  0.46, .black),  (.spinFall, 0.68, .orange),
-            (.purr360,  0.45, .black),  (.stretch,  0.2,  .orange), (.meow,     0.40, .black),  (.roll,     0.35, .orange),
-        ]
         for (idx, item) in items.enumerated() {
             let r = idx / cols
             let c = idx % cols
-            var pose = CatClips.sample(item.0, t: item.1, heading: -38 * CatMath.deg)
+            var pose = CatClips.sample(item.0, t: item.1, animal: item.2.speciesId, heading: -38 * CatMath.deg, liftY: item.0 == .drag ? 10 : 0)
             if item.0 != .purr360 && item.0 != .spinFall {
                 pose.root.yaw = CatMath.wrapAngle(pose.root.yaw - 38 * CatMath.deg)
             } else {
@@ -117,7 +118,102 @@ enum DiagnosticsRunner {
             }
         }
         guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
-        print("已导出 16 动作全特效验收图: \(path) (\(totalW)x\(totalH))")
+        print("已导出 \(items.count) 动作全特效验收图: \(path) (\(totalW)x\(totalH))")
+        return 0
+    }
+
+    /// 离线渲染 4 物种 × 4 玩具 = 16 格专属道具与玩耍姿态视觉验收图
+    static func dumpToys(to path: String) -> Int32 {
+        let coats: [CoatId] = [.black, .dog, .hamster, .rabbit]
+        let toys: [(PlayToyKind, Float)] = [
+            (.pounce, 3.30), // 摁住猎物晃头开心眼
+            (.bat,    3.45), // 第 4 拍双爪跃扑悬空道具
+            (.kick,   3.40), // 四脚朝天抱怀蹬腿
+            (.bounce, 3.55), // 第 5 拍拍高弹起抬头仰望
+        ]
+        let cell = 240, cols = 4, rows = 4
+        let totalW = cell * cols, totalH = cell * rows
+        let solver = SkeletonSolver()
+        let frame = SolvedCatFrame()
+        guard let (ctx, _) = makeSRGBContext(width: totalW, height: totalH) else { return 1 }
+        ctx.setFillColor(red: 0.933, green: 0.933, blue: 0.922, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        for (r, coat) in coats.enumerated() {
+            for (c, item) in toys.enumerated() {
+                let heading: Float = -32.0 * CatMath.deg
+                var pose = CatClips.samplePlay(toy: item.0, time: item.1, animal: coat.speciesId, heading: heading)
+                pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + heading)
+                let playState = PlayRenderState(toy: item.0, time: item.1, show: 1.0, heading: heading)
+                let room = coat.spec.roomScale
+                let halfH: Float = 86.0 * max(1.0, room * 0.92)
+                solver.solve(
+                    pose: pose,
+                    coat: coat.config,
+                    renderScale: 1.25 / max(1.0, room * 0.92),
+                    highDetail: true,
+                    gridRes: CatRenderer.liveGridRes,
+                    viewScale: V4(halfH, halfH, 0, -36),
+                    playState: playState,
+                    out: frame
+                )
+                if let img = CatRenderer.renderToCGImage(frame, pixelSize: cell) {
+                    ctx.draw(img, in: CGRect(x: c * cell, y: (rows - 1 - r) * cell, width: cell, height: cell))
+                }
+            }
+        }
+        guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
+        print("已导出 16 格物种专属玩具验收图: \(path) (\(totalW)x\(totalH))")
+        return 0
+    }
+
+    /// 离线渲染 2×3 六种元素动作特效主题视觉验收图（奔跑尾流 + 点击爆发瞬间）
+    static func dumpElementFX(to path: String) -> Int32 {
+        let items: [(ElementFXTheme, CoatId)] = [
+            (.lightning, .black),
+            (.fire,      .orange),
+            (.frost,     .rabbit),
+            (.quake,     .dog),
+            (.shadow,    .pug),
+            (.stardust,  .hamster),
+        ]
+        let cell = 240, cols = 3, rows = 2
+        let totalW = cell * cols, totalH = cell * rows
+        let solver = SkeletonSolver()
+        let frame = SolvedCatFrame()
+        guard let (ctx, _) = makeSRGBContext(width: totalW, height: totalH) else { return 1 }
+        ctx.setFillColor(red: 0.933, green: 0.933, blue: 0.922, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        for (idx, item) in items.enumerated() {
+            let r = idx / cols
+            let c = idx % cols
+            let sim = ElementFXSim()
+            sim.emitThemePreviewBurst(theme: item.0)
+            for _ in 0..<12 {
+                sim.step(dt: 0.016, theme: item.0, state: .run, speed: 260, deltaScreenPt: CGPoint(x: 4.0, y: 0), effScale: 1.25, typingHidden: false, typingSteppedAside: false)
+            }
+            var pose = CatClips.sample(.run, t: 0.30, animal: item.1.speciesId, heading: 55 * CatMath.deg)
+            pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + 55 * CatMath.deg)
+            let room = item.1.spec.roomScale
+            let halfH: Float = 86.0 * max(1.0, room * 0.92)
+            solver.solve(
+                pose: pose,
+                coat: item.1.config,
+                renderScale: 1.25 / max(1.0, room * 0.92),
+                highDetail: true,
+                gridRes: CatRenderer.liveGridRes,
+                viewScale: V4(halfH, halfH, 0, -36),
+                elementFXTheme: item.0,
+                elementParticles: sim.activeParticles,
+                out: frame
+            )
+            if let img = CatRenderer.renderToCGImage(frame, pixelSize: cell) {
+                ctx.draw(img, in: CGRect(x: c * cell, y: (rows - 1 - r) * cell, width: cell, height: cell))
+            }
+        }
+        guard let outImg = ctx.makeImage(), savePNG(outImg, to: path) else { return 1 }
+        print("已导出 6 种元素特效验收图: \(path) (\(totalW)x\(totalH))")
         return 0
     }
 
@@ -414,14 +510,17 @@ enum DiagnosticsRunner {
         check(hitSeen, "左键点击 100ms 内即触发 hit 落爪回调")
         for _ in 0..<25 { f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true) }
 
-        var sawSit = false, sawLie = false, sawSleep = false
-        for _ in 0..<320 {
+        var sawSit = false, sawStretch = false, sawPlay = false, sawLie = false, sawSleep = false
+        let idleSteps = Int(ceil((Follower.sleepAfter + 4.0) / 0.02))
+        for _ in 0..<idleSteps {
             f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true)
             if f.state == .sit { sawSit = true }
+            if f.state == .stretch { sawStretch = true }
+            if f.state == .play { sawPlay = true }
             if f.state == .lieDown { sawLie = true }
             if f.state == .sleep { sawSleep = true }
         }
-        check(sawSit && sawLie && sawSleep, "闲置完整链路 sit(\(sawSit)) -> lieDown(\(sawLie)) -> sleep(\(sawSleep))")
+        check(sawSit && (sawStretch || sawPlay) && sawLie && sawSleep, "闲置完整链路 sit(\(sawSit)) -> stretch/play(\(sawStretch)/\(sawPlay)) -> lieDown(\(sawLie)) -> sleep(\(sawSleep))")
 
         sample.position = CGPoint(x: 440, y: 400)
         f.step(dt: 0.02, sample: sample, scale: 1.16, hideTyping: true)
@@ -541,7 +640,8 @@ enum DiagnosticsRunner {
         }
         let slowSitWalk = enteredSit && (fSlow.state == .walk)
         var enteredSleep = false
-        for _ in 0..<600 {
+        let sleepSteps120 = Int(ceil((Follower.sleepAfter + 4.5) / dt120))
+        for _ in 0..<sleepSteps120 {
             fSlow.step(dt: dt120, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
             if fSlow.state == .sleep { enteredSleep = true; break }
         }
@@ -876,7 +976,7 @@ enum DiagnosticsRunner {
         let reDashFinalDist = abs(targetX - fReDash.catPos.x)
         check(enteredBrake && maxReDashSpd > 1000.0 && reDashFinalDist < 65.0, "刹车区再甩鼠标解除锁存重新提速追回 (entered=\(enteredBrake), maxSpd=\(Int(maxReDashSpd))pt/s, final=\(String(format: "%.1f", reDashFinalDist))pt)")
 
-        // 31. maxUnifiedVerts=16384 容量校验 + SystemVolumeWatcher 异步两轮启停生命周期校验
+        // 31. maxUnifiedVerts=24576 容量校验 + SystemVolumeWatcher 异步两轮启停生命周期校验
         let watcherQ = DispatchQueue(label: "catcursor.test.vol")
         let watcher = SystemVolumeWatcher()
         watcher.start(queue: watcherQ) { _ in }
@@ -885,7 +985,7 @@ enum DiagnosticsRunner {
         watcher.start(queue: watcherQ) { _ in }
         watcherQ.sync {}
         watcher.stop()
-        check(CatRenderer.maxUnifiedVerts == 16384 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=16384 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
+        check(CatRenderer.maxUnifiedVerts == 24576 && peakVerts <= CatRenderer.maxUnifiedVerts && !watcher.isWatching, "maxUnifiedVerts=24576 容量安全且 SystemVolumeWatcher 两轮启停无崩溃")
 
         // 32. RenderSlotPool 确定性乱序归还防踩踏 + 4 线程 2,000 次互斥压测
         let detPool = RenderSlotPool(count: 2)
@@ -1436,7 +1536,8 @@ enum DiagnosticsRunner {
         let f5a = Follower(), f5b = Follower()
         f5a.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
         f5b.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
-        for _ in 0..<240 {
+        let sleepSteps54 = Int(ceil((Follower.sleepAfter + 4.0) / 0.02))
+        for _ in 0..<sleepSteps54 {
             f5a.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
             f5b.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
         }
@@ -1450,7 +1551,7 @@ enum DiagnosticsRunner {
 
         let fJitter = Follower()
         fJitter.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
-        for _ in 0..<240 {
+        for _ in 0..<sleepSteps54 {
             fJitter.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
         }
         let idleBeforeJitter = fJitter.idleDuration
@@ -1604,7 +1705,8 @@ enum DiagnosticsRunner {
         // 62. Follower 打字锚点/睡眠微抖锁位 + YarnPhysics 重合拍击向 -Y 且双屏接缝可穿透
         let fTyp = Follower()
         fTyp.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
-        for _ in 0..<240 {
+        let sleepSteps62 = Int(ceil((Follower.sleepAfter + 4.0) / 0.02))
+        for _ in 0..<sleepSteps62 {
             fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: true)
         }
         let posBeforeMicro = fTyp.catPos
@@ -1640,7 +1742,7 @@ enum DiagnosticsRunner {
             return 1
         }
         let t63Prefs = Preferences(defaults: t63Defaults)
-        t63Prefs.hideTyping = true
+        t63Prefs.typingAvoidance = .hide
         t63Prefs.hideNativeCursor = false
         t63Prefs.soundEnabled = true
         t63Prefs.volume = 0.0
@@ -1649,7 +1751,8 @@ enum DiagnosticsRunner {
         t63OC.start()
         let curPtr = NSEvent.mouseLocation
         t63OC.follower.reset(at: curPtr, scale: 1.16)
-        for _ in 0..<240 {
+        let sleepSteps63 = Int(ceil((Follower.sleepAfter + 4.0) / 0.02))
+        for _ in 0..<sleepSteps63 {
             t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr), scale: 1.16, hideTyping: true)
         }
         t63Snd.syncLoops(state: .sleep, coat: .black, allowSleepLoop: true)
@@ -2417,7 +2520,8 @@ enum DiagnosticsRunner {
         let f95 = Follower()
         let p95 = CGPoint(x: 400, y: 400)
         f95.reset(at: p95, scale: 1.16)
-        for _ in 0..<240 {
+        let steps95 = Int(ceil((Follower.sleepAfter + 3.5) / 0.02))
+        for _ in 0..<steps95 {
             f95.step(dt: 0.02, sample: MouseSample(position: p95), scale: 1.16, hideTyping: false)
         }
         var volSample95 = MouseSample(position: p95)
@@ -2542,6 +2646,515 @@ enum DiagnosticsRunner {
             && SoundEngine.speciesLabels(for: .hamster).loud.contains("squeak1~4")
             && SoundEngine.speciesLabels(for: .pug).loud.contains("arf1~3")
         check(specLabelsOk, "SoundEngine.speciesLabels 全 7 物种元数据校验通过")
+
+        // 102. 全 8 物种 × 全 17 动作（含 .drag 与新 .stretch）压测零 NaN 且未超上限
+        do {
+            let s102 = SkeletonSolver()
+            let f102 = SolvedCatFrame()
+            var peakEl = 0, peakSeg = 0, peakV = 0
+            var nan102 = false
+            for c in CoatId.allCases {
+                for id in ClipId.allCases {
+                    let p = CatClips.sample(id, t: 0.45, animal: c.speciesId, liftY: id == .drag ? 12 : 0)
+                    s102.solve(pose: p, coat: c.config, renderScale: 1.16, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(110, 110, 0, -34), out: f102)
+                    peakEl = max(peakEl, f102.ellipsoids.count)
+                    peakSeg = max(peakSeg, f102.segments.count)
+                    peakV = max(peakV, f102.backFXVertices.count + f102.stripeVertices.count + f102.faceVertices.count + f102.frontFXVertices.count)
+                    if !f102.uniforms.totalBounds.x.isFinite || !f102.uniforms.totalBounds.y.isFinite { nan102 = true }
+                }
+            }
+            check(
+                ClipId.allCases.count == 18 && !nan102 && peakEl <= SkeletonSolver.maxEllipsoids && peakSeg <= CatRenderer.maxSegments && peakV <= CatRenderer.maxUnifiedVerts,
+                "全 8 物种×18 动作（含 .drag / .stretch / .play）压测零 NaN 且未超限 (el=\(peakEl), seg=\(peakSeg), verts=\(peakV))"
+            )
+        }
+
+        // 103. PoseDynamics 弹簧平滑、转向倾侧、加减速推力、旋转直通、黑名单零污染与深睡不震荡
+        do {
+            var dyn = PoseDynamics()
+            var basePose = CatClips.idle(0)
+            basePose.hamCheek = 0.77
+            basePose.rabTip = 0.55
+            basePose.tail.wave = 0.66
+            basePose.eyes.open = 0.31
+            dyn.snap(to: basePose)
+
+            var movedGoal = basePose
+            movedGoal.head.y += 14.0
+            let firstStep = dyn.step(goal: movedGoal, clip: .walk, dt: 0.016, animDt: 0.016)
+            let smoothedOk = firstStep.head.y > basePose.head.y && firstStep.head.y < movedGoal.head.y
+            let blacklistOk = firstStep.hamCheek == 0.77 && firstStep.rabTip == 0.55 && firstStep.tail.wave == 0.66 && firstStep.eyes.open == 0.31
+
+            var inertiaPose = CatClips.run(0.25)
+            let origYaw = inertiaPose.head.yaw
+            let origTailSide = inertiaPose.tail.side
+            let origHeadZ = inertiaPose.head.z
+            PoseDynamics.applyMotionInertia(to: &inertiaPose, state: .run, turnRate: 10.0, push: 0.8)
+            let inertiaOk = inertiaPose.head.yaw > origYaw && inertiaPose.tail.side < origTailSide && inertiaPose.head.z > origHeadZ
+
+            var rollGoal = CatClips.roll(0.5)
+            rollGoal.root.pitch = 3.14 * 3.0
+            let rollOut = dyn.step(goal: rollGoal, clip: .roll, dt: 0.016, animDt: 0.016)
+            let rollPassThrough = abs(rollOut.root.pitch - rollGoal.root.pitch) < 1e-4
+
+            let sleepOut = dyn.step(goal: CatClips.sleep(0.2), clip: .sleep, dt: 0.05, animDt: 0.20)
+            let sleepDirect = abs(sleepOut.head.y - CatClips.sleep(0.2).head.y) < 1e-4
+
+            dyn.kickOnTransition(from: .run, to: .idle)
+            let afterKick = dyn.step(goal: CatClips.idle(0), clip: .idle, dt: 0.016, animDt: 0.016)
+            let squashKickOk = afterKick.root.squash < 1.0 && afterKick.root.squash >= 0.82
+
+            check(
+                smoothedOk && blacklistOk && inertiaOk && rollPassThrough && sleepDirect && squashKickOk,
+                "PoseDynamics 弹簧平滑/黑名单零污染/惯性/旋转直通/深睡直通/挤压冲量通过 (sm=\(smoothedOk), bl=\(blacklistOk), in=\(inertiaOk), roll=\(rollPassThrough), slp=\(sleepDirect), sq=\(squashKickOk))"
+            )
+        }
+
+        // 104. .drag 与静置 .stretch 拆分闭环 + 移动打断 .stretch
+        do {
+            let f104 = Follower()
+            f104.forcePlayOverStretchForTest = false
+            let p104 = CGPoint(x: 500, y: 400)
+            f104.reset(at: p104, scale: 1.16)
+            // 拖拽 0.35s 进入 .drag，松手回 .idle
+            for _ in 0..<25 {
+                f104.step(dt: 0.016, sample: MouseSample(position: p104, leftHeld: true), scale: 1.16, typingAvoidance: .off)
+            }
+            let enteredDrag = (f104.state == .drag)
+            f104.step(dt: 0.016, sample: MouseSample(position: p104, leftHeld: false), scale: 1.16, typingAvoidance: .off)
+            let leftDrag = (f104.state == .idle)
+
+            // 静置触发 sit -> stretch -> sit -> lieDown -> sleep
+            var stretchSeen = false
+            var backToSit = false
+            for _ in 0..<500 {
+                f104.step(dt: 0.02, sample: MouseSample(position: p104), scale: 1.16, typingAvoidance: .off)
+                if f104.state == .stretch { stretchSeen = true }
+                if stretchSeen && f104.state == .sit { backToSit = true; break }
+            }
+            // 再次进入 stretch 后移动超过 sitWakePx 立即打断
+            let f104b = Follower()
+            f104b.forcePlayOverStretchForTest = false
+            f104b.reset(at: p104, scale: 1.16)
+            for _ in 0..<260 {
+                f104b.step(dt: 0.02, sample: MouseSample(position: p104), scale: 1.16, typingAvoidance: .off)
+                if f104b.state == .stretch { break }
+            }
+            let inStretch = (f104b.state == .stretch)
+            f104b.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: p104.x + 12, y: p104.y)), scale: 1.16, typingAvoidance: .off)
+            let interrupted = inStretch && (f104b.state == .idle)
+            check(
+                enteredDrag && leftDrag && stretchSeen && backToSit && interrupted,
+                ".drag 与静置 .stretch 拆分闭环及移动打断通过 (drag=\(enteredDrag), rel=\(leftDrag), str=\(stretchSeen), back=\(backToSit), int=\(interrupted))"
+            )
+        }
+
+        // 105. SoundEngine 拖拽音效绑定 .drag，静置 .stretch 零发声
+        do {
+            let s105 = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.0))
+            s105.onStateChange(.stretch, prev: .sit)
+            s105.onStateChange(.sit, prev: .stretch)
+            Thread.sleep(forTimeInterval: 0.08)
+            let stretchSilent = !s105.playedShortKeysForTest.contains("rub") && !s105.playedShortKeysForTest.contains("drop")
+            s105.onStateChange(.drag, prev: .idle)
+            s105.onStateChange(.idle, prev: .drag)
+            Thread.sleep(forTimeInterval: 0.08)
+            let dragPlayed = s105.playedShortKeysForTest.contains("rub") && s105.playedShortKeysForTest.contains("drop")
+            s105.stopAll(wait: true)
+            check(stretchSilent && dragPlayed, "SoundEngine rub/drop 仅绑定 .drag 且静置 .stretch 静音通过 (silent=\(stretchSilent), drag=\(dragPlayed))")
+        }
+
+        // 106. Preferences TypingAvoidanceMode 三态升级迁移校验
+        do {
+            let suiteA = "local.catcursor.t106a"
+            let suiteB = "local.catcursor.t106b"
+            let suiteC = "local.catcursor.t106c"
+            if let dA = makeIsolatedDefaults(suiteA), let dB = makeIsolatedDefaults(suiteB), let dC = makeIsolatedDefaults(suiteC) {
+                let pFresh = Preferences(defaults: dA)
+                dB.set(false, forKey: "catcursor.hideTyping")
+                let pOldOff = Preferences(defaults: dB)
+                dC.set(true, forKey: "catcursor.hideTyping")
+                let pOldOn = Preferences(defaults: dC)
+                let ok106 = (pFresh.typingAvoidance == .stepAside && pOldOff.typingAvoidance == .off && pOldOn.typingAvoidance == .stepAside)
+                dA.removePersistentDomain(forName: suiteA)
+                dB.removePersistentDomain(forName: suiteB)
+                dC.removePersistentDomain(forName: suiteC)
+                check(ok106, "Preferences 打字避让三态迁移校验通过 (fresh=\(pFresh.typingAvoidance), oldOff=\(pOldOff.typingAvoidance), oldOn=\(pOldOn.typingAvoidance))")
+            } else {
+                check(false, "无法创建 t106 测试 UserDefaults suite")
+            }
+        }
+
+        // 107. 打字 .stepAside 完整闭环（防越屏、不透明、持续抑制、停敲3s解除自然挂机、移动归位、深睡不唤醒）
+        do {
+            let f107 = Follower()
+            let scr = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let anchor = CGPoint(x: 1400, y: 400) // 贴近右边缘，应自动选左侧且不越界
+            f107.reset(at: anchor, scale: 1.16)
+            for _ in 0..<25 {
+                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+            }
+            f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: 1), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+            let enteredAside = f107.typingSteppedAside && f107.typingActiveInStepAside && !f107.typingHidden && f107.typingAlpha == 1.0
+            let safeTarget = f107.typingAsideTargetForTest
+            let inBounds = safeTarget.x >= scr.minX + 60 && safeTarget.x <= scr.maxX - 60 && safeTarget.x < anchor.x
+            // 持续打字 6s：应留在侧位坐下，抑制 stretch / play 与 sleep
+            var suppressedOk = true
+            for i in 0..<300 {
+                let kp = (i % 20 == 0) ? 1 : 0
+                f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: kp), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+                if f107.state == .stretch || f107.state == .play || f107.state == .lieDown || f107.state == .sleep { suppressedOk = false }
+            }
+            // 停敲满 3s 后解除抑制并自然进入挂机 -> sleep（仍留在侧位）
+            var releasedToRest = false
+            var naturalSleep = false
+            let releaseSleepSteps = Int(ceil((Follower.sleepAfter + 8.0) / 0.02))
+            for _ in 0..<releaseSleepSteps {
+                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+                if !f107.typingActiveInStepAside && f107.typingSteppedAside { releasedToRest = true }
+                if f107.state == .sleep { naturalSleep = true; break }
+            }
+            // 睡着后再敲键盘绝不唤醒
+            f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: 3), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+            let sleepNotWoken = (f107.state == .sleep)
+            // 移动超过 2pt 立刻退出侧移归位
+            f107.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: anchor.x - 10, y: anchor.y)), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+            let exitedOnMove = !f107.typingSteppedAside
+
+            check(
+                enteredAside && inBounds && suppressedOk && releasedToRest && naturalSleep && sleepNotWoken && exitedOnMove,
+                "打字 .stepAside 闭环通过 (enter=\(enteredAside), bnd=\(inBounds), sup=\(suppressedOk), rel=\(releasedToRest), slp=\(naturalSleep), stay=\(sleepNotWoken), exit=\(exitedOnMove))"
+            )
+        }
+
+        // 108. PointerOverlay 侧移放行原生光标 + 连按音量跳过前摇 + 设置页动态动作按钮数校验
+        do {
+            let po108 = PointerOverlay()
+            po108.update(dt: 0.016, pointer: CGPoint(x: 400, y: 400), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingHidden: false, typingStepAside: true, deferLayerCommit: false)
+            let asideOk108 = po108.isTypingStepAsideForTest && po108.appliedAlphaForTest == 0.0
+            po108.update(dt: 0.016, pointer: CGPoint(x: 420, y: 400), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingHidden: false, typingStepAside: false, deferLayerCommit: false)
+            let clearedAside108 = !po108.isTypingStepAsideForTest
+            po108.restore()
+
+            let f108 = Follower()
+            f108.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+            f108.triggerMeow(loud: 0.8)
+            for _ in 0..<20 {
+                f108.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, typingAvoidance: .off)
+            }
+            let beforeRetrigger = f108.meowTimerForTest
+            f108.triggerMeow(loud: 0.9)
+            let skippedIntro = beforeRetrigger > 0.13 && abs(f108.meowTimerForTest - 0.13) < 1e-4
+
+            let s108 = "local.catcursor.t108"
+            var pillCountOk = false
+            if let d108 = makeIsolatedDefaults(s108) {
+                autoreleasepool {
+                    let sc108 = SettingsWindowController(preferences: Preferences(defaults: d108), soundEngine: SoundEngine())
+                    pillCountOk = (sc108.actionPillCountForTest == ClipId.allCases.count)
+                    sc108.close()
+                }
+                d108.removePersistentDomain(forName: s108)
+            }
+            check(
+                asideOk108 && clearedAside108 && skippedIntro && pillCountOk,
+                "PointerOverlay 侧移放行、连按音量跳前摇与设置页动态按钮校验通过 (aside=\(asideOk108), clr=\(clearedAside108), skip=\(skippedIntro), pills=\(pillCountOk))"
+            )
+        }
+
+        // 109. 8 物种 × 4 玩具（32 组合）全周期压测：零 NaN、未超上限且生成有效矢量顶点
+        do {
+            let s109 = SkeletonSolver()
+            let f109 = SolvedCatFrame()
+            var peakEl = 0, peakSeg = 0, peakV = 0
+            var nanHit = false, allDrewToy = true
+            for c in CoatId.allCases {
+                for toy in PlayToyKind.allCases {
+                    var maxToyVerts = 0
+                    for phase in [Float(0.15), 0.45, 0.72] {
+                        let t = phase * toy.cycleDuration
+                        let h: Float = -32.0 * CatMath.deg
+                        var p = CatClips.samplePlay(toy: toy, time: t, animal: c.speciesId, heading: h)
+                        p.root.yaw = CatMath.wrapAngle(p.root.yaw + h)
+                        let playState = PlayRenderState(toy: toy, time: t, show: 1.0, heading: h)
+                        s109.solve(pose: p, coat: c.config, renderScale: 1.16, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(110, 110, 0, -34), playState: playState, out: f109)
+                        peakEl = max(peakEl, f109.ellipsoids.count)
+                        peakSeg = max(peakSeg, f109.segments.count)
+                        let tv = f109.backFXVertices.count + f109.frontFXVertices.count
+                        maxToyVerts = max(maxToyVerts, tv)
+                        peakV = max(peakV, tv + f109.stripeVertices.count + f109.faceVertices.count)
+                        if !f109.uniforms.totalBounds.x.isFinite || !f109.uniforms.totalBounds.y.isFinite { nanHit = true }
+                    }
+                    if maxToyVerts < 20 { allDrewToy = false }
+                }
+            }
+            check(
+                !nanHit && allDrewToy && peakEl <= SkeletonSolver.maxEllipsoids && peakSeg <= CatRenderer.maxSegments && peakV <= CatRenderer.maxUnifiedVerts,
+                "8 物种×4 玩具压测零 NaN、有效绘制且未超限 (el=\(peakEl), seg=\(peakSeg), verts=\(peakV), drew=\(allDrewToy))"
+            )
+        }
+
+        // 110. 快节奏挂机 .play 状态机闭环（1s 坐 -> 4.2s 玩 -> toyShow>0.9 -> 节拍回调 -> 回 sit 归零 -> 26s 睡）
+        do {
+            let f110 = Follower()
+            let p110 = CGPoint(x: 500, y: 400)
+            f110.forcePlayOverStretchForTest = true
+            f110.nextToyOverrideForTest = .bat
+            var beatCount = 0
+            f110.onPlayBeat = { _ in beatCount += 1 }
+            f110.reset(at: p110, scale: 1.16)
+            var sawSit = false, sawPlay = false, showHigh = false, returnedSit = false, sleptAfter = false
+            let maxSteps = Int(ceil((Follower.sleepAfter + 4.0) / 0.02))
+            for _ in 0..<maxSteps {
+                f110.step(dt: 0.02, sample: MouseSample(position: p110), scale: 1.16, typingAvoidance: .off)
+                if f110.state == .sit && !sawPlay { sawSit = true }
+                if f110.state == .play {
+                    sawPlay = true
+                    if f110.toyShow > 0.9 { showHigh = true }
+                }
+                if sawPlay && f110.state == .sit && f110.toyShow == 0 { returnedSit = true }
+                if returnedSit && f110.state == .sleep { sleptAfter = true; break }
+            }
+            check(
+                sawSit && sawPlay && showHigh && beatCount >= 3 && returnedSit && sleptAfter,
+                "快节奏挂机 .play 闭环通过 (sit=\(sawSit), play=\(sawPlay), show=\(showHigh), beats=\(beatCount), ret=\(returnedSit), sleep=\(sleptAfter))"
+            )
+        }
+
+        // 111. .play 即时打断（移动/点击/持续打字）且 toyShow 0.35s 内归零
+        do {
+            let f111 = Follower()
+            let p111 = CGPoint(x: 500, y: 400)
+            f111.forcePlayOverStretchForTest = true
+            f111.nextToyOverrideForTest = .kick
+            f111.reset(at: p111, scale: 1.16)
+            for _ in 0..<260 {
+                f111.step(dt: 0.02, sample: MouseSample(position: p111), scale: 1.16, typingAvoidance: .off)
+                if f111.state == .play && f111.toyShow > 0.85 { break }
+            }
+            let wasPlaying = (f111.state == .play)
+            f111.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: p111.x + 15, y: p111.y)), scale: 1.16, typingAvoidance: .off)
+            let leftOnMove = (f111.state != .play)
+            for _ in 0..<18 {
+                f111.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: p111.x + 15, y: p111.y)), scale: 1.16, typingAvoidance: .off)
+            }
+            let showCleared = (f111.toyShow == 0)
+            check(wasPlaying && leftOnMove && showCleared, ".play 移动打断且 toyShow 0.35s 内归零通过 (was=\(wasPlaying), left=\(leftOnMove), clr=\(showCleared))")
+        }
+
+        // 112. 桌面毛线球互斥：yarnPresent == true 全程抑制 .play 并按 yarnPresentSleepAfter 入睡
+        do {
+            let f112 = Follower()
+            let p112 = CGPoint(x: 500, y: 400)
+            f112.forcePlayOverStretchForTest = true
+            f112.reset(at: p112, scale: 1.16)
+            var neverPlayed = true, sawStretch = false, sleptEarly = false
+            for _ in 0..<600 {
+                f112.step(dt: 0.02, sample: MouseSample(position: p112), scale: 1.16, typingAvoidance: .off, yarnPresent: true)
+                if f112.state == .play { neverPlayed = false }
+                if f112.state == .stretch { sawStretch = true }
+                if f112.state == .sleep { sleptEarly = true; break }
+            }
+            check(neverPlayed && sawStretch && sleptEarly, "桌面毛线球互斥抑制 .play 并提前入睡通过 (noPlay=\(neverPlayed), stretch=\(sawStretch), sleep=\(sleptEarly))")
+        }
+
+        // 113. 挂机玩耍音效独立开关默认关闭且关闭态零唤醒音频引擎
+        do {
+            let s113Suite = "local.catcursor.t113"
+            if let d113 = makeIsolatedDefaults(s113Suite) {
+                let p113 = Preferences(defaults: d113)
+                let defaultOff = !p113.idlePlaySoundEnabled && !p113.audioSnapshot.idlePlaySoundEnabled
+                let snd113 = SoundEngine(initialConfig: p113.audioSnapshot)
+                snd113.playIdleToyBeat(accent: true)
+                Thread.sleep(forTimeInterval: 0.06)
+                let zeroWakeWhenOff = !snd113.isEngineAllocatedForTest && snd113.playedShortKeysForTest.isEmpty
+                snd113.applyConfig(enabled: true, volume: 0.0, idlePlaySoundEnabled: true)
+                snd113.playIdleToyBeat(accent: true)
+                Thread.sleep(forTimeInterval: 0.08)
+                let playedWhenOn = snd113.playedShortKeysForTest.contains("idleToy")
+                snd113.stopAll(wait: true)
+                d113.removePersistentDomain(forName: s113Suite)
+                check(defaultOff && zeroWakeWhenOff && playedWhenOn, "挂机玩耍音效独立开关默认关闭/零唤醒/开启播放通过 (def=\(defaultOff), zero=\(zeroWakeWhenOff), on=\(playedWhenOn))")
+            } else {
+                check(false, "无法创建 t113 测试 UserDefaults suite")
+            }
+        }
+
+        // 114. PreviewActionSequencer .play 30s 轮播全 4 种玩具且 4 大物种专属道具名正确
+        do {
+            let seq = PreviewActionSequencer(initialClip: .play)
+            var seenToys: Set<PlayToyKind> = []
+            for _ in 0..<600 {
+                _ = seq.step(dt: 0.049, heading: -32.0 * CatMath.deg)
+                if seq.currentClip == .play {
+                    seenToys.insert(seq.currentPlayToy)
+                }
+            }
+            let namesOk = PlayToyKind.pounce.chineseName(for: .cat) == "发条老鼠"
+                && PlayToyKind.kick.chineseName(for: .dog) == "大骨头"
+                && PlayToyKind.pounce.chineseName(for: .hamster) == "大瓜子"
+                && PlayToyKind.bat.chineseName(for: .rabbit) == "蒲公英"
+            check(seenToys.count == 4 && namesOk, "预览舞台 .play 30s 轮播全 4 种玩具且 4 大物种道具名正确 (toys=\(seenToys.count)/4, names=\(namesOk))")
+        }
+
+        // 115. 6 元素主题 × 满载 64 槽 + 复杂外观压测：零 NaN、未超 24576 且 .none O(1) 零顶点短路
+        do {
+            let s115 = SkeletonSolver()
+            let f115 = SolvedCatFrame()
+            var fullParticles: [ElementParticle] = []
+            for i in 0..<ElementFXSim.maxParticles {
+                let ang = Float(i) / Float(ElementFXSim.maxParticles) * CatMath.tau
+                fullParticles.append(ElementParticle(
+                    pos: V2(cos(ang) * 42, -32 + sin(ang) * 32),
+                    vel: .zero, age: 0.15, life: 0.5, size: 6.5,
+                    rot: ang, spin: 2.0, seed: Float(i % 10) / 10.0,
+                    kind: UInt8(i % 3), inFront: (i & 1) == 0
+                ))
+            }
+            var scratch115 = VectorFXScratch()
+            var backNone: [VectorVertex] = []
+            var frontNone: [VectorVertex] = []
+            ElementFXBuilder.build(theme: .none, particles: fullParticles, viewBounds: V4(-110, -146, 110, 74), scratch: &scratch115, backOut: &backNone, frontOut: &frontNone)
+            let noneShortCircuit = backNone.isEmpty && frontNone.isEmpty
+
+            var peakV = 0
+            var nanHit = false
+            var allDrewFX = true
+            let fxThemes: [ElementFXTheme] = [.lightning, .fire, .frost, .quake, .shadow, .stardust]
+            for theme in fxThemes {
+                let pose = CatClips.sample(.run, t: 0.25, animal: .rabbit, heading: -32 * CatMath.deg)
+                s115.solve(pose: pose, coat: CoatId.orange.config, renderScale: 1.16, highDetail: true, gridRes: CatRenderer.liveGridRes, viewScale: V4(110, 110, 0, -34), elementFXTheme: theme, elementParticles: fullParticles, out: f115)
+                let tv = f115.backFXVertices.count + f115.stripeVertices.count + f115.faceVertices.count + f115.frontFXVertices.count
+                peakV = max(peakV, tv)
+                if f115.backFXVertices.isEmpty && f115.frontFXVertices.isEmpty { allDrewFX = false }
+                if !f115.uniforms.totalBounds.x.isFinite { nanHit = true }
+            }
+            check(
+                noneShortCircuit && allDrewFX && !nanHit && peakV <= CatRenderer.maxUnifiedVerts,
+                "6 元素主题满载 64 槽压测零 NaN、未超上限且 .none 零开销短路通过 (none=\(noneShortCircuit), drew=\(allDrewFX), peakV=\(peakV)/\(CatRenderer.maxUnifiedVerts))"
+            )
+        }
+
+        // 116. ElementFXSim 省电红线校验（.idle/.play 可逸散；.sit/.lieDown/.sleep/.stepAside/.hide 禁发且 0.6s 内耗尽）
+        do {
+            let sim = ElementFXSim()
+            for _ in 0..<25 {
+                sim.step(dt: 0.04, theme: .stardust, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
+            }
+            let idleSpawned = sim.hasActiveParticles
+
+            sim.clear()
+            for _ in 0..<40 {
+                sim.step(dt: 0.04, theme: .fire, state: .sit, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
+                sim.step(dt: 0.04, theme: .fire, state: .sleep, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
+                sim.step(dt: 0.04, theme: .fire, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: true)
+            }
+            let silentInRest = !sim.hasActiveParticles
+
+            sim.emitThemePreviewBurst(theme: .frost)
+            let hadBurst = sim.hasActiveParticles
+            for _ in 0..<20 {
+                sim.step(dt: 0.04, theme: .frost, state: .sleep, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
+            }
+            let drainedFast = !sim.hasActiveParticles
+
+            sim.emitThemePreviewBurst(theme: .lightning)
+            sim.step(dt: 0.016, theme: .lightning, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: true, typingSteppedAside: false)
+            let clearedOnHide = !sim.hasActiveParticles
+            check(
+                idleSpawned && silentInRest && hadBurst && drainedFast && clearedOnHide,
+                "ElementFXSim 省电白名单/静息零新发/残留快速耗尽/隐身即清通过 (idle=\(idleSpawned), rest=\(silentInRest), burst=\(hadBurst), drain=\(drainedFast), hide=\(clearedOnHide))"
+            )
+        }
+
+        // 117. ElementFXBuilder 视口边缘 75%~95% 软淡出校验（>95% 零发射顶点，中心正常发射）
+        do {
+            let bounds = V4(-100, -100, 100, 100)
+            var sc117 = VectorFXScratch()
+            var bOut: [VectorVertex] = [], fOut: [VectorVertex] = []
+            let outsideP = ElementParticle(pos: V2(98, 0), vel: .zero, age: 0.1, life: 0.5, size: 6.0, rot: 0, spin: 0, seed: 0.7, kind: 2, inFront: true)
+            ElementFXBuilder.build(theme: .stardust, particles: [outsideP], viewBounds: bounds, scratch: &sc117, backOut: &bOut, frontOut: &fOut)
+            let clippedOk = bOut.isEmpty && fOut.isEmpty
+            let centerP = ElementParticle(pos: V2(0, 0), vel: .zero, age: 0.1, life: 0.5, size: 6.0, rot: 0, spin: 0, seed: 0.7, kind: 2, inFront: true)
+            ElementFXBuilder.build(theme: .stardust, particles: [centerP], viewBounds: bounds, scratch: &sc117, backOut: &bOut, frontOut: &fOut)
+            let centerOk = !fOut.isEmpty
+            check(clippedOk && centerOk, "ElementFXBuilder 边缘 >95% 零发射防硬切通过 (clipped=\(clippedOk), center=\(centerOk))")
+        }
+
+        // 118. Preferences.elementFX 默认 .none、持久化与非法值回退校验
+        do {
+            let s118 = "local.catcursor.t118"
+            if let d118 = makeIsolatedDefaults(s118) {
+                let pDef = Preferences(defaults: d118)
+                let defOk = (pDef.elementFX == .none)
+                pDef.elementFX = .shadow
+                let pReload = Preferences(defaults: d118)
+                let savedOk = (pReload.elementFX == .shadow)
+                d118.set("unknown_theme_xyz", forKey: "catcursor.elementFX")
+                let pBad = Preferences(defaults: d118)
+                let fallbackOk = (pBad.elementFX == .none)
+                d118.removePersistentDomain(forName: s118)
+                check(defOk && savedOk && fallbackOk, "Preferences.elementFX 默认关闭/持久化/非法回退通过 (def=\(defOk), saved=\(savedOk), fb=\(fallbackOk))")
+            } else {
+                check(false, "无法创建 t118 测试 UserDefaults suite")
+            }
+        }
+
+        // 119. SettingsWindowController 切换 elementFX 联动持久化与回调校验
+        do {
+            let s119 = "local.catcursor.t119"
+            if let d119 = makeIsolatedDefaults(s119) {
+                var cbFired = false
+                var savedTheme: ElementFXTheme = .none
+                autoreleasepool {
+                    let prefs119 = Preferences(defaults: d119)
+                    let sc119 = SettingsWindowController(preferences: prefs119, soundEngine: SoundEngine())
+                    sc119.onElementFXChanged = { cbFired = true }
+                    sc119.applyElementFX(.frost)
+                    savedTheme = prefs119.elementFX
+                    sc119.close()
+                }
+                d119.removePersistentDomain(forName: s119)
+                check(cbFired && savedTheme == .frost, "SettingsWindowController 切换动作特效联动与持久化通过 (cb=\(cbFired), theme=\(savedTheme))")
+            } else {
+                check(false, "无法创建 t119 测试 UserDefaults suite")
+            }
+        }
+
+        // 120. .stepAside 停敲 3s 后清醒期间持续轮询键盘（重新打字立刻打断玩耍）与统一停靠判定
+        do {
+            let pollSit = OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .sit, typingHidden: false, typingSteppedAside: true, idleDuration: 5.0)
+            let pollPlay = OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .play, typingHidden: false, typingSteppedAside: true, idleDuration: 10.0)
+            let noPollSleep = !OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .sleep, typingHidden: false, typingSteppedAside: true, idleDuration: 30.0)
+            let noPollLie = !OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .lieDown, typingHidden: false, typingSteppedAside: true, idleDuration: 27.0)
+            let noPollOff = !OverlayCoordinator.shouldPollTyping(mode: .off, state: .idle, typingHidden: false, typingSteppedAside: false, idleDuration: 5.0)
+            let noPollHidden = !OverlayCoordinator.shouldPollTyping(mode: .hide, state: .sit, typingHidden: true, typingSteppedAside: false, idleDuration: 5.0)
+
+            let f120 = Follower()
+            let scr120 = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let anchor120 = CGPoint(x: 500, y: 400)
+            f120.forcePlayOverStretchForTest = true
+            f120.reset(at: anchor120, scale: 1.16)
+            for _ in 0..<25 { f120.step(dt: 0.02, sample: MouseSample(position: anchor120), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120) }
+            f120.step(dt: 0.02, sample: MouseSample(position: anchor120, keyPresses: 1), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120)
+            let movingInitially = f120.isTypingSteppedAsideMoving
+            // 停敲直至进入 .play
+            var sawPlay120 = false
+            for _ in 0..<600 {
+                f120.step(dt: 0.02, sample: MouseSample(position: anchor120), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120)
+                if f120.state == .play { sawPlay120 = true; break }
+            }
+            let settledAtAside = !f120.isTypingSteppedAsideMoving
+            // 玩耍途中再次敲键：应立即打断 .play 并恢复 typingActiveInStepAside
+            f120.step(dt: 0.02, sample: MouseSample(position: anchor120, keyPresses: 1), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120)
+            let resumedTyping = f120.state == .sit && f120.typingActiveInStepAside
+
+            check(
+                pollSit && pollPlay && noPollSleep && noPollLie && noPollOff && noPollHidden
+                    && movingInitially && sawPlay120 && settledAtAside && resumedTyping,
+                ".stepAside 停敲后重新打字捕捉与统一停靠判定通过 (poll=\(pollSit && pollPlay && noPollSleep && noPollLie && noPollOff && noPollHidden), mv=\(movingInitially), play=\(sawPlay120), set=\(settledAtAside), res=\(resumedTyping))"
+            )
+        }
 
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0

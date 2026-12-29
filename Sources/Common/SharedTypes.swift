@@ -114,20 +114,156 @@ enum CoatId: String, CaseIterable {
     var bubbleWord: String { speciesId.bubbleWord }
 }
 
+/// 打字避让模式（关闭 / 侧移观看 / 透明隐身）
+enum TypingAvoidanceMode: String, CaseIterable {
+    case off
+    case stepAside
+    case hide
+
+    var displayName: String {
+        switch self {
+        case .off: return "关闭"
+        case .stepAside: return "侧移"
+        case .hide: return "隐身"
+        }
+    }
+}
+
+/// 挂机自主玩耍的 4 套共享动作类型（按物种映射 16 款专属道具）
+enum PlayToyKind: Int, CaseIterable {
+    case pounce = 0
+    case bat = 1
+    case kick = 2
+    case bounce = 3
+
+    var cycleDuration: Float {
+        switch self {
+        case .pounce: return 5.4
+        case .bat: return 4.0
+        case .kick: return 6.0
+        case .bounce: return 4.5
+        }
+    }
+
+    func chineseName(for species: AnimalSpeciesId) -> String {
+        if species.isCanine {
+            switch self {
+            case .pounce: return "小网球"
+            case .bat: return "悬空飞盘"
+            case .kick: return "大骨头"
+            case .bounce: return "弹力球"
+            }
+        } else if species == .hamster {
+            switch self {
+            case .pounce: return "大瓜子"
+            case .bat: return "晃动麦穗"
+            case .kick: return "大核桃"
+            case .bounce: return "小果子"
+            }
+        } else if species == .rabbit {
+            switch self {
+            case .pounce: return "蹦跳胡萝卜"
+            case .bat: return "蒲公英"
+            case .kick: return "大胡萝卜"
+            case .bounce: return "毛绒球"
+            }
+        } else {
+            switch self {
+            case .pounce: return "发条老鼠"
+            case .bat: return "逗猫棒羽毛"
+            case .kick: return "毛绒小鱼"
+            case .bounce: return "毛线球"
+            }
+        }
+    }
+}
+
+/// 挂机玩耍道具纯值渲染快照（由 Physics 传向 Rig，零堆分配）
+struct PlayRenderState: Equatable {
+    var toy: PlayToyKind
+    var time: Float
+    var show: Float
+    var heading: Float
+}
+
+/// 6 种动作联动元素特效主题（默认关闭）
+enum ElementFXTheme: String, CaseIterable {
+    case none
+    case lightning
+    case fire
+    case frost
+    case quake
+    case shadow
+    case stardust
+
+    var displayName: String {
+        switch self {
+        case .none: return "关闭"
+        case .lightning: return "闪电"
+        case .fire: return "火焰"
+        case .frost: return "冰霜"
+        case .quake: return "地震"
+        case .shadow: return "暗影"
+        case .stardust: return "星尘"
+        }
+    }
+
+    var accentHex: String {
+        switch self {
+        case .none: return "#8E8E93"
+        case .lightning: return "#F5C542"
+        case .fire: return "#F26A30"
+        case .frost: return "#5AC8FA"
+        case .quake: return "#B07D4F"
+        case .shadow: return "#7A4FD8"
+        case .stardust: return "#E598E8"
+        }
+    }
+}
+
+/// 紧凑元素特效粒子值类型（固定容量 64 槽，零堆分配）
+struct ElementParticle {
+    var pos: V2
+    var vel: V2
+    var age: Float
+    var life: Float
+    var size: Float
+    var rot: Float
+    var spin: Float
+    var seed: Float
+    /// 0=尾流/逸散, 1=爆发/冲击, 2=折弧/星芒
+    var kind: UInt8
+    var inFront: Bool
+}
+
 /// Overlay 层只读偏好协议（解除 Overlay -> App 反向依赖）
 protocol OverlayPreferencesProviding: AnyObject {
     var coat: CoatId { get }
     var hideNativeCursor: Bool { get }
+    var typingAvoidance: TypingAvoidanceMode { get }
     var hideTyping: Bool { get }
     var shrinkOnMenu: Bool { get }
     var scale: Float { get }
     var pauseInFullscreen: Bool { get }
+    var elementFX: ElementFXTheme { get }
+}
+
+extension OverlayPreferencesProviding {
+    var hideTyping: Bool { typingAvoidance != .off }
+    var elementFX: ElementFXTheme { .none }
 }
 
 /// 跨线程只读音频偏好快照（值类型，消除 Audio -> App 反向依赖）
 struct AudioSettingsSnapshot: Equatable {
     let soundEnabled: Bool
     let volume: Float
+    let idlePlaySoundEnabled: Bool
+
+    init(soundEnabled: Bool, volume: Float, idlePlaySoundEnabled: Bool = false) {
+        self.soundEnabled = soundEnabled
+        self.volume = volume
+        self.idlePlaySoundEnabled = idlePlaySoundEnabled
+    }
 }
 
 /// 拍爪侧枚举（下沉至 Common，解除 Audio -> Physics 反向依赖）

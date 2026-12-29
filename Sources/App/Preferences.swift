@@ -33,13 +33,15 @@ final class Preferences: OverlayPreferencesProviding {
         var enabled: Bool
         var coat: CoatId
         var hideNativeCursor: Bool
-        var hideTyping: Bool
+        var typingAvoidance: TypingAvoidanceMode
         var shrinkOnMenu: Bool
         var soundEnabled: Bool
         var volume: Float
+        var idlePlaySoundEnabled: Bool
         var scale: Float
         var pauseInFullscreen: Bool
         var theme: AppTheme
+        var elementFX: ElementFXTheme
     }
 
     private enum Key {
@@ -47,12 +49,15 @@ final class Preferences: OverlayPreferencesProviding {
         static let coat = "catcursor.coat"
         static let hideNativeCursor = "catcursor.hideNativeCursor"
         static let hideTyping = "catcursor.hideTyping"
+        static let typingAvoidance = "catcursor.typingAvoidance"
         static let shrinkOnMenu = "catcursor.shrinkOnMenu"
         static let soundEnabled = "catcursor.soundEnabled"
         static let volume = "catcursor.volume"
+        static let idlePlaySoundEnabled = "catcursor.idlePlaySoundEnabled"
         static let scale = "catcursor.scale"
         static let pauseInFullscreen = "catcursor.pauseInFullscreen"
         static let theme = "catcursor.theme"
+        static let elementFX = "catcursor.elementFX"
     }
 
     private let defaults: UserDefaults
@@ -82,12 +87,17 @@ final class Preferences: OverlayPreferencesProviding {
         }
     }
 
-    var hideTyping: Bool {
-        get { state.withLock { $0.hideTyping } }
+    var typingAvoidance: TypingAvoidanceMode {
+        get { state.withLock { $0.typingAvoidance } }
         set {
-            state.withLock { $0.hideTyping = newValue }
-            defaults.set(newValue, forKey: Key.hideTyping)
+            state.withLock { $0.typingAvoidance = newValue }
+            defaults.set(newValue.rawValue, forKey: Key.typingAvoidance)
         }
+    }
+
+    var hideTyping: Bool {
+        get { state.withLock { $0.typingAvoidance != .off } }
+        set { typingAvoidance = newValue ? .hide : .off }
     }
 
     var shrinkOnMenu: Bool {
@@ -103,6 +113,14 @@ final class Preferences: OverlayPreferencesProviding {
         set {
             state.withLock { $0.soundEnabled = newValue }
             defaults.set(newValue, forKey: Key.soundEnabled)
+        }
+    }
+
+    var idlePlaySoundEnabled: Bool {
+        get { state.withLock { $0.idlePlaySoundEnabled } }
+        set {
+            state.withLock { $0.idlePlaySoundEnabled = newValue }
+            defaults.set(newValue, forKey: Key.idlePlaySoundEnabled)
         }
     }
 
@@ -148,8 +166,16 @@ final class Preferences: OverlayPreferencesProviding {
         }
     }
 
+    var elementFX: ElementFXTheme {
+        get { state.withLock { $0.elementFX } }
+        set {
+            state.withLock { $0.elementFX = newValue }
+            defaults.set(newValue.rawValue, forKey: Key.elementFX)
+        }
+    }
+
     var audioSnapshot: AudioSettingsSnapshot {
-        state.withLock { AudioSettingsSnapshot(soundEnabled: $0.soundEnabled, volume: $0.volume) }
+        state.withLock { AudioSettingsSnapshot(soundEnabled: $0.soundEnabled, volume: $0.volume, idlePlaySoundEnabled: $0.idlePlaySoundEnabled) }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -165,17 +191,30 @@ final class Preferences: OverlayPreferencesProviding {
         }
         let initialCoat = defaults.string(forKey: Key.coat).flatMap(CoatId.init(rawValue:)) ?? .black
         let initialTheme = defaults.string(forKey: Key.theme).flatMap(AppTheme.init(rawValue:)) ?? .system
+        let initialElementFX = defaults.string(forKey: Key.elementFX).flatMap(ElementFXTheme.init(rawValue:)) ?? .none
+        let initialTypingAvoidance: TypingAvoidanceMode
+        if let rawMode = defaults.string(forKey: Key.typingAvoidance),
+           let parsed = TypingAvoidanceMode(rawValue: rawMode) {
+            initialTypingAvoidance = parsed
+        } else if defaults.object(forKey: Key.hideTyping) != nil && !defaults.bool(forKey: Key.hideTyping) {
+            initialTypingAvoidance = .off
+        } else {
+            // 全新安装或旧版默认开启用户统一升级为「侧移观看」
+            initialTypingAvoidance = .stepAside
+        }
         let initial = State(
             enabled: readBool(Key.enabled, default: true),
             coat: initialCoat,
             hideNativeCursor: readBool(Key.hideNativeCursor, default: true),
-            hideTyping: readBool(Key.hideTyping, default: true),
+            typingAvoidance: initialTypingAvoidance,
             shrinkOnMenu: readBool(Key.shrinkOnMenu, default: true),
             soundEnabled: readBool(Key.soundEnabled, default: true),
             volume: CatMath.clamp(readFloat(Key.volume, default: 0.8), 0.0, 1.0),
+            idlePlaySoundEnabled: readBool(Key.idlePlaySoundEnabled, default: false),
             scale: CatMath.clamp(readFloat(Key.scale, default: 1.16), 0.5, 1.5),
             pauseInFullscreen: readBool(Key.pauseInFullscreen, default: false),
-            theme: initialTheme
+            theme: initialTheme,
+            elementFX: initialElementFX
         )
         self.state = OSAllocatedUnfairLock(initialState: initial)
     }

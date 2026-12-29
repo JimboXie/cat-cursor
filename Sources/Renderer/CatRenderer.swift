@@ -44,7 +44,7 @@ final class CatRenderer {
     static let shared = CatRenderer(inflightCount: 2)
 
     static let liveGridRes = 160
-    static let maxUnifiedVerts = 16384
+    static let maxUnifiedVerts = 24576
     static let maxEllipsoids = SkeletonSolver.maxEllipsoids
     static let maxSegments = 260
     static let gpuCongestionThresholdSec: CFTimeInterval = 0.016

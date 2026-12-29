@@ -232,6 +232,275 @@ final class ThemeSegmentedControl: NSView {
     }
 }
 
+/// 三态文字胶囊分段切换器（关闭 / 侧移 / 隐身），风格与 ThemeSegmentedControl 保持统一
+final class TypingAvoidanceSegmentedControl: NSView {
+    private(set) var selectedMode: TypingAvoidanceMode
+    var onChange: ((TypingAvoidanceMode) -> Void)?
+
+    private let knobLayer = CALayer()
+    private var buttons: [NSButton] = []
+    private let options: [TypingAvoidanceMode] = [.off, .stepAside, .hide]
+    private let segWidth: CGFloat = 46
+
+    init(initial: TypingAvoidanceMode) {
+        self.selectedMode = initial
+        super.init(frame: NSRect(x: 0, y: 0, width: 144, height: 30))
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        knobLayer.cornerRadius = 12
+        knobLayer.borderWidth = 1
+        knobLayer.actions = ["bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "borderColor": NSNull()]
+        layer?.addSublayer(knobLayer)
+
+        for (idx, mode) in options.enumerated() {
+            let btn = NSButton(title: mode.displayName, target: self, action: #selector(onSegmentClicked(_:)))
+            btn.isBordered = false
+            btn.bezelStyle = .inline
+            btn.tag = idx
+            btn.font = .systemFont(ofSize: 11.8, weight: .medium)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(btn)
+            buttons.append(btn)
+        }
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 3 * segWidth + 6),
+            heightAnchor.constraint(equalToConstant: 30),
+        ])
+        for (idx, btn) in buttons.enumerated() {
+            NSLayoutConstraint.activate([
+                btn.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+                btn.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+                btn.widthAnchor.constraint(equalToConstant: segWidth),
+                btn.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3 + CGFloat(idx) * segWidth),
+            ])
+        }
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        refreshAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        updateKnobFrame()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    func setSelectedMode(_ mode: TypingAvoidanceMode) {
+        selectedMode = mode
+        updateKnobFrame()
+        refreshAppearance()
+    }
+
+    private func updateKnobFrame() {
+        let idx = options.firstIndex(of: selectedMode) ?? 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        knobLayer.frame = CGRect(x: 3 + CGFloat(idx) * segWidth, y: 3, width: segWidth, height: 24)
+        CATransaction.commit()
+    }
+
+    func refreshAppearance() {
+        guard let layer else { return }
+        layer.cornerRadius = 15
+        layer.borderWidth = 1
+        updateKnobFrame()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer.backgroundColor = SettingsTheme.themeTrackBgColor.cgColor
+            layer.borderColor = SettingsTheme.themeTrackBorderColor.cgColor
+            knobLayer.backgroundColor = SettingsTheme.themeKnobBgColor.cgColor
+            knobLayer.borderColor = SettingsTheme.themeKnobBorderColor.cgColor
+            for (idx, btn) in buttons.enumerated() {
+                let active = (options[idx] == selectedMode)
+                let color = active ? SettingsTheme.themeActiveIconColor : .secondaryLabelColor
+                btn.attributedTitle = NSAttributedString(
+                    string: options[idx].displayName,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 11.8, weight: active ? .semibold : .medium),
+                        .foregroundColor: color,
+                    ]
+                )
+            }
+        }
+    }
+
+    @objc private func onSegmentClicked(_ sender: NSButton) {
+        guard options.indices.contains(sender.tag) else { return }
+        let next = options[sender.tag]
+        selectedMode = next
+        updateKnobFrame()
+        refreshAppearance()
+        onChange?(next)
+    }
+}
+
+/// 7 选 1 动作元素特效主题选择器（2 行 × 4 列卡片网格，带主题色圆点并跟随深浅色实时重绘）
+final class ElementFXThemePicker: NSView {
+    private(set) var selectedTheme: ElementFXTheme
+    var onSelect: ((ElementFXTheme) -> Void)?
+
+    private var itemViews: [ElementFXTheme: NSView] = [:]
+    private var dotLayers: [ElementFXTheme: CALayer] = [:]
+    private var labels: [ElementFXTheme: NSTextField] = [:]
+    private let options: [ElementFXTheme] = ElementFXTheme.allCases
+
+    init(initial: ElementFXTheme) {
+        self.selectedTheme = initial
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+
+        let grid = NSStackView()
+        grid.orientation = .vertical
+        grid.spacing = 6
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: topAnchor),
+            grid.leadingAnchor.constraint(equalTo: leadingAnchor),
+            grid.trailingAnchor.constraint(equalTo: trailingAnchor),
+            grid.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        let rows = (options.count + 3) / 4
+        for r in 0..<rows {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.distribution = .fillEqually
+            rowStack.spacing = 6
+            rowStack.translatesAutoresizingMaskIntoConstraints = false
+            for c in 0..<4 {
+                let idx = r * 4 + c
+                if idx < options.count {
+                    let theme = options[idx]
+                    let cell = makeThemeCell(theme: theme, tag: idx)
+                    rowStack.addArrangedSubview(cell)
+                } else {
+                    let spacer = NSView()
+                    spacer.heightAnchor.constraint(equalToConstant: 30).isActive = true
+                    rowStack.addArrangedSubview(spacer)
+                }
+            }
+            grid.addArrangedSubview(rowStack)
+            rowStack.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
+        }
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func makeThemeCell(theme: ElementFXTheme, tag: Int) -> NSView {
+        let box = NSView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 8
+        box.heightAnchor.constraint(equalToConstant: 30).isActive = true
+
+        let dot = CALayer()
+        dot.cornerRadius = 4
+        dot.frame = CGRect(x: 12, y: 11, width: 8, height: 8)
+        let c = CatMath.colorFromHex(theme.accentHex)
+        dot.backgroundColor = NSColor(srgbRed: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1.0).cgColor
+        box.layer?.addSublayer(dot)
+
+        let lbl = NSTextField(labelWithString: theme.displayName)
+        lbl.font = .systemFont(ofSize: 12, weight: .medium)
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(lbl)
+
+        let btn = NSButton(title: "", target: self, action: #selector(onThemeClicked(_:)))
+        btn.isBordered = false
+        btn.isTransparent = true
+        btn.tag = tag
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(btn)
+
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 26),
+            lbl.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -6),
+            lbl.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+            btn.topAnchor.constraint(equalTo: box.topAnchor),
+            btn.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+            btn.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            btn.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+        ])
+
+        itemViews[theme] = box
+        dotLayers[theme] = dot
+        labels[theme] = lbl
+        return box
+    }
+
+    func setSelectedTheme(_ theme: ElementFXTheme) {
+        selectedTheme = theme
+        refreshAppearance()
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        refreshAppearance()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            for theme in options {
+                guard let box = itemViews[theme], let lbl = labels[theme] else { continue }
+                let active = (theme == selectedTheme)
+                if active {
+                    box.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+                    box.layer?.borderColor = NSColor.controlAccentColor.cgColor
+                    box.layer?.borderWidth = 1.4
+                    lbl.textColor = .labelColor
+                    lbl.font = .systemFont(ofSize: 12, weight: .semibold)
+                } else {
+                    box.layer?.backgroundColor = SettingsTheme.pillNormalBgColor.cgColor
+                    box.layer?.borderColor = SettingsTheme.coatNormalBorderColor.cgColor
+                    box.layer?.borderWidth = 0.75
+                    lbl.textColor = .secondaryLabelColor
+                    lbl.font = .systemFont(ofSize: 12, weight: .medium)
+                }
+            }
+        }
+    }
+
+    @objc private func onThemeClicked(_ sender: NSButton) {
+        guard options.indices.contains(sender.tag) else { return }
+        let next = options[sender.tag]
+        selectedTheme = next
+        refreshAppearance()
+        onSelect?(next)
+    }
+}
+
 /// 支持鼠标拖动与滚轮/触控板微调的滑块
 final class ScrollableSlider: NSSlider {
     var scrollStep: Double = 2.0

@@ -298,6 +298,9 @@ final class SkeletonSolver {
         gridRes: Int = 160,
         viewScale: V4 = V4(110.0, 110.0, 0.0, -34.0),
         hitRings: [HitRingEffect] = [],
+        playState: PlayRenderState? = nil,
+        elementFXTheme: ElementFXTheme = .none,
+        elementParticles: [ElementParticle] = [],
         out: SolvedCatFrame
     ) {
         out.reset()
@@ -1079,6 +1082,27 @@ final class SkeletonSolver {
             backOut: &out.backFXVertices,
             frontOut: &out.frontFXVertices
         )
+        if let play = playState, play.show > 0.01 {
+            ToyFXBuilder.build(
+                play: play,
+                species: spId,
+                anchors: anchors,
+                viewBounds: viewBounds,
+                scratch: &fxScratch,
+                backOut: &out.backFXVertices,
+                frontOut: &out.frontFXVertices
+            )
+        }
+        if elementFXTheme != .none && !elementParticles.isEmpty {
+            ElementFXBuilder.build(
+                theme: elementFXTheme,
+                particles: elementParticles,
+                viewBounds: viewBounds,
+                scratch: &fxScratch,
+                backOut: &out.backFXVertices,
+                frontOut: &out.frontFXVertices
+            )
+        }
 
         // 12. 填写 Uniforms（含整猫/阴影早退包围盒）
         let totalBounds = totalMinX <= totalMaxX

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 全部 16 个动作 Clip 枚举
+/// 全部 18 个动作 Clip 枚举
 enum ClipId: String, CaseIterable {
     case idle
     case walk
@@ -15,7 +15,9 @@ enum ClipId: String, CaseIterable {
     case pawBoth
     case spinFall
     case purr360
+    case drag
     case stretch
+    case play
     case meow
     case roll
 
@@ -47,7 +49,9 @@ enum ClipId: String, CaseIterable {
         case .pawBoth: return "Both paws"
         case .spinFall: return "Spin and fall"
         case .purr360: return "Purr and turn"
+        case .drag: return "Drag"
         case .stretch: return "Stretch"
+        case .play: return "Play"
         case .meow: return "Meow"
         case .roll: return "Roll"
         }
@@ -89,7 +93,7 @@ enum CatClips {
     static let runStride: Float = 100.0
     static let riseAt: Float = 0.35
 
-    /// 纯 switch 零哈希查表获取 ClipInfo（与 16 个动作规格 100% 一致）
+    /// 纯 switch 零哈希查表获取 ClipInfo（覆盖全部 18 个动作）
     @inline(__always)
     static func clipInfo(for id: ClipId) -> ClipInfo {
         switch id {
@@ -106,7 +110,9 @@ enum CatClips {
         case .pawBoth:  return ClipInfo(id: .pawBoth,  duration: 0.52, loop: false, frames: 20, next: .idle,  strideLength: 0,          hitTime: pawHit, reach: (0, pawReach.z))
         case .spinFall: return ClipInfo(id: .spinFall, duration: 3.6,  loop: false, frames: 48, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
         case .purr360:  return ClipInfo(id: .purr360,  duration: 2.6,  loop: false, frames: 40, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
-        case .stretch:  return ClipInfo(id: .stretch,  duration: 2.8,  loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
+        case .drag:     return ClipInfo(id: .drag,     duration: 0.72, loop: true,  frames: 24, next: nil,    strideLength: walkStride, hitTime: nil,    reach: nil)
+        case .stretch:  return ClipInfo(id: .stretch,  duration: 1.3,  loop: false, frames: 24, next: .sit,   strideLength: 0,          hitTime: nil,    reach: nil)
+        case .play:     return ClipInfo(id: .play,     duration: 5.4,  loop: true,  frames: 32, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
         case .meow:     return ClipInfo(id: .meow,     duration: 1.1,  loop: false, frames: 28, next: .idle,  strideLength: 0,          hitTime: nil,    reach: nil)
         case .roll:     return ClipInfo(id: .roll,     duration: 0.64, loop: true,  frames: 24, next: nil,    strideLength: 0,          hitTime: nil,    reach: nil)
         }
@@ -896,21 +902,257 @@ enum CatClips {
         return v
     }
 
-    static func stretch(_ q: Float, liftY: Float = 0) -> CatPose {
+    /// 独立拖拽拉扯姿态：双前爪向前抵住光标随 liftY 抬起，后腿融合 walk 相位交替迈步
+    static func drag(_ q: Float, liftY: Float = 0) -> CatPose {
         let r = clamp(liftY / 34.0, 0, 1)
         let g = 0.5 - 0.5 * cosT(2 * q)
         let c = 0.5 - 0.5 * cosT(q)
+        let wk = walk(q)
         var w = restStand
-        w.pelvis = .init(x: 0, y: 32 - 2 * r, z: -20 - 1.5 * c, roll: 0)
-        w.chest = .init(x: 0, y: 15.5 + 8 * r + 0.6 * g, z: 11 - c, roll: 0)
-        w.head = .init(x: 0, y: 32 + 27 * r + 0.8 * g, z: 21 - 9 * r - c, yaw: 0, pitch: (4 - 2 * r) * deg, roll: 3 * deg * sinT(q))
+        w.pelvis = .init(x: 0, y: 31.5 - 2 * r + 0.9 * sinT(2 * q), z: -19.5 - 1.2 * c, roll: 2.2 * deg * sinT(q))
+        w.chest = .init(x: 0, y: 15.8 + 8 * r + 0.6 * g, z: 11.5 - c, roll: -1.2 * deg * sinT(q))
+        w.head = .init(x: 0, y: 33 + 26 * r + 0.8 * g, z: 21.5 - 8.5 * r - c, yaw: 0, pitch: (4 - 2 * r) * deg, roll: 3 * deg * sinT(q))
         w.earL = .init(pitch: 14 * deg, splay: 8 * deg); w.earR = .init(pitch: 14 * deg, splay: 8 * deg)
-        w.tail.lift = 74 * deg; w.tail.curlUp = 34 * deg; w.tail.side = 12 * deg * sinT(q); w.tail.curlSide = 34 * deg * sinT(q - 0.14)
+        w.tail.lift = 72 * deg; w.tail.curlUp = 32 * deg; w.tail.side = 12 * deg * sinT(q); w.tail.curlSide = 32 * deg * sinT(q - 0.14)
         w.legFL = .init(x: 6.5 - r, y: liftY, z: pawReach.z, curl: 0)
         w.legFR = .init(x: -(6.5 - r), y: liftY, z: pawReach.z, curl: 0)
-        w.legBL.z = -22; w.legBR.z = -22
+        w.legBL = .init(x: wk.legBL.x, y: wk.legBL.y * 0.72, z: wk.legBL.z - 4.0, curl: wk.legBL.curl)
+        w.legBR = .init(x: wk.legBR.x, y: wk.legBR.y * 0.72, z: wk.legBR.z - 4.0, curl: wk.legBR.curl)
         w.eyes.open = 1.0 - bump(q, 0.5, 0.05)
         return w
+    }
+
+    /// 静置自发伸懒腰（1.3s 非循环）：弓背压低前胸、翘臀高尾、闭眼舒展后平滑收回
+    static func stretch(_ q: Float) -> CatPose {
+        let e = smooth(0.0, 0.22, q) * (1.0 - smooth(0.82, 1.0, q))
+        let hold = smooth(0.18, 0.34, q) * (1.0 - smooth(0.76, 0.90, q))
+        let tailWag = sinT(q * 2.0) * hold
+        var w = restStand
+        w.pelvis = .init(x: 0, y: lerp(w.pelvis.y, 35.5, e), z: lerp(w.pelvis.z, -21.5, e), roll: 0)
+        w.chest = .init(x: 0, y: lerp(w.chest.y, 13.5, e), z: lerp(w.chest.z, 10.5, e), roll: 0)
+        w.head = .init(
+            x: 0,
+            y: lerp(w.head.y, 28.5, e),
+            z: lerp(w.head.z, 22.0, e),
+            yaw: 0,
+            pitch: lerp(0, -10 * deg, e),
+            roll: 3.5 * deg * tailWag
+        )
+        w.earL = .init(pitch: lerp(0, 12 * deg, e), splay: lerp(0, 8 * deg, e))
+        w.earR = .init(pitch: lerp(0, 12 * deg, e), splay: lerp(0, 8 * deg, e))
+        w.tail.lift = lerp(w.tail.lift, 82 * deg, e)
+        w.tail.curlUp = lerp(w.tail.curlUp, 26 * deg, e)
+        w.tail.side = 14 * deg * tailWag
+        w.tail.curlSide = 22 * deg * tailWag
+        w.legFL = .init(x: lerp(w.legFL.x, 7.0, e), y: 0, z: lerp(w.legFL.z, 36.0, e), curl: 0)
+        w.legFR = .init(x: lerp(w.legFR.x, -7.0, e), y: 0, z: lerp(w.legFR.z, 36.0, e), curl: 0)
+        w.legBL.z = lerp(w.legBL.z, -21.5, e)
+        w.legBR.z = lerp(w.legBR.z, -21.5, e)
+        w.eyes.open = 1.0 - hold
+        return w
+    }
+
+    // MARK: - 挂机自主玩耍 4 套多阶段动作脚本
+
+    /// 蓄力扑跳（周期 5.4s）：低伏扭屁股盯梢 -> 腾空扑跳 -> 摁住晃头开心眼 -> 放开回姿
+    private static func playPounce(_ time: Float) -> CatPose {
+        let t = frac(time / 5.4) * 5.4
+        var p = restStand
+        if t < 2.6 {
+            let e = smooth(0.0, 0.35, t)
+            let wiggle = sin(t * 14.0) * smooth(0.5, 1.3, t)
+            let track = sin(t * 2.5)
+            p.pelvis = .init(x: 3.6 * wiggle, y: lerp(28, 34.5, e), z: lerp(-16.5, -19.5, e), roll: 5.0 * deg * wiggle)
+            p.chest = .init(x: 0.8 * track, y: lerp(29.5, 16.5, e), z: lerp(14, 15.5, e), roll: 0)
+            p.head = .init(x: 1.5 * track, y: lerp(53, 35.0, e), z: lerp(23, 27.0, e), yaw: 0.16 * track, pitch: lerp(0, 12 * deg, e), roll: 4 * deg * track)
+            p.earL = .init(pitch: 0.22 * e, splay: -0.05 * e)
+            p.earR = .init(pitch: 0.22 * e, splay: -0.05 * e)
+            p.legFL = .init(x: 10, y: 0, z: 22, curl: 0)
+            p.legFR = .init(x: -10, y: 0, z: 22, curl: 0)
+            p.legBL = .init(x: 11, y: 0, z: -20, curl: 0)
+            p.legBR = .init(x: -11, y: 0, z: -20, curl: 0)
+            p.tail = .init(lift: lerp(50, 26, e) * deg, side: 26 * deg * sin(t * 5.2), curlUp: 18 * deg, curlSide: 32 * deg * sin(t * 5.2 - 0.4), wave: 0, phase: 0, ground: 1)
+        } else if t < 2.95 {
+            let u = (t - 2.6) / 0.35
+            let arc = sin(u * .pi)
+            p.root.y = 18.0 * arc
+            p.root.squash = 1.0 + 0.08 * arc
+            p.pelvis = .init(x: 0, y: 31, z: -18, roll: 0)
+            p.chest = .init(x: 0, y: lerp(18, 27, arc), z: 16, roll: 0)
+            p.head = .init(x: 0, y: lerp(37, 47, arc), z: 28, yaw: 0, pitch: 8 * deg, roll: 0)
+            p.legFL = .init(x: 8, y: 14 * arc, z: lerp(22, 36, arc), curl: 0)
+            p.legFR = .init(x: -8, y: 14 * arc, z: lerp(22, 36, arc), curl: 0)
+            p.legBL = .init(x: 10, y: 9 * arc, z: -24, curl: 0)
+            p.legBR = .init(x: -10, y: 9 * arc, z: -24, curl: 0)
+            p.tail = .init(lift: 58 * deg, side: 0, curlUp: 12 * deg, curlSide: 0, wave: 0, phase: 0, ground: 1)
+            p.shadow.scale = 1.0 - 0.16 * arc
+        } else if t < 4.6 {
+            let k = smooth(2.95, 3.15, t)
+            let shake = sin((t - 2.95) * 9.0) * k
+            p.root.squash = 1.0 - 0.06 * bump(t, 3.05, 0.12)
+            p.pelvis = .init(x: 0, y: 29, z: -18, roll: 0)
+            p.chest = .init(x: 0, y: 19, z: 16, roll: 3 * deg * shake)
+            p.head = .init(x: 2.0 * shake, y: 36, z: 27, yaw: 0.14 * shake, pitch: 10 * deg, roll: 9 * deg * shake)
+            p.legFL = .init(x: 7, y: 0, z: 34, curl: 0)
+            p.legFR = .init(x: -7, y: 0, z: 34, curl: 0)
+            p.legBL = .init(x: 10.5, y: 0, z: -19, curl: 0)
+            p.legBR = .init(x: -10.5, y: 0, z: -19, curl: 0)
+            p.eyes.happy = smooth(3.0, 3.25, t)
+            p.tail = .init(lift: 74 * deg, side: 20 * deg * sin(t * 7.5), curlUp: 35 * deg, curlSide: 28 * deg * sin(t * 7.5 - 0.3), wave: 0, phase: 0, ground: 1)
+        } else {
+            let u = smooth(4.6, 5.4, t)
+            p.pelvis = .init(x: 0, y: lerp(29, 28, u), z: lerp(-18, -16.5, u), roll: 0)
+            p.chest = .init(x: 0, y: lerp(19, 29.5, u), z: lerp(16, 14, u), roll: 0)
+            p.head = .init(x: 0, y: lerp(36, 53, u), z: lerp(27, 23, u), yaw: 0, pitch: lerp(10 * deg, 0, u), roll: 0)
+            p.legFL = .init(x: lerp(7, 10, u), y: 0, z: lerp(34, 17, u), curl: 0)
+            p.legFR = .init(x: lerp(-7, -10, u), y: 0, z: lerp(34, 17, u), curl: 0)
+            p.legBL = .init(x: 10, y: 0, z: lerp(-19, -17, u), curl: 0)
+            p.legBR = .init(x: -10, y: 0, z: lerp(-19, -17, u), curl: 0)
+            p.eyes.happy = 1.0 - u
+            p.tail = .init(lift: lerp(74, 50, u) * deg, side: 0, curlUp: lerp(35, 55, u) * deg, curlSide: 0, wave: 0, phase: 0, ground: 1)
+        }
+        return p
+    }
+
+    /// 抬头挥爪跃扑（周期 4.0s）：端坐抬头仰望左右挥拍，第 4 拍双爪腾空跃扑
+    private static func playBat(_ time: Float) -> CatPose {
+        let t = frac(time / 4.0) * 4.0
+        let beat = Int(floor(t))
+        let u = t - Float(beat)
+        let sway = sin(t * 2.1)
+        var p = sitBase
+        p.head.yaw = 0.28 * sway
+        p.head.pitch = -24 * deg
+        p.head.roll = 5 * deg * sway
+        p.head.y = 63.0 + 1.2 * sin(t * 3.0)
+        p.tail.side = 2.0 + 0.35 * sin(t * 3.6)
+        p.tail.curlSide = -1.7 + 0.3 * sin(t * 3.6 - 0.5)
+        let swing = bump(u, 0.45, 0.32)
+        if beat == 0 || beat == 2 {
+            p.legFL = .init(x: 8.5, y: 42.0 * swing, z: lerp(18, 28, swing), curl: 0.25 * swing)
+            p.chest.y += 4.5 * swing
+            p.chest.roll = -4 * deg * swing
+        } else if beat == 1 {
+            p.legFR = .init(x: -8.5, y: 42.0 * swing, z: lerp(18, 28, swing), curl: 0.25 * swing)
+            p.chest.y += 4.5 * swing
+            p.chest.roll = 4 * deg * swing
+        } else {
+            let leap = bump(u, 0.48, 0.36)
+            p.root.y = 16.0 * leap
+            p.root.squash = 1.0 + 0.08 * leap
+            p.pelvis.y = lerp(14, 24, leap)
+            p.chest.y = lerp(33, 44, leap)
+            p.head.y = lerp(63, 72, leap)
+            p.legFL = .init(x: 8, y: 46.0 * leap, z: lerp(18, 30, leap), curl: 0.2 * leap)
+            p.legFR = .init(x: -8, y: 46.0 * leap, z: lerp(18, 30, leap), curl: 0.2 * leap)
+            p.eyes.happy = leap
+            p.shadow.scale = 1.0 - 0.16 * leap
+        }
+        return p
+    }
+
+    /// 翻肚皮抱怀蹬腿（周期 6.0s）：趴地拨玩具 -> 侧翻四脚朝天抱怀 + 双后腿高频蹬踹 -> 翻正
+    private static func playKick(_ time: Float) -> CatPose {
+        let t = frac(time / 6.0) * 6.0
+        var p = restStand
+        if t < 1.8 {
+            let swipe = sin(t * 7.5)
+            p.pelvis = .init(x: 0, y: 18, z: -15, roll: 0)
+            p.chest = .init(x: 0, y: 17, z: 12, roll: 4 * deg * swipe)
+            p.head = .init(x: 1.5 * swipe, y: 34, z: 23, yaw: 0.14 * swipe, pitch: 12 * deg, roll: 4 * deg * swipe)
+            let flTap = max(0, swipe)
+            let frTap = max(0, -swipe)
+            p.legFL = .init(x: 8, y: 6.0 * flTap, z: lerp(22, 35, flTap), curl: 0.2 * flTap)
+            p.legFR = .init(x: -8, y: 6.0 * frTap, z: lerp(22, 35, frTap), curl: 0.2 * frTap)
+            p.legBL = .init(x: 12, y: 0, z: -14, curl: 0.4)
+            p.legBR = .init(x: -12, y: 0, z: -14, curl: 0.4)
+            p.tail.lift = 25 * deg
+            p.tail.side = 35 * deg * sin(t * 5.0)
+        } else {
+            let rollIn = smooth(1.8, 2.25, t)
+            let rollOut = smooth(5.2, 5.95, t)
+            let belly = rollIn * (1.0 - rollOut)
+            let kickEnv = smooth(2.2, 2.45, t) * (1.0 - smooth(5.0, 5.25, t))
+            let kL = sin(t * 14.0) * kickEnv
+            let kR = sin(t * 14.0 + .pi) * kickEnv
+
+            p.root.pivotY = 22.0 * belly
+            p.root.roll = 0.86 * .pi * belly
+            p.root.y = 6.0 * belly
+            p.pelvis = .init(x: 0, y: lerp(18, 22, belly), z: -14, roll: 0)
+            p.chest = .init(x: 0, y: lerp(17, 23, belly), z: 12, roll: 0)
+            p.head = .init(x: 0, y: lerp(34, 38, belly), z: 24, yaw: 0, pitch: lerp(12 * deg, -10 * deg, belly), roll: 8 * deg * sin(t * 6.0) * belly)
+            p.legFL = .init(x: lerp(8, 7.5, belly), y: lerp(0, 14, belly), z: lerp(22, 26, belly), curl: 0.7 * belly)
+            p.legFR = .init(x: lerp(-8, -7.5, belly), y: lerp(0, 14, belly), z: lerp(22, 26, belly), curl: 0.7 * belly)
+            p.legBL = .init(x: 9, y: 12.0 * belly + 8.0 * kL, z: lerp(-14, 10, belly) + 9.0 * kL, curl: 0.35 * belly)
+            p.legBR = .init(x: -9, y: 12.0 * belly + 8.0 * kR, z: lerp(-14, 10, belly) + 9.0 * kR, curl: 0.35 * belly)
+            p.eyes.happy = kickEnv
+            p.tail = .init(lift: 18 * deg, side: 40 * deg * sin(t * 8.0) * belly, curlUp: 12 * deg, curlSide: 28 * deg * sin(t * 8.0 - 0.5) * belly, wave: 0, phase: 0, ground: 1.0 - belly)
+            p.shadow.scale = lerp(1.0, 1.12, belly)
+        }
+        return p
+    }
+
+    /// 原地轻拍弹跳（周期 4.5s）：前 4 拍左右爪轻拍滚动，第 5 拍拍高弹起抬头仰望迎球
+    private static func playBounce(_ time: Float) -> CatPose {
+        let t = frac(time / 4.5) * 4.5
+        var p = restStand
+        p.pelvis = .init(x: 0, y: 24, z: -15, roll: 0)
+        p.chest = .init(x: 0, y: 22, z: 14, roll: 0)
+        if t < 3.0 {
+            let beat = Int(floor(t / 0.75))
+            let u = (t - Float(beat) * 0.75) / 0.75
+            let tap = bump(u, 0.42, 0.28)
+            let isLeft = (beat % 2 == 0)
+            let lookSide: Float = isLeft ? 1.0 : -1.0
+            p.head = .init(x: 2.0 * lookSide, y: 42, z: 25, yaw: 0.22 * lookSide * (0.5 + 0.5 * tap), pitch: 12 * deg, roll: 4 * deg * lookSide)
+            if isLeft {
+                p.legFL = .init(x: 9, y: 12 * tap, z: lerp(20, 34, tap), curl: 0.15 * tap)
+                p.legFR = .init(x: -9, y: 0, z: 19, curl: 0)
+            } else {
+                p.legFR = .init(x: -9, y: 12 * tap, z: lerp(20, 34, tap), curl: 0.15 * tap)
+                p.legFL = .init(x: 9, y: 0, z: 19, curl: 0)
+            }
+            p.legBL = .init(x: 10.5, y: 0, z: -17, curl: 0)
+            p.legBR = .init(x: -10.5, y: 0, z: -17, curl: 0)
+            p.tail = .init(lift: 62 * deg, side: 20 * deg * sin(t * 4.2), curlUp: 30 * deg, curlSide: 22 * deg * sin(t * 4.2 - 0.3), wave: 0, phase: 0, ground: 1)
+        } else {
+            let u = (t - 3.0) / 1.5
+            let lookUp = smooth(0.08, 0.32, u) * (1.0 - smooth(0.76, 0.96, u))
+            let pop = bump(u, 0.22, 0.16)
+            let catchHop = bump(u, 0.72, 0.18)
+            p.root.y = 10.0 * catchHop
+            p.root.squash = 1.0 + 0.06 * catchHop
+            p.chest.y = 22 + 6.0 * lookUp
+            p.head = .init(x: 0, y: lerp(42, 52, lookUp), z: 24, yaw: 0, pitch: lerp(12 * deg, -26 * deg, lookUp), roll: 0)
+            p.legFL = .init(x: 8.5, y: 18 * pop + 10 * catchHop, z: lerp(20, 32, pop), curl: 0.2 * pop)
+            p.legFR = .init(x: -8.5, y: 12 * catchHop, z: lerp(20, 26, catchHop), curl: 0)
+            p.legBL = .init(x: 10.5, y: 0, z: -17, curl: 0)
+            p.legBR = .init(x: -10.5, y: 0, z: -17, curl: 0)
+            p.eyes.happy = catchHop
+            p.tail = .init(lift: lerp(62, 82, lookUp) * deg, side: 14 * deg * sin(u * tau), curlUp: 38 * deg, curlSide: 0, wave: 0, phase: 0, ground: 1)
+        }
+        return p
+    }
+
+    /// 专用挂机玩耍动作采样入口（4 套动作骨架 × 全 8 物种适配）
+    static func samplePlay(toy: PlayToyKind, time: Float, animal: AnimalSpeciesId = .cat, heading: Float = -45 * deg) -> CatPose {
+        let base: CatPose
+        switch toy {
+        case .pounce: base = playPounce(time)
+        case .bat:    base = playBat(time)
+        case .kick:   base = playKick(time)
+        case .bounce: base = playBounce(time)
+        }
+        if animal == .cat { return base }
+        let normT = frac(time / toy.cycleDuration)
+        if animal.isCanine {
+            return SpeciesCanine.sample(.play, t: normT, base: base, species: animal, liftY: 0)
+        } else if animal == .hamster {
+            return SpeciesHamster.sample(.play, t: normT, base: base, heading: heading)
+        } else {
+            return SpeciesRabbit.sample(.play, t: normT, base: base, liftY: 0)
+        }
     }
 
     static func meowAmount(_ q: Float) -> Float {
@@ -1019,7 +1261,7 @@ enum CatClips {
     }
 
     static func sample(_ id: ClipId, t: Float, animal: AnimalSpeciesId = .cat, heading: Float = -45 * deg, liftY: Float = 0) -> CatPose {
-        let u = (id == .walk || id == .run || id == .idle || id == .sit || id == .loading || id == .sleep || id == .stretch || id == .roll) ? frac(t) : clamp(t, 0, 1)
+        let u = (id == .walk || id == .run || id == .idle || id == .sit || id == .loading || id == .sleep || id == .drag || id == .roll) ? frac(t) : clamp(t, 0, 1)
         let base: CatPose
         switch id {
         case .idle:     base = idle(u)
@@ -1035,7 +1277,9 @@ enum CatClips {
         case .pawBoth:  base = pawBoth(u, heading: heading)
         case .spinFall: base = spinFall(u)
         case .purr360:  base = purr360(u)
-        case .stretch:  base = stretch(u, liftY: liftY)
+        case .drag:     base = drag(u, liftY: liftY)
+        case .stretch:  base = stretch(u)
+        case .play:     return samplePlay(toy: .pounce, time: u * 5.4, animal: animal, heading: heading)
         case .meow:     base = meow(u)
         case .roll:     base = roll(u)
         }

@@ -123,6 +123,7 @@ final class SoundEngine {
     private var restoreVolumeWork: DispatchWorkItem?
     private var cfgSoundEnabled: Bool
     private var cfgVolume: Float
+    private var cfgIdlePlaySoundEnabled: Bool
     private var previewStopWork: DispatchWorkItem?
     private var previewOnFinish: (() -> Void)?
     private var previewLoopActive = false
@@ -135,6 +136,7 @@ final class SoundEngine {
     init(initialConfig: AudioSettingsSnapshot = AudioSettingsSnapshot(soundEnabled: true, volume: 0.8)) {
         self.cfgSoundEnabled = initialConfig.soundEnabled
         self.cfgVolume = CatMath.clamp(initialConfig.volume, 0.0, 1.0)
+        self.cfgIdlePlaySoundEnabled = initialConfig.idlePlaySoundEnabled
         loadManifest()
     }
 
@@ -747,12 +749,22 @@ final class SoundEngine {
         }
     }
 
+    /// 挂机自主玩耍轻柔节拍音：仅当总音效与独立「挂机玩耍音效」均开启时播放，关闭时零唤醒零分配
+    func playIdleToyBeat(accent: Bool) {
+        queue.async {
+            guard self.cfgSoundEnabled && self.cfgIdlePlaySoundEnabled else { return }
+            autoreleasepool {
+                _ = self.playShortLocked(accent ? "pats" : "pat", rate: accent ? 1.04 : 1.08, vary: 0.10, gain: accent ? 0.42 : 0.28, gap: 0.22, group: "idleToy")
+            }
+        }
+    }
+
     func onStateChange(_ next: ClipId, prev: ClipId) {
         queue.async {
             autoreleasepool {
-                if next == .stretch {
+                if next == .drag {
                     self.playShortLocked("rub", rate: 1.0, vary: 0.1)
-                } else if prev == .stretch && next != .spinFall {
+                } else if prev == .drag && next != .spinFall {
                     self.playShortLocked("drop", rate: 1.0, vary: 0.1)
                 }
                 if next == .spinFall {
@@ -807,11 +819,14 @@ final class SoundEngine {
         }
     }
 
-    func applyConfig(enabled: Bool, volume: Float) {
+    func applyConfig(enabled: Bool, volume: Float, idlePlaySoundEnabled: Bool? = nil) {
         let clamped = CatMath.clamp(volume, 0.0, 1.0)
         queue.async {
             self.cfgSoundEnabled = enabled
             self.cfgVolume = clamped
+            if let idleOn = idlePlaySoundEnabled {
+                self.cfgIdlePlaySoundEnabled = idleOn
+            }
             if !enabled {
                 // 必须在 guard isSetup 之前取消挂起的 wait/again，防止静音后仍定时复活引擎
                 self.cancelPendingVoiceWorksLocked()
@@ -1077,6 +1092,10 @@ final class SoundEngine {
 
     var cachedBufferCountsForTest: (short: Int, loop: Int) {
         queue.sync { (buffers.count, loopBuffers.count) }
+    }
+
+    var playedShortKeysForTest: Set<String> {
+        queue.sync { Set(lastPlayedAt.keys) }
     }
 
     func verifyAllSounds() -> [String] {

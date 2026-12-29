@@ -38,12 +38,16 @@ extension SettingsWindowController {
         hideSw.isEnabled = SystemPointer.isAvailable
         hideCursorSwitch = hideSw
         let hideSub = SystemPointer.isAvailable ? "遇输入/链接/缩放等语义光标时自动回显" : "当前系统私有光标接口不可用"
-        let typingSw = SettingsUI.makeSwitch(preferences.hideTyping, target: self, action: #selector(onHideTypingSwitch(_:)))
+        let typingCtrl = TypingAvoidanceSegmentedControl(initial: preferences.typingAvoidance)
+        typingCtrl.onChange = { [weak self] mode in
+            self?.applyTypingAvoidance(mode)
+        }
+        typingAvoidanceControl = typingCtrl
         let shrinkMenuSw = SettingsUI.makeSwitch(preferences.shrinkOnMenu, target: self, action: #selector(onShrinkOnMenuSwitch(_:)))
         let fsSw = SettingsUI.makeSwitch(preferences.pauseInFullscreen, target: self, action: #selector(onPauseFullscreenSwitch(_:)))
         stack.addArrangedSubview(SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "隐藏原生鼠标箭头", subtitle: hideSub, right: hideSw).view,
-            SettingsUI.makeRow(title: "打字时自动隐藏", subtitle: "检测键盘敲击计数，绝不读取按键内容", right: typingSw).view,
+            SettingsUI.makeRow(title: "打字时避让", subtitle: "侧移到一旁观看或透明隐身，绝不读取按键内容", right: typingCtrl).view,
             SettingsUI.makeRow(title: "弹出菜单时自动缩小", subtitle: "右击或打开菜单栏时即时缩身避让，避免遮挡选项文字", right: shrinkMenuSw).view,
             SettingsUI.makeRow(title: "全屏应用时自动暂停", subtitle: "看全屏视频或游戏时彻底停帧（0 Hz）", right: fsSw).view,
         ]))
@@ -161,8 +165,9 @@ extension SettingsWindowController {
         gridRowsStack.translatesAutoresizingMaskIntoConstraints = false
 
         let allClips = ClipId.allCases
+        let rowCount = (allClips.count + 3) / 4
         actionPillButtons.removeAll()
-        for rowIdx in 0..<4 {
+        for rowIdx in 0..<rowCount {
             let rowStack = NSStackView()
             rowStack.orientation = .horizontal
             rowStack.distribution = .fillEqually
@@ -170,17 +175,22 @@ extension SettingsWindowController {
             rowStack.translatesAutoresizingMaskIntoConstraints = false
             for colIdx in 0..<4 {
                 let idx = rowIdx * 4 + colIdx
-                guard idx < allClips.count else { continue }
-                let clip = allClips[idx]
-                let btn = NSButton(title: PreviewActionSequencer.chineseName(for: clip, animal: preferences.coat.speciesId), target: self, action: #selector(onActionPillClicked(_:)))
-                btn.isBordered = false
-                btn.wantsLayer = true
-                btn.layer?.cornerRadius = 7
-                btn.font = .systemFont(ofSize: 11.8, weight: .medium)
-                btn.tag = idx
-                btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
-                actionPillButtons[clip] = btn
-                rowStack.addArrangedSubview(btn)
+                if idx < allClips.count {
+                    let clip = allClips[idx]
+                    let btn = NSButton(title: PreviewActionSequencer.chineseName(for: clip, animal: preferences.coat.speciesId), target: self, action: #selector(onActionPillClicked(_:)))
+                    btn.isBordered = false
+                    btn.wantsLayer = true
+                    btn.layer?.cornerRadius = 7
+                    btn.font = .systemFont(ofSize: 11.8, weight: .medium)
+                    btn.tag = idx
+                    btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                    actionPillButtons[clip] = btn
+                    rowStack.addArrangedSubview(btn)
+                } else {
+                    let spacer = NSView()
+                    spacer.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                    rowStack.addArrangedSubview(spacer)
+                }
             }
             gridRowsStack.addArrangedSubview(rowStack)
             rowStack.widthAnchor.constraint(equalTo: gridRowsStack.widthAnchor).isActive = true
@@ -222,6 +232,16 @@ extension SettingsWindowController {
             rowStack.widthAnchor.constraint(equalTo: coatGrid.widthAnchor).isActive = true
         }
         stack.addArrangedSubview(coatGrid)
+
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader("动作特效（默认关闭，奔跑 / 拍爪 / 叫声 / 摔倒触发元素粒子）"))
+        let fxPicker = ElementFXThemePicker(initial: preferences.elementFX)
+        fxPicker.onSelect = { [weak self] picked in
+            self?.applyElementFX(picked)
+        }
+        elementFXPicker = fxPicker
+        stack.addArrangedSubview(SettingsUI.makeCard(rows: [
+            SettingsUI.wrapPadding(fxPicker, inset: NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)),
+        ]))
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("尺寸缩放"))
         let pct = Int((preferences.scale * 100).rounded())
@@ -276,6 +296,7 @@ extension SettingsWindowController {
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("音量控制"))
         let sSw = SettingsUI.makeSwitch(preferences.soundEnabled, target: self, action: #selector(onSoundSwitch(_:)))
         soundSwitch = sSw
+        let idlePlaySw = SettingsUI.makeSwitch(preferences.idlePlaySoundEnabled, target: self, action: #selector(onIdlePlaySoundSwitch(_:)))
 
         let volPct = Int((preferences.volume * 100).rounded())
         lastAppliedVolumePct = volPct
@@ -298,6 +319,7 @@ extension SettingsWindowController {
         stack.addArrangedSubview(SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "启用音效", subtitle: "采用 22.05kHz 单声道懒加载，空闲 10s 自动释放内存并 0Hz 挂起", right: sSw).view,
             SettingsUI.makeRow(title: "播放音量", subtitle: "支持悬停滚轮微调（0% ~ 100%）", right: volRight).view,
+            SettingsUI.makeRow(title: "挂机玩耍音效", subtitle: "自主玩玩具扑跳与轻拍时播放轻柔节拍音，默认关闭避免专注被打扰", right: idlePlaySw).view,
         ]))
 
         let soundHdrWrap = SettingsUI.makeSectionHeader("触发场景与试听（跟随当前外观原声）")
@@ -312,7 +334,7 @@ extension SettingsWindowController {
         let rLoud = makeLabeledSoundRow("大声叫声", subtitle: "调高系统音量时随机播放（连叫/变体）", right: makePreviewBtn("试听", kind: .meowLoud))
         let rSoft = makeLabeledSoundRow("轻声回应", subtitle: "调低系统音量或开启音效时随机播放", right: makePreviewBtn("试听", kind: .meowSoft))
         let rHappy = makeLabeledSoundRow("开心循环音", subtitle: "轻柔往复晃动鼠标触发开心专属动作时循环播放", right: makePreviewBtn("试听", kind: .purr))
-        let rSleep = makeLabeledSoundRow("打盹睡眠音", subtitle: "静止超 2.2s 入睡后的前 14 秒轻柔播放", right: makePreviewBtn("试听", kind: .sleep))
+        let rSleep = makeLabeledSoundRow("打盹睡眠音", subtitle: "静止玩耍或端坐片刻入睡后的前 14 秒轻柔播放", right: makePreviewBtn("试听", kind: .sleep))
         soundLoudTitleLabel = rLoud.1
         soundSoftTitleLabel = rSoft.1
         soundHappyTitleLabel = rHappy.1
@@ -325,7 +347,7 @@ extension SettingsWindowController {
             rHappy.0,
             SettingsUI.makeRow(title: "翻滚滚动声 (roll 循环)", subtitle: "滑动鼠标滚轮或触控板翻滚时循环播放", right: makePreviewBtn("试听", kind: .roll)).view,
             rSleep.0,
-            SettingsUI.makeRow(title: "拖拽 / 落地 / 晕倒", subtitle: "长按左键拖拽 (rub)、松开 (drop)、剧烈摇晃 (fall)", right: makeBtnPair([("伸展", .rub), ("落地", .drop), ("晕倒", .fall)])).view,
+            SettingsUI.makeRow(title: "拖拽 / 落地 / 晕倒", subtitle: "长按左键拖拽 (rub)、松开 (drop)、剧烈摇晃 (fall)", right: makeBtnPair([("拖拽", .rub), ("落地", .drop), ("晕倒", .fall)])).view,
         ]
         stack.addArrangedSubview(SettingsUI.makeCard(rows: soundRows))
         refreshSpeciesLabels()
@@ -346,7 +368,7 @@ extension SettingsWindowController {
 
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")
         nameLbl.font = .systemFont(ofSize: 22, weight: .bold)
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0"
         #if arch(arm64)
         let archStr = "arm64"
         #elseif arch(x86_64)
@@ -368,7 +390,7 @@ extension SettingsWindowController {
             SettingsUI.makeRow(title: "渲染架构", subtitle: "纯 Swift + AppKit + Metal GPU SDF（零 SwiftUI/WebKit）", right: NSView()).view,
             SettingsUI.makeRow(title: "隐私与权限", subtitle: "完全离线零网络请求，无需辅助功能或输入监控权限", right: NSView()).view,
             SettingsUI.makeRow(title: "全局快捷键", subtitle: "⌃⌥⌘C 快速暂停或启用猫咪", right: NSView()).view,
-            SettingsUI.makeRow(title: "核心特性", subtitle: "8 款萌宠、多屏无缝切换、16 种专属动作、毛线球互动与 46 段原声音效", right: NSView()).view,
+            SettingsUI.makeRow(title: "核心特性", subtitle: "8 款萌宠、多屏无缝切换、\(ClipId.allCases.count) 种专属动作、毛线球互动与 46 段原声音效", right: NSView()).view,
         ])
         stack.addArrangedSubview(infoCard)
         infoCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

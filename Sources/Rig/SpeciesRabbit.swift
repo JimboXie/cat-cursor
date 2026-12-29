@@ -602,8 +602,18 @@ enum SpeciesRabbit {
             p = cachedIdle0
             applyThumpOverlay(to: &p, amount: CatClips.meowAmount(t), loud: 1.0, timeSec: t * 1.1)
             p.tail.phase = CatMath.tau * 3 * t
-        case .stretch:
+        case .drag:
             applyStretch(&p, t: t, liftY: liftY)
+        case .stretch:
+            let w = CatMath.smoothstep(0.0, 0.22, t) * (1.0 - CatMath.smoothstep(0.80, 1.0, t))
+            earsAdd(&p, 0.55 * w)
+            p.tail.wave = 0.12 * w
+            p.tail.phase = CatMath.tau * 5 * t
+        case .play:
+            let wag = sin(CatMath.tau * 2 * t)
+            earsAdd(&p, abs(p.root.roll) > 1.2 ? 0.55 : (0.18 + 0.12 * wag))
+            p.tail.wave = 0.22 * wag
+            p.tail.phase = CatMath.tau * 6 * t
         }
         return p
     }

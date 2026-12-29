@@ -38,6 +38,7 @@ final class OverlayCoordinator {
     let pointerOverlay = PointerOverlay()
     let yarnPanel = YarnPanel()
     let follower = Follower()
+    private let elementFXSim = ElementFXSim()
 
     private let inputMonitor = InputMonitor()
     private let solver = SkeletonSolver()
@@ -104,10 +105,19 @@ final class OverlayCoordinator {
             guard let self else { return }
             self.soundEngine.playPaw(side)
             _ = self.yarnPanel.physics.hitByPaw(side: side, from: self.follower.catPos, catHeading: self.follower.heading)
+            let fx = self.preferences.elementFX
+            if fx != .none && !self.follower.typingHidden {
+                let xOff: Float = side == .left ? -14 : (side == .right ? 14 : 0)
+                self.elementFXSim.emitPawBurst(side: side, localPos: V2(xOff, 4), theme: fx)
+            }
         }
         follower.onMeow = { [weak self] loud in
             guard let self else { return }
             self.soundEngine.playMeow(loud: loud, coat: self.preferences.coat)
+            let fx = self.preferences.elementFX
+            if fx != .none && !self.follower.typingHidden {
+                self.elementFXSim.emitMeowBurst(loud: loud, theme: fx)
+            }
         }
         follower.onStateChange = { [weak self] next, prev in
             guard let self else { return }
@@ -115,6 +125,12 @@ final class OverlayCoordinator {
             self.lastSyncLoopState = nil
             self.didShrinkInDeepSleep = false
             self.soundEngine.onStateChange(next, prev: prev)
+            if next == .spinFall && self.preferences.elementFX != .none && !self.follower.typingHidden {
+                self.elementFXSim.emitFallBurst(theme: self.preferences.elementFX)
+            }
+        }
+        follower.onPlayBeat = { [weak self] accent in
+            self?.soundEngine.playIdleToyBeat(accent: accent)
         }
         inputMonitor.onUrgentInput = { [weak self] kind in
             self?.handleUrgentInput(kind)
@@ -275,6 +291,7 @@ final class OverlayCoordinator {
         inputMonitor.stop()
         pointerOverlay.restore()
         yarnPanel.dismiss()
+        elementFXSim.clear()
         soundEngine.stopAll(wait: waitAudio)
 
         for o in observers { NotificationCenter.default.removeObserver(o) }
@@ -307,6 +324,7 @@ final class OverlayCoordinator {
             releasePausedResources(clearScreenCache: false)
             pointerOverlay.restore()
             yarnPanel.dismiss()
+            elementFXSim.clear()
             soundEngine.stopAll(wait: false)
         } else if running && !isSystemSuspended {
             inputMonitor.setEventMonitorsSuspended(false)
@@ -387,10 +405,14 @@ final class OverlayCoordinator {
     }
 
     func refreshHideTyping() {
-        guard !preferences.hideTyping,
-              running, !isSystemSuspended, !pausedForFullscreen,
-              follower.typingHidden else { return }
-        stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
+        guard running, !isSystemSuspended, !pausedForFullscreen else { return }
+        if preferences.typingAvoidance == .off && (follower.typingHidden || follower.typingSteppedAside) {
+            stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
+        } else if preferences.typingAvoidance != .hide && follower.typingHidden {
+            stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
+        } else if preferences.typingAvoidance != .stepAside && follower.typingSteppedAside {
+            stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
+        }
     }
 
     func refreshShrinkOnMenu() {
@@ -401,6 +423,20 @@ final class OverlayCoordinator {
 
     private func handleMenuOpenChanged() {
         guard running && !isSystemSuspended && !pausedForFullscreen else { return }
+        forceNextRender = true
+        if displayLink == nil && renderer.hasAvailableSlot {
+            stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
+        }
+    }
+
+    /// 切换动作元素特效主题时清除旧粒子，非关闭态发射一记环状预览爆发并立即刷新画面
+    func refreshElementFX() {
+        elementFXSim.clear()
+        guard running && !isSystemSuspended && !pausedForFullscreen else { return }
+        let fx = preferences.elementFX
+        if fx != .none && !follower.typingHidden {
+            elementFXSim.emitThemePreviewBurst(theme: fx)
+        }
         forceNextRender = true
         if displayLink == nil && renderer.hasAvailableSlot {
             stepAndRender(now: CACurrentMediaTime(), fromLowRateTimer: false)
@@ -445,6 +481,7 @@ final class OverlayCoordinator {
                 screenScale: scrInfo?.scale ?? 2.0,
                 hideRequested: self.shouldHideNativeCursor(remoteInputActive: self.inputMonitor.isRemoteInputActive),
                 typingHidden: self.follower.typingHidden,
+                typingStepAside: self.follower.typingSteppedAside,
                 deferLayerCommit: true
             )
             self.presentInitialFrame(panel: cur, screen: scrInfo)
@@ -491,6 +528,7 @@ final class OverlayCoordinator {
             screenManager.cancelInactiveRelease()
             inputMonitor.stop()
             pointerOverlay.restore()
+            elementFXSim.clear()
             soundEngine.stopAll(wait: false)
             releasePausedResources(clearScreenCache: false)
             lastFullscreenDetected = false
@@ -591,7 +629,7 @@ final class OverlayCoordinator {
         guard running && !isSystemSuspended && !pausedForFullscreen else { return }
         if kind != .click && displayLink != nil { return }
         if Self.shouldFilterUrgentByAnchor(kind: kind) {
-            if follower.typingHidden {
+            if follower.typingHidden || follower.typingSteppedAside {
                 let ptr = NSEvent.mouseLocation
                 if follower.distanceFromTypingAnchor(ptr) <= 2.0 {
                     return
@@ -731,6 +769,9 @@ final class OverlayCoordinator {
             gridRes: CatRenderer.liveGridRes,
             viewScale: viewScale,
             hitRings: follower.hitRings,
+            playState: follower.playRenderState,
+            elementFXTheme: prefs.elementFX,
+            elementParticles: elementFXSim.activeParticles,
             out: solvedFrame
         )
         return renderer.drawInTransaction(
@@ -741,6 +782,25 @@ final class OverlayCoordinator {
         )
     }
 
+    /// 判定当前帧是否需要轻量轮询键盘敲击计数（.stepAside 清醒期间持续轮询以捕捉停敲后重新打字）
+    static func shouldPollTyping(
+        mode: TypingAvoidanceMode,
+        state: ClipId,
+        typingHidden: Bool,
+        typingSteppedAside: Bool,
+        idleDuration: Double
+    ) -> Bool {
+        switch mode {
+        case .off:
+            return false
+        case .hide:
+            return !typingHidden && idleDuration > 0.2
+        case .stepAside:
+            let sleepingOrLying = (state == .sleep || state == .lieDown)
+            return !sleepingOrLying && (typingSteppedAside || idleDuration > 0.2)
+        }
+    }
+
     private func stepAndRender(now: CFTimeInterval, fromLowRateTimer: Bool, overrideSample: MouseSample? = nil) {
         autoreleasepool {
             let rawDt = lastTime == 0 ? (1.0 / 60.0) : max(0.001, now - lastTime)
@@ -749,7 +809,14 @@ final class OverlayCoordinator {
             lastTime = max(lastTime, now)
 
             let prefs = preferences
-            let shouldPollTyping = prefs.hideTyping && !follower.typingHidden && follower.idleDuration > 0.2
+            let mode = prefs.typingAvoidance
+            let shouldPollTyping = Self.shouldPollTyping(
+                mode: mode,
+                state: follower.state,
+                typingHidden: follower.typingHidden,
+                typingSteppedAside: follower.typingSteppedAside,
+                idleDuration: follower.idleDuration
+            )
             let sample = overrideSample ?? inputMonitor.sample(shouldPollTyping: shouldPollTyping)
 
             var switchedScreen: ScreenPanelManager.CachedScreen?
@@ -775,7 +842,7 @@ final class OverlayCoordinator {
             let screenScale = screenManager.activeScreenInfo?.scale ?? 2.0
 
             // 打字全透明稳态快捷路径：精确归零主浮窗 alphaValue（触发 WindowServer 剔除）并停止音频循环
-            let alreadyFullyHidden = prefs.hideTyping && follower.typingHidden && follower.typingAlpha <= 0.01 && !yarnPanel.isMoving && switchedScreen == nil
+            let alreadyFullyHidden = (mode == .hide) && follower.typingHidden && follower.typingAlpha <= 0.01 && !yarnPanel.isMoving && switchedScreen == nil
             if alreadyFullyHidden && sample.leftClicks == 0 && sample.rightClicks == 0 && sample.otherClicks == 0 && abs(sample.scrollDelta) < 0.5 && sample.volumeChanged == nil {
                 let wakeMove = follower.distanceFromTypingAnchor(sample.position) > 2.0
                 if !wakeMove {
@@ -812,7 +879,31 @@ final class OverlayCoordinator {
             let prevTypingAlpha = follower.typingAlpha
             let prevShrinkFactor = follower.shrinkFactor
 
-            follower.step(dt: dt, animDt: animDt, sample: sample, scale: prefs.scale, hideTyping: prefs.hideTyping, shrinkOnMenu: prefs.shrinkOnMenu)
+            follower.step(
+                dt: dt,
+                animDt: animDt,
+                sample: sample,
+                scale: prefs.scale,
+                typingAvoidance: mode,
+                screenFrame: screenManager.activeScreenInfo?.frame,
+                shrinkOnMenu: prefs.shrinkOnMenu,
+                yarnPresent: yarnPanel.isPresent
+            )
+            let rawDeltaX = follower.catPos.x - prevCatPos.x
+            let rawDeltaY = follower.catPos.y - prevCatPos.y
+            let fxDelta = (switchedScreen != nil || hypot(rawDeltaX, rawDeltaY) > 200.0)
+                ? CGPoint.zero
+                : CGPoint(x: rawDeltaX, y: rawDeltaY)
+            elementFXSim.step(
+                dt: Float(dt),
+                theme: prefs.elementFX,
+                state: follower.state,
+                speed: follower.currentSmoothSpeed,
+                deltaScreenPt: fxDelta,
+                effScale: prefs.scale * follower.shrinkFactor,
+                typingHidden: follower.typingHidden,
+                typingSteppedAside: follower.typingSteppedAside
+            )
             let shrinkAnimating = abs(follower.shrinkFactor - prevShrinkFactor) > 0.001
                 || (prefs.shrinkOnMenu && sample.menuOpen && follower.shrinkFactor > 0.585)
                 || ((!prefs.shrinkOnMenu || !sample.menuOpen) && follower.shrinkFactor < 0.995)
@@ -824,6 +915,7 @@ final class OverlayCoordinator {
                 screenScale: screenScale,
                 hideRequested: shouldHideNativeCursor(remoteInputActive: sample.remoteInputActive),
                 typingHidden: follower.typingHidden,
+                typingStepAside: follower.typingSteppedAside,
                 pointerSpeedPtPerSec: follower.pointerSpeedPtPerSec,
                 deferLayerCommit: true
             )
@@ -855,16 +947,22 @@ final class OverlayCoordinator {
 
             let maxHz = screenManager.activeScreenInfo?.maxHz ?? 60
             let isResting = (follower.state == .sleep || follower.state == .lieDown)
+            let asideMoving = follower.isTypingSteppedAsideMoving
+            let playingToy = (follower.state == .play || follower.toyShow > 0.01)
+            let hasFX = (prefs.elementFX != .none && elementFXSim.hasActiveParticles)
             let active = follower.activePaw != nil
                 || follower.isMeowing
                 || follower.state == .wake
+                || follower.state == .drag
+                || follower.state == .stretch
+                || asideMoving
                 || yarnPanel.isMoving
                 || shrinkAnimating
                 || follower.state == .walk || follower.state == .run
                 || follower.state == .spinFall || follower.state == .purr360 || follower.state == .roll
                 || (!isResting && follower.idleDuration < 1.2)
             let targetHz: Float
-            // 打字淡出与复显淡入均保持 60Hz 丝滑过渡，全透明稳态降至 2Hz
+            // 打字淡出与复显淡入均保持 60Hz 丝滑过渡，全透明稳态降至 2Hz；自主玩耍/残留粒子封顶 60Hz 兼顾流畅与节能
             let typingFading = (follower.typingHidden && follower.typingAlpha > 0.01) || (!follower.typingHidden && follower.typingAlpha < 0.99)
             if typingFading {
                 targetHz = min(60, maxHz)
@@ -872,6 +970,8 @@ final class OverlayCoordinator {
                 targetHz = 2.0
             } else if active {
                 targetHz = min(120, max(50, maxHz))
+            } else if playingToy || hasFX {
+                targetHz = min(60, maxHz)
             } else if follower.state == .sleep {
                 let sleepAge = now - sleepEnteredAt
                 targetHz = sleepAge > 30.0 ? 5.0 : 10.0
@@ -893,6 +993,8 @@ final class OverlayCoordinator {
                 || sample.volumeChanged != nil
                 || follower.activePaw != nil
                 || follower.isMeowing
+                || playingToy
+                || hasFX
                 || yarnPanel.isMoving
                 || follower.state != prevFollowerState
                 || movedMeaningfully

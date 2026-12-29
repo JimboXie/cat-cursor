@@ -216,6 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sc.onThemeChanged = { theme in
             NSApp.appearance = theme.nsAppearance
         }
+        sc.onElementFXChanged = { [weak self] in
+            self?.coordinatorStorage?.refreshElementFX()
+        }
         settingsController = sc
         NSApp.activate(ignoringOtherApps: true)
         sc.showWindow(nil)

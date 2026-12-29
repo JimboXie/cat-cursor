@@ -16,6 +16,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onPauseFullscreenChanged: (() -> Void)?
     var onSoundEnabledChanged: ((Bool) -> Void)?
     var onThemeChanged: ((AppTheme) -> Void)?
+    var onElementFXChanged: (() -> Void)?
 
     let preferences: Preferences
     let soundEngine: SoundEngine
@@ -31,6 +32,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var loginItemSwitch: NSSwitch?
     var loginItemSubtitle: NSTextField?
     var themeControl: ThemeSegmentedControl?
+    var typingAvoidanceControl: TypingAvoidanceSegmentedControl?
     var hideCursorSwitch: NSSwitch?
 
     // 外观 tab 控件（previewView 按 Tab 懒创建、离页即销毁）
@@ -41,6 +43,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var previewTriggerLabel: NSTextField?
     var actionPillButtons: [ClipId: NSButton] = [:]
     var coatCards: [CoatId: CoatChoiceCard] = [:]
+    var elementFXPicker: ElementFXThemePicker?
     var scaleSlider: ScrollableSlider?
     var scaleValueLabel: NSTextField?
     var selectedPreviewClip: ClipId = .purr360
@@ -79,6 +82,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var playingPreviewKindForTest: SoundPreviewKind? { playingPreviewKind }
     var previewSessionTokenForTest: UInt64 { previewSessionToken }
     var windowObserverCountForTest: Int { windowObservers.count }
+    var actionPillCountForTest: Int { actionPillButtons.count }
     func actionPillTitleForTest(_ clip: ClipId) -> String? { actionPillButtons[clip]?.attributedTitle.string }
 
     func beginPreviewSessionForTest(_ kind: SoundPreviewKind) -> UInt64 {
@@ -191,13 +195,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func ensurePreviewView() -> CatPreviewMetalView? {
         if let pv = previewView { return pv }
         guard let stage = previewStageView else { return nil }
-        let pv = CatPreviewMetalView(frame: stage.bounds, initialCoat: preferences.coat)
+        let pv = CatPreviewMetalView(frame: stage.bounds, initialCoat: preferences.coat, initialElementFX: preferences.elementFX)
         pv.translatesAutoresizingMaskIntoConstraints = false
         pv.sequencer.selectClip(selectedPreviewClip)
         pv.onClipChanged = { [weak self] clip, cn, trigger in
             guard let self else { return }
             self.selectedPreviewClip = clip
-            self.previewBadgeLabel?.stringValue = "\(cn) · \(clip.englishName(for: self.preferences.coat.speciesId))"
+            if clip == .play {
+                self.previewBadgeLabel?.stringValue = cn
+            } else {
+                self.previewBadgeLabel?.stringValue = "\(cn) · \(clip.englishName(for: self.preferences.coat.speciesId))"
+            }
             self.previewTriggerLabel?.stringValue = trigger
             self.refreshActionPillSelection(active: clip)
         }
@@ -471,7 +479,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         switch kind {
         case .pat: return "单爪"
         case .pats: return "双爪"
-        case .rub: return "伸展"
+        case .rub: return "拖拽"
         case .drop: return "落地"
         case .fall: return "晕倒"
         default: return "试听"
@@ -489,7 +497,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             pv.selectClip(clip)
         } else {
             let animal = preferences.coat.speciesId
-            previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: clip, animal: animal)) · \(clip.englishName(for: animal))"
+            if clip == .play {
+                let toyName = PlayToyKind.pounce.chineseName(for: animal)
+                previewBadgeLabel?.stringValue = "自主玩耍 · \(toyName)"
+            } else {
+                previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: clip, animal: animal)) · \(clip.englishName(for: animal))"
+            }
             previewTriggerLabel?.stringValue = PreviewActionSequencer.triggerDescription(for: clip, animal: animal)
             refreshActionPillSelection(active: clip)
         }
@@ -532,6 +545,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func onHideTypingSwitch(_ sender: NSSwitch) {
         preferences.hideTyping = (sender.state == .on)
+        typingAvoidanceControl?.setSelectedMode(preferences.typingAvoidance)
+        onHideTypingChanged?()
+    }
+
+    func applyTypingAvoidance(_ mode: TypingAvoidanceMode) {
+        preferences.typingAvoidance = mode
+        typingAvoidanceControl?.setSelectedMode(mode)
         onHideTypingChanged?()
     }
 
@@ -549,6 +569,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         preferences.coat = coat
         for (c, card) in coatCards { card.setSelected(c == coat) }
         previewView?.coat = coat
+        if previewView == nil && selectedPreviewClip == .play {
+            previewBadgeLabel?.stringValue = "自主玩耍 · \(PlayToyKind.pounce.chineseName(for: coat.speciesId))"
+        }
         refreshSpeciesLabels()
         if currentTab == 3, let iv = aboutIconView {
             iv.image = CatAvatarRenderer.loadBundledOrRender(
@@ -560,6 +583,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             )
         }
         onCoatChanged?()
+    }
+
+    func applyElementFX(_ theme: ElementFXTheme) {
+        preferences.elementFX = theme
+        elementFXPicker?.setSelectedTheme(theme)
+        previewView?.elementFX = theme
+        onElementFXChanged?()
     }
 
     @objc func onScaleSlider(_ sender: NSSlider) {
@@ -596,7 +626,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc func onSoundSwitch(_ sender: NSSwitch) {
         let enabled = (sender.state == .on)
         preferences.soundEnabled = enabled
-        soundEngine.applyConfig(enabled: enabled, volume: preferences.volume)
+        soundEngine.applyConfig(enabled: enabled, volume: preferences.volume, idlePlaySoundEnabled: preferences.idlePlaySoundEnabled)
         if !enabled {
             previewSessionToken &+= 1
             soundEngine.stopPreview()
@@ -606,6 +636,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             soundEngine.playMeow(loud: 0.4, coat: preferences.coat)
         }
         onSoundEnabledChanged?(enabled)
+    }
+
+    @objc func onIdlePlaySoundSwitch(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        preferences.idlePlaySoundEnabled = enabled
+        soundEngine.applyConfig(enabled: preferences.soundEnabled, volume: preferences.volume, idlePlaySoundEnabled: enabled)
     }
 
     /// 供回归测试模拟触发音效开关

@@ -147,6 +147,7 @@ final class PointerOverlay {
     private var pollAccum: Double = 0
     private var shown = false
     private var wasTypingHidden = false
+    private var wasTypingStepAside = false
     private struct PendingCursorVisual {
         let isArrow: Bool
         let glyph: CachedCursorGlyph?
@@ -175,6 +176,7 @@ final class PointerOverlay {
     var isOccludedBySystemForTest: Bool { occludedBySystem }
     var hasOcclusionObserverForTest: Bool { occlusionObserver != nil }
     var appliedAlphaForTest: CGFloat { panel?.alphaValue ?? -1 }
+    var isTypingStepAsideForTest: Bool { wasTypingStepAside }
 
     init() {
         arrowSignature = Self.computeSignature(of: NSCursor.arrow)
@@ -202,7 +204,7 @@ final class PointerOverlay {
                 SystemPointer.show()
             }
         } else {
-            if shown && lastHideRequested && !wasTypingHidden, let p = panel, lastAlpha != 1.0 {
+            if shown && lastHideRequested && !wasTypingHidden && !wasTypingStepAside, let p = panel, lastAlpha != 1.0 {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 p.alphaValue = 1.0
@@ -210,7 +212,7 @@ final class PointerOverlay {
                 lastAlpha = 1.0
                 pendingAlpha = 1.0
             }
-            if applySystemPointer && shown && lastHideRequested {
+            if applySystemPointer && shown && lastHideRequested && !wasTypingStepAside {
                 SystemPointer.hide(forceCheck: true)
             }
         }
@@ -406,7 +408,7 @@ final class PointerOverlay {
 
     /// 供 App 激活/跨屏时立即补检系统光标隐藏状态
     func forceCursorHideCheck() {
-        guard shown, !occludedBySystem else { return }
+        guard shown, !occludedBySystem, !wasTypingStepAside else { return }
         SystemPointer.hide(forceCheck: true)
     }
 
@@ -432,12 +434,15 @@ final class PointerOverlay {
         screenScale: CGFloat,
         hideRequested: Bool,
         typingHidden: Bool,
+        typingStepAside: Bool = false,
         pointerSpeedPtPerSec: Float = 0,
         deferLayerCommit: Bool = false
     ) {
         let shouldHide = hideRequested && SystemPointer.isAvailable
         lastHideRequested = shouldHide
         guard shouldHide else {
+            wasTypingHidden = false
+            wasTypingStepAside = false
             restore()
             return
         }
@@ -448,9 +453,10 @@ final class PointerOverlay {
         }
         let now = CACurrentMediaTime()
 
-        // 从打字隐藏恢复时立即补检系统光标与刷新语义光标
-        let recoveredFromTyping = wasTypingHidden && !typingHidden
+        // 从打字隐藏或侧移放行恢复时立即补检系统光标与刷新语义光标
+        let recoveredFromTyping = (wasTypingHidden && !typingHidden) || (wasTypingStepAside && !typingStepAside)
         wasTypingHidden = typingHidden
+        wasTypingStepAside = typingStepAside
 
         let localPos = computeLocalPosition(pointer: pointer, screenScale: screenScale)
         // 遮挡态直接短路：跳过语义光标轮询与任何 SystemPointer.hide，并同步保持透明避免双光标
@@ -466,6 +472,17 @@ final class PointerOverlay {
 
         if typingHidden {
             SystemPointer.hide(forceCheck: false)
+            pendingLocalPos = localPos
+            pendingAlpha = 0.0
+            if !shown { pendingOrderFront = true }
+            hasPendingLayoutCommit = true
+            if !deferLayerCommit { commitPendingLayerLayoutIfNeeded() }
+            return
+        }
+
+        // 打字侧移观看：放行系统原生光标 / I-beam，自绘光标层透明防双光标
+        if typingStepAside {
+            SystemPointer.show()
             pendingLocalPos = localPos
             pendingAlpha = 0.0
             if !shown { pendingOrderFront = true }
