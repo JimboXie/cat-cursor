@@ -7,7 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var preferences = Preferences.shared
     private lazy var soundEngine = SoundEngine.shared
     private var coordinatorStorage: OverlayCoordinator?
-    private var cachedStatusIcons: [CoatId: NSImage] = [:]
+    private var cachedStatusIcon: (coat: CoatId, image: NSImage)?
     private var settingsController: SettingsWindowController?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
@@ -85,8 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func statusIcon(for coat: CoatId) -> NSImage? {
-        if let cached = cachedStatusIcons[coat] {
-            return cached
+        if let cached = cachedStatusIcon, cached.coat == coat {
+            return cached.image
         }
         guard let img = CatAvatarRenderer.loadBundledOrRender(
             kind: "status",
@@ -97,7 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) else {
             return nil
         }
-        cachedStatusIcons[coat] = img
+        cachedStatusIcon = (coat, img)
         return img
     }
 

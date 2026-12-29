@@ -3,7 +3,7 @@
 **Cat Cursor** 是一款基于 **Swift 5 + 纯 AppKit + Metal GPU SDF + AVAudioEngine** 构建的 macOS 原生桌面伴随应用。它在你的鼠标指针旁饲养一只实时 3D 骨骼解算、带纯白贴纸描边与柔和地面投影的桌面萌宠（内置黑猫、橘猫、棕狗、巴哥犬、腊肠犬、金毛、仓鼠与灰兔 8 款外观），能够随你的点击、移动、摇晃、滚轮、拖拽、打字与系统音量变化做出自然生动的反馈，同时保持极低的 CPU、GPU 与内存占用。
 
 - **系统要求**：**macOS 14.0 (Sonoma) 及以上**（支持 Apple Silicon `arm64` 与 Intel `x86_64` Universal Binary，需支持 Metal；暂不支持 macOS 13 Ventura 及更早版本）
-- **版本**：`0.2.0`
+- **版本**：`0.2.1`
 - **零重型框架**：纯 AppKit 菜单栏常驻应用（`LSUIElement = true`），不引入 SwiftUI、Combine、CoreData、WebKit 或 Electron
 - **零权限与纯离线**：无需辅助功能或输入监控权限，完全本地运行，零网络请求
 
@@ -141,10 +141,10 @@
 | 应用二进制体积 | **`3.4 MB`**（Universal `arm64 + x86_64`） | 离线预编译 `default.metallib` 仅 `62 KB`；纯 Swift + AppKit，零重型框架 |
 | 常驻物理内存（Footprint） | 运行态稳态 **`28.5~30.1 MB`**（峰值 `32.9 MB`，`IOAccelerator 3.7~4.0 MB`、`IOSurface 384 KB`） | `SpeciesScratch` 复用池与切物种音频驱逐；双态 `leaks` 均为 **`0 bytes`** |
 | 桌面静置 / 后台轮询 | 静置 CPU **`0.0%`**，深睡稳态 `5 Hz` | 默认关闭全屏暂停且无弹窗时，后台 WindowServer 轮询自动 **`0 Hz` 挂起**（零周期性 IPC），活跃期关闭全局 `.mouseMoved` 监听 |
-| GPU Compute 管线 | **`3 Pass`** | `160×160` 预处理支撑表 + 三档双边滞回网格 + `16×16` 线程组融合平滑卷积 + 单次管线/缓冲绑定（紧致 AABB Quad） |
+| GPU Compute 管线 | **`3 Pass`** | `160×160` 预处理支撑表 + 三档双边滞回网格 + `16×16` 线程组融合平滑卷积（Pass 3 共享内存单次读纹理削减 54.5% 带宽）+ 单次管线/缓冲绑定 + 主线程 GPU 拥堵退避保护 |
 | 睡眠 / 锁屏 / 全屏能耗 | **`5 Hz / 0 Hz`** | 深度睡眠降至 `5Hz`（带 `0.3s` 降档滞回）；锁屏与全屏应用彻底停帧并摘除监听；`allowsNextDrawableTimeout = true` 防主线程无限等待 |
 | 音频内存与后台唤醒 | 空闲 **`0 Hz` 零唤醒 + `25s` teardown** | `22.05kHz` 单声道直连 `mainMixerNode` 懒加载；按需 `fadeTimer` 淡变完即挂起，`DispatchWorkItem` 三段式 `1.5s` `pause()` / `10s` `stop()` / `25s` 彻底释放引擎，切物种驱逐旧缓冲 |
-| 自动化回归测试 | **`98 / 98 PASS`** | 覆盖 8 物种、16 动作、46 段原声、`SpeciesScratch` 零热路径堆分配与 O(1) 动作衔接缓存、默认全屏关 0Hz 挂起、睡眠气泡实时计时、事务原子锁、切物种音频驱逐、多屏拓扑与统一光标门控 |
+| 自动化回归测试 | **`102 / 102 PASS`** | 覆盖 8 物种、16 动作、46 段原声、`default.metallib` macOS 14.0+ 兼容头校验、`stopAll` 取消挂起叫声、GPU 拥堵退避、物种音效元数据单一事实源、默认全屏关 0Hz 挂起、睡眠气泡实时计时、事务原子锁与多屏拓扑 |
 
 > 注：打开设置面板后，macOS 27 系统 AppKit 控件框架会动态加载界面渲染组件缓存；关闭设置面板会立即停帧并释放预览显存与顶点缓冲。
 
@@ -177,7 +177,7 @@ SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE="my-profile" ./buil
 ### 自动化测试与离线导出
 
 ```zsh
-# 运行全部 98 项核心逻辑、多物种、并发安全、能耗与物理回归测试
+# 运行全部 102 项核心逻辑、多物种、并发安全、能耗与物理回归测试
 "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest
 "build/Cat Cursor.app/Contents/MacOS/CatCursor" --selftest
 
@@ -212,7 +212,7 @@ cat-cursor/
 │   │   ├── AppDelegate.swift               # 菜单栏图标、4 项右击菜单、全局快捷键与防双开
 │   │   ├── CatAvatarRenderer.swift         # 无状态离屏头像渲染辅助
 │   │   ├── Preferences.swift               # OSAllocatedUnfairLock 偏好存储与防抖落盘接口
-│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 98 项自动化回归测试
+│   │   ├── DiagnosticsRunner.swift         # 离线导图、静态头像预渲染与 102 项自动化回归测试
 │   │   └── Settings/
 │   │       ├── SettingsWindowController.swift      # 4 Tab 卡片式设置面板、按 Tab 懒加载与试听令牌
 │   │       ├── SettingsWindowController+Tabs.swift # 各标签页视图构造扩展
@@ -292,4 +292,4 @@ cat-cursor/
 在 **设置…** → **通用** 中开启 **全屏应用时自动暂停**，检测到全屏普通窗口后应用会自动停帧至 `0 Hz` 并恢复原生光标，退出全屏后自动恢复。
 
 **Q：在没有安装 `MetalToolchain` 的 Mac 上能否正常构建？**
-可以。`build.sh` 会自动检测环境；未检测到 `xcrun metal` 时会打包 `Shaders/*.metal` 源码并在首次启动时通过运行时编译回退加载。
+可以。`build.sh` 会自动检测环境；安装 `MetalToolchain` 时强制锁定 `-mmacosx-version-min=14.0` 生成兼容 macOS 14.0+ 的 `default.metallib`（`MTLB 2.7`），并始终随包附带 `Shaders/` 源码作为双保险运行时编译回退。

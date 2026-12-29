@@ -2478,6 +2478,71 @@ enum DiagnosticsRunner {
         }
         check(allVSValid, "CatAvatarRenderer.viewScale 单一事实源 8×3 全有效通过")
 
+        // 98. 包内 default.metallib 最低系统版本兼容校验（<= macOS 14.0, MTLB <= 2.7）与回退源码完整性
+        var metalLibCompatOk = true
+        var metalLibInfo = "missing"
+        if let metallibURL = Bundle.main.url(forResource: "default", withExtension: "metallib"),
+           let data = try? Data(contentsOf: metallibURL),
+           data.count >= 16 {
+            let magic = String(bytes: data[0..<4], encoding: .ascii) ?? ""
+            func readU16LE(_ offset: Int) -> UInt16 {
+                UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+            }
+            let fmtMaj = readU16LE(6)
+            let fmtMin = readU16LE(8)
+            let osMaj = readU16LE(12)
+            let osMin = readU16LE(14)
+            metalLibInfo = "\(magic) \(fmtMaj).\(fmtMin) minOS=\(osMaj).\(osMin)"
+            metalLibCompatOk = (magic == "MTLB" && fmtMaj == 2 && fmtMin <= 7 && (osMaj < 14 || (osMaj == 14 && osMin == 0)))
+        }
+        let fallbackSrcOk: Bool = {
+            guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Shaders"),
+                  let src = MetalContext.buildFallbackSource(from: dir) else {
+                return false
+            }
+            return !src.isEmpty
+        }()
+        check(
+            metalLibCompatOk && fallbackSrcOk,
+            "包内 default.metallib 兼容 macOS 14.0+ 且源码回退齐全 (\(metalLibInfo), fallback=\(fallbackSrcOk))"
+        )
+
+        // 99. SoundEngine.stopAll 未初始化引擎时也能取消挂起的延迟叫声（灰兔 wait=0.10s）
+        let s99 = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.0))
+        s99.playMeow(loud: 0.9, coat: .rabbit)
+        Thread.sleep(forTimeInterval: 0.02)
+        let hadPending99 = s99.hasPendingVoiceWorkForTest
+        s99.stopAll(wait: true)
+        let cleared99 = !s99.hasPendingVoiceWorkForTest
+        Thread.sleep(forTimeInterval: 0.15)
+        let stillUnalloc99 = !s99.isEngineAllocatedForTest
+        check(
+            hadPending99 && cleared99 && stillUnalloc99,
+            "SoundEngine.stopAll 未建引擎态取消挂起叫声通过 (had=\(hadPending99), clr=\(cleared99), unalloc=\(stillUnalloc99))"
+        )
+
+        // 100. CatRenderer.resolveCongestionBackoff 拥堵退避边界校验
+        let bNormal = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.002, drawableNil: false, now: 10.0, currentBackoffUntil: 10.05)
+        let bNil = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.001, drawableNil: true, now: 10.0, currentBackoffUntil: 0)
+        let bSlow = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.020, drawableNil: false, now: 10.0, currentBackoffUntil: 10.05)
+        let bMono = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.020, drawableNil: false, now: 10.0, currentBackoffUntil: 10.50)
+        check(
+            bNormal == 0 && abs(bNil - 10.12) < 1e-6 && abs(bSlow - 10.12) < 1e-6 && abs(bMono - 10.50) < 1e-6,
+            "CatRenderer.resolveCongestionBackoff 边界与单调性校验通过 (normal=\(bNormal), nil=\(bNil), slow=\(bSlow), mono=\(bMono))"
+        )
+
+        // 101. SoundEngine.speciesLabels 全 7 物种单一事实源非空且文案准确
+        let allLabelsOk = AnimalSpeciesId.allCases.allSatisfy { sp in
+            let l = SoundEngine.speciesLabels(for: sp)
+            return !l.loud.isEmpty && !l.soft.isEmpty && !l.happy.isEmpty && !l.sleep.isEmpty
+        }
+        let specLabelsOk = allLabelsOk
+            && SoundEngine.speciesLabels(for: .cat).loud.contains("meow1~4")
+            && SoundEngine.speciesLabels(for: .rabbit).loud.contains("thump1~3")
+            && SoundEngine.speciesLabels(for: .hamster).loud.contains("squeak1~4")
+            && SoundEngine.speciesLabels(for: .pug).loud.contains("arf1~3")
+        check(specLabelsOk, "SoundEngine.speciesLabels 全 7 物种元数据校验通过")
+
         SoundEngine.shared.stopAll(wait: true)
         return failed ? 1 : 0
     }

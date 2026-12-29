@@ -1,12 +1,20 @@
 import AVFoundation
 import Foundation
 
-/// 设置页试听音效枚举（对应全部 14 段猫/共用音频）
+/// 设置页试听音效枚举（对应全部 8 物种 46 段原声音效）
 enum SoundPreviewKind: Equatable {
     case meowLoud, meowSoft, pat, pats, purr, roll, sleep, rub, drop, fall
 }
 
-/// 14 段内置音效引擎（零 Preferences 反向依赖、按需淡变定时器 0Hz 稳态、三段式 1.5s pause / 10s stop / 25s teardown）
+/// 物种音效分组文案元数据（与 VoiceSpec 同处维护，单一事实源）
+struct SoundSpeciesLabels: Equatable {
+    let loud: String
+    let soft: String
+    let happy: String
+    let sleep: String
+}
+
+/// 46 段多物种原声音效引擎（零 Preferences 反向依赖、按需淡变定时器 0Hz 稳态、三段式 1.5s pause / 10s stop / 25s teardown）
 final class SoundEngine {
     static let shared = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: true, volume: 0.8))
 
@@ -56,17 +64,43 @@ final class SoundEngine {
         let sleep: String
         let wait: Double
         let again: Double
+        let labels: SoundSpeciesLabels
     }
 
     private static let voices: [AnimalSpeciesId: VoiceSpec] = [
-        .cat:       VoiceSpec(loud: ["meow1", "meow2", "meow3", "meow4"], soft: ["mew1", "mew2"], happy: "purr", sleep: "sleep", wait: 0.0, again: 0.0),
-        .dog:       VoiceSpec(loud: ["bark1", "bark2", "bark3", "bark4"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
-        .pug:       VoiceSpec(loud: ["arf1", "arf2", "arf3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
-        .dachshund: VoiceSpec(loud: ["ruff1", "ruff2", "ruff3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
-        .golden:    VoiceSpec(loud: ["wuf1", "wuf2", "wuf3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36),
-        .hamster:   VoiceSpec(loud: ["squeak1", "squeak2", "squeak3", "squeak4"], soft: ["peep1", "peep2"], happy: "nibble", sleep: "hamsleep", wait: 0.0, again: 0.30),
-        .rabbit:    VoiceSpec(loud: ["thump1", "thump2", "thump3"], soft: ["thumplow1", "thumplow2"], happy: "munch", sleep: "rabbitsleep", wait: 0.10, again: 0.36),
+        .cat: VoiceSpec(
+            loud: ["meow1", "meow2", "meow3", "meow4"], soft: ["mew1", "mew2"], happy: "purr", sleep: "sleep", wait: 0.0, again: 0.0,
+            labels: SoundSpeciesLabels(loud: "大声喵叫 (meow1~4)", soft: "轻声咪叫 (mew1~2)", happy: "开心打呼噜 (purr 循环)", sleep: "打盹呼噜 (sleep 循环)")
+        ),
+        .dog: VoiceSpec(
+            loud: ["bark1", "bark2", "bark3", "bark4"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36,
+            labels: SoundSpeciesLabels(loud: "大声汪叫 (bark1~4)", soft: "轻声低吠 (boof1~2)", happy: "开心喘气 (pant 循环)", sleep: "狗狗打鼾 (dogsleep 循环)")
+        ),
+        .pug: VoiceSpec(
+            loud: ["arf1", "arf2", "arf3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36,
+            labels: SoundSpeciesLabels(loud: "短促汪叫 (arf1~3)", soft: "轻声低吠 (boof1~2)", happy: "开心喘气 (pant 循环)", sleep: "狗狗打鼾 (dogsleep 循环)")
+        ),
+        .dachshund: VoiceSpec(
+            loud: ["ruff1", "ruff2", "ruff3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36,
+            labels: SoundSpeciesLabels(loud: "清亮吠叫 (ruff1~3)", soft: "轻声低吠 (boof1~2)", happy: "开心喘气 (pant 循环)", sleep: "狗狗打鼾 (dogsleep 循环)")
+        ),
+        .golden: VoiceSpec(
+            loud: ["wuf1", "wuf2", "wuf3"], soft: ["boof1", "boof2"], happy: "pant", sleep: "dogsleep", wait: 0.0, again: 0.36,
+            labels: SoundSpeciesLabels(loud: "醇厚汪叫 (wuf1~3)", soft: "轻声低吠 (boof1~2)", happy: "开心喘气 (pant 循环)", sleep: "狗狗打鼾 (dogsleep 循环)")
+        ),
+        .hamster: VoiceSpec(
+            loud: ["squeak1", "squeak2", "squeak3", "squeak4"], soft: ["peep1", "peep2"], happy: "nibble", sleep: "hamsleep", wait: 0.0, again: 0.30,
+            labels: SoundSpeciesLabels(loud: "清脆吱叫 (squeak1~4)", soft: "轻声啾叫 (peep1~2)", happy: "啃食欢响 (nibble 循环)", sleep: "仓鼠轻鼾 (hamsleep 循环)")
+        ),
+        .rabbit: VoiceSpec(
+            loud: ["thump1", "thump2", "thump3"], soft: ["thumplow1", "thumplow2"], happy: "munch", sleep: "rabbitsleep", wait: 0.10, again: 0.36,
+            labels: SoundSpeciesLabels(loud: "后腿重跺 (thump1~3)", soft: "轻跺提示 (thumplow1~2)", happy: "嚼草欢响 (munch 循环)", sleep: "兔兔轻呼吸 (rabbitsleep 循环)")
+        ),
     ]
+
+    static func speciesLabels(for species: AnimalSpeciesId) -> SoundSpeciesLabels {
+        (voices[species] ?? voices[.cat]!).labels
+    }
 
     private static let loopKeys: Set<String> = ["purr", "roll", "sleep", "pant", "dogsleep", "nibble", "hamsleep", "munch", "rabbitsleep"]
     private static let residentKeys: Set<String> = ["pat", "pats"]
@@ -956,6 +990,8 @@ final class SoundEngine {
 
     func stopAll(wait: Bool = false) {
         let block: () -> Void = {
+            // 即使引擎尚未创建，也要取消已挂起的延迟叫声，防暂停/锁屏/全屏后复活出声
+            self.cancelPendingVoiceWorksLocked()
             guard self.isSetup else { return }
             self.teardownEngineLocked()
         }

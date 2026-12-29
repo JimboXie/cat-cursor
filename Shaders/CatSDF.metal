@@ -218,16 +218,25 @@ kernel void sdf_postprocess_fused(
     int baseX = int(tgid.x) * 16;
     int baseY = int(tgid.y) * 16;
 
-    // 1. 协作加载 22×22 共享内存（3px halo 覆盖 3 次 3×3 卷积依赖），存未模糊 mergedNoTail
+    // 1. 协作加载 22×22 共享内存（3px halo 覆盖 3 次 3×3 卷积依赖），单次读取 rgb 并缓存 tail/shadow 消除后续全局纹理读
     threadgroup float tileA[22][22];
     threadgroup float tileB[20][20];
     threadgroup float tileC[18][18];
+    threadgroup float tileTail[18][18];
+    threadgroup float tileShadow[16][16];
 
     for (int ty = ly; ty < 22; ty += 16) {
         int sy = clamp(baseY - 3 + ty, 0, h - 1);
         for (int tx = lx; tx < 22; tx += 16) {
             int sx = clamp(baseX - 3 + tx, 0, w - 1);
-            tileA[ty][tx] = inTex.read(uint2(sx, sy)).r;
+            float3 rgb = inTex.read(uint2(sx, sy)).rgb;
+            tileA[ty][tx] = rgb.r;
+            if (tx >= 2 && tx < 20 && ty >= 2 && ty < 20) {
+                tileTail[ty - 2][tx - 2] = rgb.g;
+            }
+            if (tx >= 3 && tx < 19 && ty >= 3 && ty < 19) {
+                tileShadow[ty - 3][tx - 3] = rgb.b;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -245,7 +254,7 @@ kernel void sdf_postprocess_fused(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. 第 2 次 3×3 卷积 + 耳尖锐利度恢复 + 尾巴平滑并集（20×20 -> 18×18，单次读取 rg 通道）
+    // 3. 第 2 次 3×3 卷积 + 耳尖锐利度恢复 + 尾巴平滑并集（20×20 -> 18×18，零全局纹理读取）
     for (int ty = ly; ty < 18; ty += 16) {
         int cgY = clamp(baseY - 1 + ty, 0, h - 1);
         int by = cgY - (baseY - 2);
@@ -257,15 +266,16 @@ kernel void sdf_postprocess_fused(
             float rBot = tileB[by + 1][bx - 1] + 2.0f * tileB[by + 1][bx] + tileB[by + 1][bx + 1];
             float rVal = (rTop + 2.0f * rMid + rBot) * 0.0625f;
 
-            float2 rg = inTex.read(uint2(cgX, cgY)).rg;
+            float rawR = tileA[ty + 2][tx + 2];
+            float tailG = tileTail[ty][tx];
             if (u.drawFlags.w > 0.5f) {
                 float2 p = u.gridBounds.xy + (float2(cgX, cgY) + 0.5f) * u.gridBounds.z;
                 float dTip = min(length(p - u.earTips.xy), length(p - u.earTips.zw));
                 if (dTip < 12.0f) {
-                    rVal = mix(rg.r, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
+                    rVal = mix(rawR, rVal, smoothstep_fast(4.0f, 12.0f, dTip));
                 }
             }
-            tileC[ty][tx] = sminPoly(rVal, rg.g, 5.0f);
+            tileC[ty][tx] = sminPoly(rVal, tailG, 5.0f);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -277,7 +287,7 @@ kernel void sdf_postprocess_fused(
     float rMid = tileC[ly + 1][lx] + 2.0f * tileC[ly + 1][lx + 1] + tileC[ly + 1][lx + 2];
     float rBot = tileC[ly + 2][lx] + 2.0f * tileC[ly + 2][lx + 1] + tileC[ly + 2][lx + 2];
     float finalD = (rTop + 2.0f * rMid + rBot) * 0.0625f;
-    float shadowCov = inTex.read(gid).b;
+    float shadowCov = tileShadow[ly][lx];
     outTex.write(float4(finalD, shadowCov, 0.0f, 0.0f), gid);
 }
 

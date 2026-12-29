@@ -47,6 +47,20 @@ final class CatRenderer {
     static let maxUnifiedVerts = 16384
     static let maxEllipsoids = SkeletonSolver.maxEllipsoids
     static let maxSegments = 260
+    static let gpuCongestionThresholdSec: CFTimeInterval = 0.016
+    static let gpuCongestionBackoffSec: CFTimeInterval = 0.12
+
+    static func resolveCongestionBackoff(
+        elapsedSec: CFTimeInterval,
+        drawableNil: Bool,
+        now: CFTimeInterval,
+        currentBackoffUntil: CFTimeInterval
+    ) -> CFTimeInterval {
+        if drawableNil || elapsedSec >= gpuCongestionThresholdSec {
+            return max(currentBackoffUntil, now + gpuCongestionBackoffSec)
+        }
+        return 0
+    }
 
     private let ctx = MetalContext.shared
     private let gridRes = liveGridRes
@@ -79,6 +93,8 @@ final class CatRenderer {
         var wantPurged = false
         var privatePurged = false
         var sharedPurged = false
+        /// 重 GPU 负载阻塞保护退避截止时间（`CACurrentMediaTime()` 基准，0 表示正常）
+        var congestionBackoffUntil: CFTimeInterval = 0
     }
 
     private let purgeState = OSAllocatedUnfairLock(initialState: PurgeState())
@@ -165,6 +181,7 @@ final class CatRenderer {
         purgeState.withLock { st in
             st.wantPurged = empty
             if !empty {
+                st.congestionBackoffUntil = 0
                 if st.sharedPurged {
                     setSharedBuffersPurgeableLocked(.nonVolatile)
                     st.sharedPurged = false
@@ -189,15 +206,29 @@ final class CatRenderer {
         }
     }
 
-    /// 原子化校验未暂停、恢复共享缓冲 `.nonVolatile` 并借出上传槽位（消除跨线程 .empty/memcpy 踩踏）
-    private func acquireSlotAndEnsureSharedNonVolatile() -> Int? {
+    /// 原子化校验未暂停、非拥堵退避态、恢复共享缓冲 `.nonVolatile` 并借出上传槽位（消除跨线程 .empty/memcpy 踩踏）
+    private func acquireSlotAndEnsureSharedNonVolatile(now: CFTimeInterval = 0, allowCongestionSkip: Bool = false) -> Int? {
         purgeState.withLock { st in
             guard !st.wantPurged else { return nil }
+            if allowCongestionSkip && now < st.congestionBackoffUntil {
+                return nil
+            }
             if st.sharedPurged {
                 setSharedBuffersPurgeableLocked(.nonVolatile)
                 st.sharedPurged = false
             }
             return slotPool.tryAcquire()
+        }
+    }
+
+    private func updateCongestionBackoff(elapsed: CFTimeInterval, drawableNil: Bool, now: CFTimeInterval) {
+        purgeState.withLock { st in
+            st.congestionBackoffUntil = Self.resolveCongestionBackoff(
+                elapsedSec: elapsed,
+                drawableNil: drawableNil,
+                now: now,
+                currentBackoffUntil: st.congestionBackoffUntil
+            )
         }
     }
 
@@ -489,10 +520,12 @@ final class CatRenderer {
     func drawInTransaction(
         _ frame: SolvedCatFrame,
         in layer: CAMetalLayer,
+        allowCongestionSkip: Bool = true,
         applyLayout: () -> Void
     ) -> Bool {
         guard layer.drawableSize.width > 1, layer.drawableSize.height > 1 else { return false }
-        guard let slot = acquireSlotAndEnsureSharedNonVolatile() else { return false }
+        let entryNow = CACurrentMediaTime()
+        guard let slot = acquireSlotAndEnsureSharedNonVolatile(now: entryNow, allowCongestionSkip: allowCongestionSkip) else { return false }
 
         let releaseOnFailure: () -> Void = {
             let allFree = self.slotPool.release(slot)
@@ -512,10 +545,19 @@ final class CatRenderer {
             releaseOnFailure()
             return false
         }
-        guard ensurePrivateNonVolatile(),
-              let drawable = layer.nextDrawable(),
-              drawable.texture.width > 1, drawable.texture.height > 1,
-              let cb = Self.encodePacked(
+        guard ensurePrivateNonVolatile() else {
+            releaseOnFailure()
+            return false
+        }
+        let gpuWaitStart = CACurrentMediaTime()
+        guard let drawable = layer.nextDrawable(),
+              drawable.texture.width > 1, drawable.texture.height > 1 else {
+            let end = CACurrentMediaTime()
+            updateCongestionBackoff(elapsed: end - gpuWaitStart, drawableNil: true, now: end)
+            releaseOnFailure()
+            return false
+        }
+        guard let cb = Self.encodePacked(
                   job,
                   ctx: ctx,
                   gridRes: gridRes,
@@ -546,6 +588,8 @@ final class CatRenderer {
         }
         cb.commit()
         cb.waitUntilScheduled()
+        let gpuWaitEnd = CACurrentMediaTime()
+        updateCongestionBackoff(elapsed: gpuWaitEnd - gpuWaitStart, drawableNil: false, now: gpuWaitEnd)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)

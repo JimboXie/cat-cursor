@@ -164,8 +164,15 @@ enum WindowStateProbe {
 
         var hasVisibleMenubar = [Bool](repeating: false, count: screenFramesCG.count)
         var candidates: [(rect: CGRect, pid: pid_t, ownerName: String?)] = []
+        var minScrW: CGFloat = .greatestFiniteMagnitude
+        var minScrH: CGFloat = .greatestFiniteMagnitude
         if shouldScanFullscreen {
             candidates.reserveCapacity(8)
+            for scr in screenFramesCG {
+                if scr.width < minScrW { minScrW = scr.width }
+                if scr.height < minScrH { minScrH = scr.height }
+            }
+            minScrH = max(0, minScrH - notchHeightTolerance)
         }
 
         for idx in 0..<count {
@@ -191,6 +198,7 @@ enum WindowStateProbe {
             }
 
             guard info.layer == 0, info.pid != myPID, info.alpha > 0.9, let rect = info.rect else { continue }
+            guard rect.width >= minScrW - 2.0 && rect.height >= minScrH - 2.0 else { continue }
             if let owner = info.ownerName, ignoredFullscreenOwners.contains(owner) { continue }
             candidates.append((rect: rect, pid: info.pid, ownerName: info.ownerName))
         }

@@ -707,6 +707,8 @@ final class InputMonitor {
             let result: WindowProbeResult? = shouldQuery
                 ? WindowStateProbe.probe(myPID: myPID, screenFramesCG: params.framesCG, checkFullscreen: params.checkFS)
                 : nil
+            // 提前在 shared 锁外读取 volumeWatcher.isWatching，消除跨对象嵌套锁
+            let volWatchingNow = volumeWatcher.isWatching
 
             let changes: (fs: Bool?, menu: Bool?) = shared.withLock { st in
                 guard st.pollGeneration == gen else { return (nil, nil) }
@@ -740,7 +742,7 @@ final class InputMonitor {
                     idleSeconds: latestIdle,
                     checkFullscreen: st.fullscreenCheckEnabled,
                     menuOpen: st.menuOpen,
-                    volumeWatching: volumeWatcher.isWatching
+                    volumeWatching: volWatchingNow
                 ), !st.pollTimerSuspended, let t = st.pollTimer {
                     t.suspend()
                     st.pollTimerSuspended = true

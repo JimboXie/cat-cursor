@@ -143,6 +143,7 @@ private final class YarnView: NSView {
     private static let yarnGold = NSColor(red: 0xE9 / 255.0, green: 0xB5 / 255.0, blue: 0x3A / 255.0, alpha: 1).cgColor
     private static let yarnDark = NSColor(red: 0xB9 / 255.0, green: 0x87 / 255.0, blue: 0x17 / 255.0, alpha: 1).cgColor
     private static let shadowCol = NSColor(white: 0, alpha: 0.03).cgColor
+    private static let stripeGroups: [(CGFloat, Int)] = [(0.5, 5), (-1.0, 4), (2.2, 4)]
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -221,7 +222,7 @@ private final class YarnView: NSView {
 
         ctx.setStrokeColor(Self.yarnDark)
         ctx.setLineWidth(1.2)
-        for (ang, count) in [(0.5, 5), (-1.0, 4), (2.2, 4)] as [(CGFloat, Int)] {
+        for (ang, count) in Self.stripeGroups {
             ctx.saveGState()
             ctx.rotate(by: ang)
             for i in 0..<count {

@@ -338,7 +338,7 @@ final class OverlayCoordinator {
         let cur = activePanel
         let placement = computeWindowPlacement(panel: cur, screen: screenManager.activeScreenInfo, forceTight: true)
         if follower.typingAlpha > 0.01 {
-            let presented = renderCurrentFrame(into: cur, prefs: preferences) {
+            let presented = renderCurrentFrame(into: cur, prefs: preferences, allowCongestionSkip: false) {
                 self.applyPlacement(placement, to: cur)
             }
             if presented {
@@ -372,7 +372,7 @@ final class OverlayCoordinator {
         lastSyncSleepWithin14s = sleepWithin14s
         guard follower.typingAlpha > 0.01 else { return }
         let placement = computeWindowPlacement(panel: cur, screen: screenManager.activeScreenInfo, forceTight: true)
-        if renderCurrentFrame(into: cur, prefs: prefs, applyLayout: { self.applyPlacement(placement, to: cur) }) {
+        if renderCurrentFrame(into: cur, prefs: prefs, allowCongestionSkip: false, applyLayout: { self.applyPlacement(placement, to: cur) }) {
             lastRenderTimestamp = CACurrentMediaTime()
             forceNextRender = false
         } else {
@@ -688,7 +688,7 @@ final class OverlayCoordinator {
     private func presentInitialFrame(panel: CatPanel, screen: ScreenPanelManager.CachedScreen?) {
         let placement = computeWindowPlacement(panel: panel, screen: screen, forceTight: true)
         let alpha = resolvedPanelAlpha
-        let presented = renderCurrentFrame(into: panel, prefs: preferences) {
+        let presented = renderCurrentFrame(into: panel, prefs: preferences, allowCongestionSkip: false) {
             self.applyPlacement(placement, to: panel)
             panel.alphaValue = alpha
             self.lastAppliedPanelAlpha = alpha
@@ -710,7 +710,12 @@ final class OverlayCoordinator {
     }
 
     @discardableResult
-    private func renderCurrentFrame(into panel: CatPanel, prefs: OverlayPreferencesProviding, applyLayout: () -> Void) -> Bool {
+    private func renderCurrentFrame(
+        into panel: CatPanel,
+        prefs: OverlayPreferencesProviding,
+        allowCongestionSkip: Bool = true,
+        applyLayout: () -> Void
+    ) -> Bool {
         let effScale = prefs.scale * follower.shrinkFactor
         let viewScale = Self.compensatedViewScale(
             windowWidth: panel.cachedSize.width,
@@ -728,7 +733,12 @@ final class OverlayCoordinator {
             hitRings: follower.hitRings,
             out: solvedFrame
         )
-        return renderer.drawInTransaction(solvedFrame, in: panel.metalView.metalLayer, applyLayout: applyLayout)
+        return renderer.drawInTransaction(
+            solvedFrame,
+            in: panel.metalView.metalLayer,
+            allowCongestionSkip: allowCongestionSkip,
+            applyLayout: applyLayout
+        )
     }
 
     private func stepAndRender(now: CFTimeInterval, fromLowRateTimer: Bool, overrideSample: MouseSample? = nil) {
@@ -888,15 +898,24 @@ final class OverlayCoordinator {
                 || movedMeaningfully
                 || abs(follower.typingAlpha - prevTypingAlpha) > 0.002
 
+            var didPrepareDrawable = false
             if switchedScreen != nil {
                 curPanel.metalView.prepareDrawableSize(curPanel.cachedSize, explicitScale: screenScale)
+                didPrepareDrawable = true
             }
             let targetAlpha = resolvedPanelAlpha
             let needAlphaUpdate = (targetAlpha == 0 && lastAppliedPanelAlpha != 0) || abs(targetAlpha - lastAppliedPanelAlpha) > 0.002
             if follower.typingAlpha > 0.01 && Self.shouldRenderFrame(now: now, lastRender: lastRenderTimestamp, targetHz: targetHz, immediate: needImmediateRender) {
-                curPanel.metalView.prepareDrawableSize(curPanel.cachedSize, explicitScale: screenScale)
+                if !didPrepareDrawable {
+                    curPanel.metalView.prepareDrawableSize(curPanel.cachedSize, explicitScale: screenScale)
+                }
                 // 位置、alpha、切屏旧面板隐藏与 PointerOverlay 子层全部绑定同一 CATransaction 原子呈递
-                let presented = renderCurrentFrame(into: curPanel, prefs: prefs) {
+                // forceNextRender 在退避窗口结束后自动补刷，避免重 GPU 拥堵期死循环绕过退避
+                let presented = renderCurrentFrame(
+                    into: curPanel,
+                    prefs: prefs,
+                    allowCongestionSkip: switchedScreen == nil
+                ) {
                     self.applyPlacement(placement, to: curPanel)
                     if needAlphaUpdate {
                         self.lastAppliedPanelAlpha = targetAlpha

@@ -116,14 +116,20 @@ final class MetalContext {
     }
 
     private static func loadLibrary(device: MTLDevice) -> MTLLibrary {
-        if let url = Bundle.main.url(forResource: "default", withExtension: "metallib"),
-           let lib = try? device.makeLibrary(URL: url) {
-            return lib
+        if let url = Bundle.main.url(forResource: "default", withExtension: "metallib") {
+            do {
+                return try device.makeLibrary(URL: url)
+            } catch {
+                fputs("[CatCursor] default.metallib 加载失败，尝试源码回退: \(error)\n", stderr)
+            }
         }
         if let shaderDir = Bundle.main.resourceURL?.appendingPathComponent("Shaders"),
-           let merged = buildFallbackSource(from: shaderDir),
-           let lib = try? device.makeLibrary(source: merged, options: nil) {
-            return lib
+           let merged = buildFallbackSource(from: shaderDir) {
+            do {
+                return try device.makeLibrary(source: merged, options: nil)
+            } catch {
+                fputs("[CatCursor] Shaders 源码回退编译失败: \(error)\n", stderr)
+            }
         }
         if let lib = device.makeDefaultLibrary() {
             return lib

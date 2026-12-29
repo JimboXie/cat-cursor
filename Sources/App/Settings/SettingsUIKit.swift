@@ -319,14 +319,13 @@ final class CoatChoiceCard: NSView {
     }
 
     private static func loadAvatar(for coat: CoatId) -> NSImage? {
-        let name = "avatar_card_\(coat.rawValue)"
-        if let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Avatars"),
-           let img = NSImage(contentsOf: url) {
-            img.size = NSSize(width: 44, height: 44)
-            img.isTemplate = false
-            return img
-        }
-        return nil
+        CatAvatarRenderer.loadBundledOrRender(
+            kind: "card",
+            coat: coat,
+            pixelSize: 88,
+            pointSize: NSSize(width: 44, height: 44),
+            highDetail: true
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }

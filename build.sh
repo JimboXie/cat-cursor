@@ -29,16 +29,22 @@ if (( ${#METAL_FILES[@]} > 0 )); then
     for mf in "${METAL_FILES[@]}"; do
       base="${mf:t:r}"
       air="build/metal/${base}.air"
-      xcrun -sdk macosx metal -O2 -std=macos-metal2.4 -IShaders -c "$mf" -o "$air"
+      xcrun -sdk macosx metal -O2 -std=macos-metal2.4 -mmacosx-version-min=14.0 -IShaders -c "$mf" -o "$air"
       AIR_FILES+=("$air")
     done
     xcrun -sdk macosx metallib "${AIR_FILES[@]}" -o "$APP/Contents/Resources/default.metallib"
-    echo "已生成: $APP/Contents/Resources/default.metallib"
+    read -r fmt_maj fmt_min _ os_maj os_min <<< "$(od -An -tu2 -j6 -N10 "$APP/Contents/Resources/default.metallib" | tr -s ' ')"
+    echo "已生成: $APP/Contents/Resources/default.metallib (MTLB ${fmt_maj}.${fmt_min}, minOS ${os_maj}.${os_min})"
+    if (( fmt_maj != 2 || fmt_min > 7 || os_maj > 14 || (os_maj == 14 && os_min > 0) )); then
+      echo "错误: default.metallib 部署版本过高 (${os_maj}.${os_min}, MTLB ${fmt_maj}.${fmt_min})，将导致 macOS 14/15 无法加载" >&2
+      exit 1
+    fi
   else
-    echo "未检测到 MetalToolchain，回退为打包 .metal 与 .h 源码（运行时拼接编译）"
-    mkdir -p "$APP/Contents/Resources/Shaders"
-    cp Shaders/*.metal Shaders/*.h "$APP/Contents/Resources/Shaders/"
+    echo "未检测到 MetalToolchain，仅打包 .metal 与 .h 源码（运行时拼接编译）"
   fi
+  # 始终一并打包着色器源码作为双保险回退（仅约 21 KB）
+  mkdir -p "$APP/Contents/Resources/Shaders"
+  cp Shaders/*.metal Shaders/*.h "$APP/Contents/Resources/Shaders/"
 fi
 
 # 2. 编译 Swift 源码（纯 AppKit + Metal，零重型框架）
@@ -92,7 +98,8 @@ codesign --force --sign - "$APP/Contents/MacOS/CatCursor" >/dev/null
 mkdir -p "$APP/Contents/Resources/Avatars"
 "$APP/Contents/MacOS/CatCursor" --avatars-dump "$APP/Contents/Resources/Avatars"
 
-# 4. 签名（支持 SIGN_IDENTITY 进行 Developer ID 正式签名，默认本地 ad-hoc）
+# 4. 清理构建机残留扩展属性后执行签名（支持 SIGN_IDENTITY 进行 Developer ID 正式签名，默认本地 ad-hoc）
+xattr -cr "$APP" 2>/dev/null || true
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   echo "使用 Developer ID 签名: ${SIGN_IDENTITY}"
   codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"

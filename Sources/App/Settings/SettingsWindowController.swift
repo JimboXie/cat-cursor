@@ -411,43 +411,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: selectedPreviewClip, animal: animal)) · \(selectedPreviewClip.englishName(for: animal))"
         previewTriggerLabel?.stringValue = PreviewActionSequencer.triggerDescription(for: selectedPreviewClip, animal: animal)
         soundHeaderLabel?.stringValue = "触发场景与试听（当前：\(preferences.coat.chineseName)原声）"
-        switch animal {
-        case .cat:
-            soundLoudTitleLabel?.stringValue = "大声喵叫 (meow1~4)"
-            soundSoftTitleLabel?.stringValue = "轻声咪叫 (mew1~2)"
-            soundHappyTitleLabel?.stringValue = "开心打呼噜 (purr 循环)"
-            soundSleepTitleLabel?.stringValue = "打盹呼噜 (sleep 循环)"
-        case .dog:
-            soundLoudTitleLabel?.stringValue = "大声汪叫 (bark1~4)"
-            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
-            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
-            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
-        case .pug:
-            soundLoudTitleLabel?.stringValue = "短促汪叫 (arf1~3)"
-            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
-            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
-            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
-        case .dachshund:
-            soundLoudTitleLabel?.stringValue = "清亮吠叫 (ruff1~3)"
-            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
-            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
-            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
-        case .golden:
-            soundLoudTitleLabel?.stringValue = "醇厚汪叫 (wuf1~3)"
-            soundSoftTitleLabel?.stringValue = "轻声低吠 (boof1~2)"
-            soundHappyTitleLabel?.stringValue = "开心喘气 (pant 循环)"
-            soundSleepTitleLabel?.stringValue = "狗狗打鼾 (dogsleep 循环)"
-        case .hamster:
-            soundLoudTitleLabel?.stringValue = "清脆吱叫 (squeak1~4)"
-            soundSoftTitleLabel?.stringValue = "轻声啾叫 (peep1~2)"
-            soundHappyTitleLabel?.stringValue = "啃食欢响 (nibble 循环)"
-            soundSleepTitleLabel?.stringValue = "仓鼠轻鼾 (hamsleep 循环)"
-        case .rabbit:
-            soundLoudTitleLabel?.stringValue = "后腿重跺 (thump1~3)"
-            soundSoftTitleLabel?.stringValue = "轻跺提示 (thumplow1~2)"
-            soundHappyTitleLabel?.stringValue = "嚼草欢响 (munch 循环)"
-            soundSleepTitleLabel?.stringValue = "兔兔轻呼吸 (rabbitsleep 循环)"
-        }
+        let labels = SoundEngine.speciesLabels(for: animal)
+        soundLoudTitleLabel?.stringValue = labels.loud
+        soundSoftTitleLabel?.stringValue = labels.soft
+        soundHappyTitleLabel?.stringValue = labels.happy
+        soundSleepTitleLabel?.stringValue = labels.sleep
     }
 
     func applyTheme(_ theme: AppTheme) {
