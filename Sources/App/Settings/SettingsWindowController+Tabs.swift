@@ -43,13 +43,94 @@ extension SettingsWindowController {
             self?.applyTypingAvoidance(mode)
         }
         typingAvoidanceControl = typingCtrl
-        let shrinkMenuSw = SettingsUI.makeSwitch(preferences.shrinkOnMenu, target: self, action: #selector(onShrinkOnMenuSwitch(_:)))
+
         let fsSw = SettingsUI.makeSwitch(preferences.pauseInFullscreen, target: self, action: #selector(onPauseFullscreenSwitch(_:)))
         stack.addArrangedSubview(SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "隐藏原生鼠标箭头", subtitle: hideSub, right: hideSw).view,
-            SettingsUI.makeRow(title: "打字时避让", subtitle: "侧移到一旁观看或透明隐身，绝不读取按键内容", right: typingCtrl).view,
-            SettingsUI.makeRow(title: "弹出菜单时自动缩小", subtitle: "右击或打开菜单栏时即时缩身避让，避免遮挡选项文字", right: shrinkMenuSw).view,
+            SettingsUI.makeRow(title: "打字时避让", subtitle: "打字时原地平滑淡至 45% 半透明并放行原生光标，动鼠标平滑恢复；绝不读取按键内容", right: typingCtrl).view,
             SettingsUI.makeRow(title: "全屏应用时自动暂停", subtitle: "看全屏视频或游戏时彻底停帧（0 Hz）", right: fsSw).view,
+        ]))
+
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader("挂机与作息"))
+        let actionSec = Int(preferences.idleActionDelay.rounded())
+        let sleepSec = Int(preferences.idleSleepDelay.rounded())
+        let minSleepSec = actionSec + Int(Preferences.minSleepGapAfterAction)
+        lastAppliedIdleActionSec = actionSec
+        lastAppliedIdleSleepSec = sleepSec
+
+        let actionValLbl = NSTextField(labelWithString: "\(actionSec)s")
+        actionValLbl.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        actionValLbl.alignment = .right
+        actionValLbl.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        idleActionValueLabel = actionValLbl
+
+        let resetIdleBtn = NSButton(title: "重置", target: self, action: #selector(onResetIdleTimers))
+        resetIdleBtn.bezelStyle = .rounded
+        resetIdleBtn.controlSize = .small
+        let actionRight = NSStackView(views: [actionValLbl, resetIdleBtn])
+        actionRight.orientation = .horizontal
+        actionRight.spacing = 8
+
+        let actionSlider = ScrollableSlider(value: Double(actionSec), minValue: Preferences.minIdleActionDelay, maxValue: Preferences.maxIdleActionDelay, target: self, action: #selector(onIdleActionSlider(_:)))
+        actionSlider.isContinuous = true
+        actionSlider.scrollStep = 1.0
+        actionSlider.translatesAutoresizingMaskIntoConstraints = false
+        idleActionSlider = actionSlider
+
+        let actionTicks = NSStackView(views: [
+            SettingsUI.makeTick("2s"),
+            SettingsUI.makeTick("6s"),
+            SettingsUI.makeTick("10s"),
+        ])
+        actionTicks.orientation = .horizontal
+        actionTicks.distribution = .equalSpacing
+
+        let actionSliderBox = NSStackView(views: [actionSlider, actionTicks])
+        actionSliderBox.orientation = .vertical
+        actionSliderBox.spacing = 4
+        actionSliderBox.translatesAutoresizingMaskIntoConstraints = false
+        actionSlider.widthAnchor.constraint(equalTo: actionSliderBox.widthAnchor).isActive = true
+        actionTicks.widthAnchor.constraint(equalTo: actionSliderBox.widthAnchor).isActive = true
+
+        let sleepValLbl = NSTextField(labelWithString: "\(sleepSec)s")
+        sleepValLbl.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        sleepValLbl.alignment = .right
+        sleepValLbl.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        idleSleepValueLabel = sleepValLbl
+
+        let sleepRow = SettingsUI.makeRow(
+            title: "静置入睡时长",
+            subtitle: "最低 \(minSleepSec)s（不小于互动时长 + 10s），到点柔和收起玩具并入睡",
+            right: sleepValLbl
+        )
+        idleSleepSubtitle = sleepRow.subtitleLabel
+
+        let sleepSlider = ScrollableSlider(value: Double(sleepSec), minValue: Double(minSleepSec), maxValue: Preferences.maxIdleSleepDelay, target: self, action: #selector(onIdleSleepSlider(_:)))
+        sleepSlider.isContinuous = true
+        sleepSlider.scrollStep = 1.0
+        sleepSlider.translatesAutoresizingMaskIntoConstraints = false
+        idleSleepSlider = sleepSlider
+
+        let sleepMinTick = SettingsUI.makeTick("\(minSleepSec)s")
+        let sleepMidTick = SettingsUI.makeTick("\((minSleepSec + Int(Preferences.maxIdleSleepDelay)) / 2)s")
+        idleSleepMinTickLabel = sleepMinTick
+        idleSleepMidTickLabel = sleepMidTick
+        let sleepTicks = NSStackView(views: [sleepMinTick, sleepMidTick, SettingsUI.makeTick("60s")])
+        sleepTicks.orientation = .horizontal
+        sleepTicks.distribution = .equalSpacing
+
+        let sleepSliderBox = NSStackView(views: [sleepSlider, sleepTicks])
+        sleepSliderBox.orientation = .vertical
+        sleepSliderBox.spacing = 4
+        sleepSliderBox.translatesAutoresizingMaskIntoConstraints = false
+        sleepSlider.widthAnchor.constraint(equalTo: sleepSliderBox.widthAnchor).isActive = true
+        sleepTicks.widthAnchor.constraint(equalTo: sleepSliderBox.widthAnchor).isActive = true
+
+        stack.addArrangedSubview(SettingsUI.makeCard(rows: [
+            SettingsUI.makeRow(title: "静置互动时长", subtitle: "静止多久后先伸懒腰再玩玩具（2s ~ 10s）", right: actionRight).view,
+            SettingsUI.wrapPadding(actionSliderBox, inset: NSEdgeInsets(top: 8, left: 14, bottom: 10, right: 14)),
+            sleepRow.view,
+            SettingsUI.wrapPadding(sleepSliderBox, inset: NSEdgeInsets(top: 8, left: 14, bottom: 12, right: 14)),
         ]))
 
         return makeScrollContainer(stack)
@@ -368,7 +449,7 @@ extension SettingsWindowController {
 
         let nameLbl = NSTextField(labelWithString: "Cat Cursor")
         nameLbl.font = .systemFont(ofSize: 22, weight: .bold)
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.1"
         #if arch(arm64)
         let archStr = "arm64"
         #elseif arch(x86_64)

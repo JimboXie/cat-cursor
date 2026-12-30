@@ -6,12 +6,14 @@ final class YarnPanel {
     static let maxRenderInterval: Double = 1.0 / 60.0
 
     let physics = YarnPhysics()
+    var onShortTap: ((CGPoint) -> Void)?
     private var panel: OverlayPanelBase?
     private var view: YarnView?
     private var panelSize: CGFloat = 180.0
     private var lastOrderedAboveCat: Bool?
     private var lastRelativeWindowNumber = 0
     private var lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+    private var pendingOrigin: CGPoint?
     private var lastScale: CGFloat = 0
     private var renderAccum: Double = 0
     private var lastWasMoving = false
@@ -21,11 +23,27 @@ final class YarnPanel {
         max(180.0, (250.0 * CGFloat(scale / 1.16)).rounded(.up))
     }
 
+    init() {
+        physics.onShortTap = { [weak self] pos in
+            self?.onShortTap?(pos)
+        }
+    }
+
     var isPresent: Bool { panel != nil }
     var isMoving: Bool { physics.moving }
     var windowLevelRawForTest: Int { panel?.level.rawValue ?? OverlayWindowLevel.catAndYarn }
     var windowOriginForTest: CGPoint { lastOrigin }
     var panelSizeForTest: CGFloat { panelSize }
+    var hasPendingPlacementForTest: Bool { pendingOrigin != nil }
+
+    /// 供全局点击拦截判定是否按在毛线球热区内（防止左键按下瞬间提前触发宠物拍球截胡长按）
+    func hitTestsScreenPoint(_ screenPt: CGPoint) -> Bool {
+        guard isPresent, physics.active else { return false }
+        let r = CGFloat(physics.radius) + 8.0
+        let cx = physics.center.x
+        let cy = physics.center.y + CGFloat(physics.height) * 0.35
+        return hypot(screenPt.x - cx, screenPt.y - cy) <= r
+    }
 
     func toggle(at pos: CGPoint, scale: Float, screenScale: CGFloat = 2.0) {
         if isPresent {
@@ -54,6 +72,7 @@ final class YarnPanel {
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        pendingOrigin = nil
         lastScale = max(1.0, screenScale)
         renderAccum = 0
         renderCountForTest = 0
@@ -69,6 +88,7 @@ final class YarnPanel {
         lastOrderedAboveCat = nil
         lastRelativeWindowNumber = 0
         lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        pendingOrigin = nil
         renderAccum = 0
         lastWasMoving = false
         renderCountForTest = 0
@@ -79,7 +99,7 @@ final class YarnPanel {
         view = nil
     }
 
-    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, screenScale: CGFloat, catPos: CGPoint, catWindowNumber: Int, screenBounds: [(frame: CGRect, visibleFrame: CGRect)]) {
+    func step(dt: Double, pointer: CGPoint, leftHeld: Bool, scale: Float, screenScale: CGFloat, catPos: CGPoint, catWindowNumber: Int, screenBounds: [(frame: CGRect, visibleFrame: CGRect)], deferDepthOrder: Bool = false, deferPlacement: Bool = false) {
         guard let panel, let view else { return }
         physics.scale = scale
         let side = Self.targetPanelSide(for: scale)
@@ -90,6 +110,7 @@ final class YarnPanel {
             panel.setContentSize(sz)
             view.frame = CGRect(origin: .zero, size: sz)
             lastOrigin = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+            pendingOrigin = nil
             needsPlace = true
         }
         let bs = max(1.0, screenScale)
@@ -110,12 +131,45 @@ final class YarnPanel {
             renderAccum = 0
         }
         let throttleDue = (wasMoving || nowMoving) && renderAccum >= Self.maxRenderInterval * 0.92
-        if needsPlace || scaleChanged || justStarted || justStopped || throttleDue {
+        let hitImmediate = physics.consumeJustHitByPaw()
+        let needDraw = needsPlace || scaleChanged || justStarted || justStopped || throttleDue || hitImmediate
+        let needMove = needDraw || physics.grabbed
+        if needMove {
+            let next = computedOrigin(screenScale: bs)
+            if deferPlacement {
+                pendingOrigin = next
+            } else {
+                pendingOrigin = nil
+                applyWindowOrigin(next)
+            }
+        }
+        if needDraw {
             renderAccum = 0
-            placeWindow(screenScale: bs)
             view.needsDisplay = true
             renderCountForTest += 1
         }
+        if !deferDepthOrder {
+            syncDepthOrder(catPos: catPos, catWindowNumber: catWindowNumber)
+        }
+    }
+
+    /// 必须在禁用隐式动画的 `CATransaction` 内调用（与 `CatPanel` 同帧原子提交球窗位置）
+    func commitPendingPlacement() {
+        guard let next = pendingOrigin else { return }
+        pendingOrigin = nil
+        applyWindowOrigin(next)
+    }
+
+    func commitPendingPlacementIfNeeded() {
+        guard pendingOrigin != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        commitPendingPlacement()
+        CATransaction.commit()
+    }
+
+    func syncDepthOrder(catPos: CGPoint, catWindowNumber: Int) {
+        guard let panel else { return }
         let shouldBeAbove = physics.center.y < catPos.y
         if lastOrderedAboveCat != shouldBeAbove || lastRelativeWindowNumber != catWindowNumber {
             lastOrderedAboveCat = shouldBeAbove
@@ -124,15 +178,21 @@ final class YarnPanel {
         }
     }
 
-    private func placeWindow(screenScale: CGFloat) {
-        guard let panel else { return }
+    private func computedOrigin(screenScale: CGFloat) -> CGPoint {
         let bs = max(1.0, screenScale)
         let nx = ((physics.center.x - panelSize * 0.5) * bs).rounded() / bs
         let ny = ((physics.center.y - panelSize * 0.5) * bs).rounded() / bs
-        let next = CGPoint(x: nx, y: ny)
-        guard next != lastOrigin else { return }
+        return CGPoint(x: nx, y: ny)
+    }
+
+    private func applyWindowOrigin(_ next: CGPoint) {
+        guard let panel, next != lastOrigin else { return }
         lastOrigin = next
         panel.setFrameOrigin(next)
+    }
+
+    private func placeWindow(screenScale: CGFloat) {
+        applyWindowOrigin(computedOrigin(screenScale: screenScale))
     }
 }
 
@@ -156,8 +216,11 @@ private final class YarnView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        owner?.physics.grabbed = true
-        owner?.physics.velocity = .zero
+        owner?.physics.beginPointerPress(at: NSEvent.mouseLocation)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        owner?.physics.endPointerPress(at: NSEvent.mouseLocation)
     }
 
     override func rightMouseDown(with event: NSEvent) {

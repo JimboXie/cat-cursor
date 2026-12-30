@@ -232,19 +232,19 @@ final class ThemeSegmentedControl: NSView {
     }
 }
 
-/// 三态文字胶囊分段切换器（关闭 / 侧移 / 隐身），风格与 ThemeSegmentedControl 保持统一
+/// 二态文字胶囊分段切换器（关闭 / 半隐身），风格与 ThemeSegmentedControl 保持统一
 final class TypingAvoidanceSegmentedControl: NSView {
     private(set) var selectedMode: TypingAvoidanceMode
     var onChange: ((TypingAvoidanceMode) -> Void)?
 
     private let knobLayer = CALayer()
     private var buttons: [NSButton] = []
-    private let options: [TypingAvoidanceMode] = [.off, .stepAside, .hide]
-    private let segWidth: CGFloat = 46
+    private let options: [TypingAvoidanceMode] = [.off, .halfHide]
+    private let segWidth: CGFloat = 58
 
     init(initial: TypingAvoidanceMode) {
         self.selectedMode = initial
-        super.init(frame: NSRect(x: 0, y: 0, width: 144, height: 30))
+        super.init(frame: NSRect(x: 0, y: 0, width: 122, height: 30))
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -265,7 +265,7 @@ final class TypingAvoidanceSegmentedControl: NSView {
         }
 
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 3 * segWidth + 6),
+            widthAnchor.constraint(equalToConstant: 2 * segWidth + 6),
             heightAnchor.constraint(equalToConstant: 30),
         ])
         for (idx, btn) in buttons.enumerated() {

@@ -146,8 +146,7 @@ final class PointerOverlay {
     private var rapidSeedWindowStart: CFTimeInterval = 0
     private var pollAccum: Double = 0
     private var shown = false
-    private var wasTypingHidden = false
-    private var wasTypingStepAside = false
+    private var wasTypingDimmed = false
     private struct PendingCursorVisual {
         let isArrow: Bool
         let glyph: CachedCursorGlyph?
@@ -176,7 +175,7 @@ final class PointerOverlay {
     var isOccludedBySystemForTest: Bool { occludedBySystem }
     var hasOcclusionObserverForTest: Bool { occlusionObserver != nil }
     var appliedAlphaForTest: CGFloat { panel?.alphaValue ?? -1 }
-    var isTypingStepAsideForTest: Bool { wasTypingStepAside }
+    var isTypingDimmedForTest: Bool { wasTypingDimmed }
 
     init() {
         arrowSignature = Self.computeSignature(of: NSCursor.arrow)
@@ -204,7 +203,7 @@ final class PointerOverlay {
                 SystemPointer.show()
             }
         } else {
-            if shown && lastHideRequested && !wasTypingHidden && !wasTypingStepAside, let p = panel, lastAlpha != 1.0 {
+            if shown && lastHideRequested && !wasTypingDimmed, let p = panel, lastAlpha != 1.0 {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 p.alphaValue = 1.0
@@ -212,7 +211,7 @@ final class PointerOverlay {
                 lastAlpha = 1.0
                 pendingAlpha = 1.0
             }
-            if applySystemPointer && shown && lastHideRequested && !wasTypingStepAside {
+            if applySystemPointer && shown && lastHideRequested && !wasTypingDimmed {
                 SystemPointer.hide(forceCheck: true)
             }
         }
@@ -408,7 +407,7 @@ final class PointerOverlay {
 
     /// 供 App 激活/跨屏时立即补检系统光标隐藏状态
     func forceCursorHideCheck() {
-        guard shown, !occludedBySystem, !wasTypingStepAside else { return }
+        guard shown, !occludedBySystem, !wasTypingDimmed else { return }
         SystemPointer.hide(forceCheck: true)
     }
 
@@ -433,16 +432,14 @@ final class PointerOverlay {
         screenFrame: CGRect? = nil,
         screenScale: CGFloat,
         hideRequested: Bool,
-        typingHidden: Bool,
-        typingStepAside: Bool = false,
+        typingDimmed: Bool = false,
         pointerSpeedPtPerSec: Float = 0,
         deferLayerCommit: Bool = false
     ) {
         let shouldHide = hideRequested && SystemPointer.isAvailable
         lastHideRequested = shouldHide
         guard shouldHide else {
-            wasTypingHidden = false
-            wasTypingStepAside = false
+            wasTypingDimmed = false
             restore()
             return
         }
@@ -453,10 +450,9 @@ final class PointerOverlay {
         }
         let now = CACurrentMediaTime()
 
-        // 从打字隐藏或侧移放行恢复时立即补检系统光标与刷新语义光标
-        let recoveredFromTyping = (wasTypingHidden && !typingHidden) || (wasTypingStepAside && !typingStepAside)
-        wasTypingHidden = typingHidden
-        wasTypingStepAside = typingStepAside
+        // 从打字半隐身放行恢复时立即补检系统光标与刷新语义光标
+        let recoveredFromTyping = (wasTypingDimmed && !typingDimmed)
+        wasTypingDimmed = typingDimmed
 
         let localPos = computeLocalPosition(pointer: pointer, screenScale: screenScale)
         // 遮挡态直接短路：跳过语义光标轮询与任何 SystemPointer.hide，并同步保持透明避免双光标
@@ -470,18 +466,8 @@ final class PointerOverlay {
             return
         }
 
-        if typingHidden {
-            SystemPointer.hide(forceCheck: false)
-            pendingLocalPos = localPos
-            pendingAlpha = 0.0
-            if !shown { pendingOrderFront = true }
-            hasPendingLayoutCommit = true
-            if !deferLayerCommit { commitPendingLayerLayoutIfNeeded() }
-            return
-        }
-
-        // 打字侧移观看：放行系统原生光标 / I-beam，自绘光标层透明防双光标
-        if typingStepAside {
+        // 打字原地半隐身：放行系统原生光标 / I-beam，自绘光标层透明防双光标
+        if typingDimmed {
             SystemPointer.show()
             pendingLocalPos = localPos
             pendingAlpha = 0.0
@@ -635,7 +621,7 @@ final class PointerOverlay {
         glyphLayer = nil
         glyphCache.removeAll(keepingCapacity: false)
         shown = false
-        wasTypingHidden = false
+        wasTypingDimmed = false
         lastSignature = ""
         lastScale = 0
         lastCursorSeed = Int32.min

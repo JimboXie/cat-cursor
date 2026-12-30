@@ -114,19 +114,27 @@ enum CoatId: String, CaseIterable {
     var bubbleWord: String { speciesId.bubbleWord }
 }
 
-/// 打字避让模式（关闭 / 侧移观看 / 透明隐身）
+/// 打字避让模式（关闭 / 原地半隐身 45%）
 enum TypingAvoidanceMode: String, CaseIterable {
     case off
-    case stepAside
-    case hide
+    case halfHide
 
     var displayName: String {
         switch self {
         case .off: return "关闭"
-        case .stepAside: return "侧移"
-        case .hide: return "隐身"
+        case .halfHide: return "半隐身"
         }
     }
+}
+
+/// 静置挂机互动与入睡时长范围常量（下沉至 Common，解除 Physics -> App 反向依赖）
+enum IdleTimerLimits {
+    static let minActionDelay: Double = 2.0
+    static let maxActionDelay: Double = 10.0
+    static let minSleepGapAfterAction: Double = 10.0
+    static let maxSleepDelay: Double = 60.0
+    static let defaultActionDelay: Double = 4.0
+    static let defaultSleepDelay: Double = 26.0
 }
 
 /// 挂机自主玩耍的 4 套共享动作类型（按物种映射 16 款专属道具）
@@ -242,15 +250,18 @@ protocol OverlayPreferencesProviding: AnyObject {
     var hideNativeCursor: Bool { get }
     var typingAvoidance: TypingAvoidanceMode { get }
     var hideTyping: Bool { get }
-    var shrinkOnMenu: Bool { get }
     var scale: Float { get }
     var pauseInFullscreen: Bool { get }
     var elementFX: ElementFXTheme { get }
+    var idleActionDelay: Double { get }
+    var idleSleepDelay: Double { get }
 }
 
 extension OverlayPreferencesProviding {
     var hideTyping: Bool { typingAvoidance != .off }
     var elementFX: ElementFXTheme { .none }
+    var idleActionDelay: Double { IdleTimerLimits.defaultActionDelay }
+    var idleSleepDelay: Double { IdleTimerLimits.defaultSleepDelay }
 }
 
 /// 跨线程只读音频偏好快照（值类型，消除 Audio -> App 反向依赖）

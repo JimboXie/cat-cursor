@@ -5,6 +5,8 @@ import CoreGraphics
 final class Follower {
     // 核心阈值（walkOn/walkOff 适度下调以兼容极慢拖行）
     static let reach: Float = 41.8
+    static let yarnPushContactDist: Float = 35.5
+    static let visualBodyCenterY: Float = 34.0
     static let walkOn: Float = 12.0
     static let walkOff: Float = 6.0
     static let runOn: Float = 185.0
@@ -12,17 +14,12 @@ final class Follower {
     static let jumpPx: Float = 150.0
     static let faceAfter: Double = 0.5
     static let sitAfter: Double = 1.0
-    static let autoStretchAfter: Double = 4.2
     static let sleepAfter: Double = 26.0
-    static let yarnPresentSleepAfter: Double = 8.5
     static let sitWakePx: Float = 3.0
     static let wakePx: Float = 5.0
     static let runWakePx: Float = 26.0
     static let cooldownSec: Double = 1.2
-    static let typingAsideOffsetPt: Float = 125.0
-    static let typingPauseReleaseSec: Double = 3.0
-    static let typingScreenMarginPt: CGFloat = 70.0
-    static let asideStopEpsilonPt: Float = 3.5
+    static let typingDimAlpha: Float = 0.45
 
     /// 独立高响应拍爪叠加层（零延迟起跳 + 边走边拍不打断步态 + 支持连点接力）
     struct PawStrike {
@@ -43,11 +40,8 @@ final class Follower {
     private(set) var clipTime: Float = 0             // 归一化进度
     private(set) var currentPose: CatPose = CatClips.idle(0)
     private(set) var idleDuration: Double = 0
-    private(set) var shrinkFactor: Float = 1.0
-    private(set) var typingHidden: Bool = false
+    private(set) var typingDimmed: Bool = false
     private(set) var typingAlpha: Float = 1.0
-    private(set) var typingSteppedAside: Bool = false
-    private(set) var typingActiveInStepAside: Bool = false
     private(set) var currentToy: PlayToyKind = .pounce
     private(set) var playTime: Float = 0
     private(set) var toyShow: Float = 0
@@ -57,16 +51,36 @@ final class Follower {
         toyShow > 0.01 ? PlayRenderState(toy: currentToy, time: playTime, show: toyShow, heading: heading) : nil
     }
 
-    /// 侧移观看态是否仍在向安全侧位移动（统一单一阈值，避免外部依赖测试属性）
-    var isTypingSteppedAsideMoving: Bool {
-        typingSteppedAside && hypot(Float(typingAsideTarget.x - catPos.x), Float(typingAsideTarget.y - catPos.y)) > Self.asideStopEpsilonPt
+    /// 屏幕空间视觉中心反方向伴随半径（确保 50% 小猫也有清晰间距不遮箭头）
+    static func visualFollowRadiusPt(effScale: Float) -> Float {
+        max(34.0, 50.0 * effScale)
     }
 
-    var typingAsideTargetForTest: CGPoint { typingAsideTarget }
+    /// 计算屏幕空间视觉中心严格处于鼠标反方向时对应的脚底坐标（Cocoa Y 向上）
+    static func computeVisualFollowFootGoal(
+        pointer: CGPoint,
+        dirScreenX: Float,
+        dirScreenY: Float,
+        effScale: Float
+    ) -> CGPoint {
+        let r = CGFloat(visualFollowRadiusPt(effScale: effScale))
+        let bodyY = CGFloat(visualBodyCenterY * effScale)
+        return CGPoint(
+            x: pointer.x - CGFloat(dirScreenX) * r,
+            y: pointer.y - CGFloat(dirScreenY) * r - bodyY
+        )
+    }
+
+    /// 宠物躯干视觉中心屏幕坐标（供拍球命中判定与方向校验使用）
+    var visualCenter: CGPoint {
+        CGPoint(x: catPos.x, y: catPos.y + CGFloat(Self.visualBodyCenterY * lastEffectiveScale))
+    }
+
     var meowTimerForTest: Float { meowTimer }
     var currentSmoothSpeed: Float { smoothSpeed }
+    var isCatchupDashActiveForTest: Bool { catchupDash != nil }
+    var isDashTimerActiveForTest: Bool { dashTimer > 0 }
     var nextToyOverrideForTest: PlayToyKind?
-    var forcePlayOverStretchForTest: Bool?
 
     /// 对外显示的有效状态（叠加拍爪优先展示，但不覆盖内部 walk/run 主步态）
     var effectiveState: ClipId {
@@ -89,7 +103,7 @@ final class Follower {
     }
 
     var pointerSpeedPtPerSec: Float {
-        hypot(ptrVelGx, ptrVelGz * CatMath.sinElev) * lastEffectiveScale
+        hypot(ptrVelScreenX, ptrVelScreenY)
     }
 
     func distanceFromRestAnchor(_ point: CGPoint) -> Float {
@@ -117,10 +131,18 @@ final class Follower {
     private var idleMoveAccum: Float = 0
     private var restAnchorPos: CGPoint = .zero
     private var typingAnchorPos: CGPoint = .zero
-    private var typingAsideTarget: CGPoint = .zero
-    private var typingLastKeyClock: Double = -10
-    private var ptrVelGx: Float = 0
-    private var ptrVelGz: Float = 0
+    private var ptrVelScreenX: Float = 0
+    private var ptrVelScreenY: Float = 0
+    private var followDirX: Float = -0.70710678
+    private var followDirY: Float = 0.70710678
+    private var moveDirAccumX: Float = 0
+    private var moveDirAccumY: Float = 0
+    private var catVelScreenX: Float = 0
+    private var catVelScreenY: Float = 0
+    private var evadeSideSign: Float = 1.0
+    private var lastGrabbedYarnPos: CGPoint? = nil
+    private var activeIdleActionDelay: Double = IdleTimerLimits.defaultActionDelay
+    private var activeIdleSleepDelay: Double = IdleTimerLimits.defaultSleepDelay
     private struct CatchupDash {
         var v: Float
         var elapsed: Float
@@ -143,6 +165,7 @@ final class Follower {
     // 独立二阶阻尼弹簧惯性与微生命力状态
     private var dynamics = PoseDynamics()
     private var stretchDoneThisRest = false
+    private var stretchFinishedAtIdleSec: Double = -1
     private var playDoneThisRest = false
     private var playTargetDuration: Float = 12.0
     private var earTwitchNextAt: Double = 3.5
@@ -186,18 +209,29 @@ final class Follower {
     }
 
     func reset(at pointer: CGPoint, scale: Float) {
-        let k = CGFloat(scale)
-        catPos = CGPoint(x: pointer.x + 48 * k, y: pointer.y - 20 * k)
+        followDirX = -0.70710678
+        followDirY = 0.70710678
+        lastEffectiveScale = scale
+        catPos = Self.computeVisualFollowFootGoal(
+            pointer: pointer,
+            dirScreenX: followDirX,
+            dirScreenY: followDirY,
+            effScale: scale
+        )
         trailPos = pointer
         lastMousePos = pointer
         pointerStillSec = 10.0
         idleMoveAccum = 0
         restAnchorPos = pointer
         typingAnchorPos = pointer
-        typingAsideTarget = pointer
-        typingLastKeyClock = -10
-        ptrVelGx = 0
-        ptrVelGz = 0
+        ptrVelScreenX = 0
+        ptrVelScreenY = 0
+        moveDirAccumX = 0
+        moveDirAccumY = 0
+        catVelScreenX = 0
+        catVelScreenY = 0
+        evadeSideSign = 1.0
+        lastGrabbedYarnPos = nil
         heading = -45 * CatMath.deg
         desiredHeading = heading
         yawVel = 0
@@ -215,17 +249,15 @@ final class Follower {
         clipTime = 0
         idleDuration = 0
         stretchDoneThisRest = false
+        stretchFinishedAtIdleSec = -1
         playDoneThisRest = false
         playTime = 0
         toyShow = 0
         playTargetDuration = 12.0
         earTwitchNextAt = clockSec + Double.random(in: 2.5...6.0)
         earTwitchStartAt = -10
-        typingHidden = false
+        typingDimmed = false
         typingAlpha = 1.0
-        typingSteppedAside = false
-        typingActiveInStepAside = false
-        shrinkFactor = 1.0
         isDragging = false
         leftDownTime = -1
         leftDownPos = .zero
@@ -247,20 +279,39 @@ final class Follower {
         hitRings.removeAll()
     }
 
-    /// 跨显示器切换时立即把猫咪牵引到新屏指针后方 reach 处，避免旧屏拖尾残影
+    /// 跨显示器切换时将猫咪置于新屏指针反方向入场位并平滑跑入，避免瞬闪贴脸
     func jumpToScreenBoundary(pointer: CGPoint, scale: Float) {
-        let eff = max(0.5, scale * shrinkFactor)
-        let sinE = max(0.25, CatMath.sinElev)
-        let dx = sin(heading) * Self.reach * eff
-        let dy = -cos(heading) * Self.reach * sinE * eff
-        catPos = CGPoint(x: pointer.x - CGFloat(dx), y: pointer.y - CGFloat(dy))
+        let eff = max(0.5, scale)
+        let entryDist = max(Self.visualFollowRadiusPt(effScale: eff), 120.0 * eff)
+        let bodyY = CGFloat(Self.visualBodyCenterY * eff)
+        catPos = CGPoint(
+            x: pointer.x - CGFloat(followDirX * entryDist),
+            y: pointer.y - CGFloat(followDirY * entryDist) - bodyY
+        )
         trailPos = pointer
         lastMousePos = pointer
         restAnchorPos = pointer
-        ptrVelGx = 0
-        ptrVelGz = 0
+        ptrVelScreenX = 0
+        ptrVelScreenY = 0
+        moveDirAccumX = 0
+        moveDirAccumY = 0
+        catVelScreenX = 0
+        catVelScreenY = 0
         dashTimer = 0.15
-        catchupDash = nil
+        let excess = max(0, (entryDist - Self.visualFollowRadiusPt(effScale: eff)) / eff)
+        if excess > 10.0 {
+            let topSpeed = CatMath.clamp(excess * 3.8, 1800.0, 4200.0)
+            catchupDash = CatchupDash(v: 180.0, elapsed: 0, maxSpeed: topSpeed, brakeEntryV: nil)
+        } else {
+            catchupDash = nil
+        }
+    }
+
+    /// 供毛线球短促单击抬手瞬间触发一次干脆的拍爪动画与扩散环
+    func triggerPawTap(_ side: PawSide, at pos: CGPoint) {
+        guard state != .spinFall else { return }
+        idleDuration = 0
+        enqueuePaw(side, at: pos)
     }
 
     private func enqueuePaw(_ side: PawSide, at pos: CGPoint) {
@@ -291,6 +342,7 @@ final class Follower {
         dynamics.kickOnTransition(from: prevState, to: next)
         if next == .idle || next == .walk || next == .run || next == .drag || next == .roll || next == .spinFall || next == .purr360 {
             stretchDoneThisRest = false
+            stretchFinishedAtIdleSec = -1
             playDoneThisRest = false
         }
         if next == .play {
@@ -319,7 +371,7 @@ final class Follower {
             }
         }
         if next == .sit || next == .loading || next == .lieDown || next == .sleep || (next == .wake && prevState != .lieDown && prevState != .sleep) {
-            restAnchorPos = typingSteppedAside ? typingAnchorPos : (lastMousePos ?? catPos)
+            restAnchorPos = lastMousePos ?? catPos
         }
         clipTime = startNorm
         if next == .roll { rollAccum = 0 }
@@ -363,7 +415,7 @@ final class Follower {
             transition(to: .roll, blend: 0.14)
         case .sleep:
             demoHoldUntil = -1
-            idleDuration = Self.sleepAfter + 1.0
+            idleDuration = max(Self.sleepAfter, activeIdleSleepDelay) + 1.0
             transition(to: .lieDown, blend: 0.14, startNorm: 0)
         case .loading:
             transition(to: .loading, blend: 0.18)
@@ -373,16 +425,14 @@ final class Follower {
     }
 
     /// 兼容旧调用签名（Bool -> TypingAvoidanceMode）
-    func step(dt rawDt: Double, animDt rawAnimDt: Double? = nil, sample s: MouseSample, scale: Float, hideTyping: Bool, shrinkOnMenu: Bool = true) {
+    func step(dt rawDt: Double, animDt rawAnimDt: Double? = nil, sample s: MouseSample, scale: Float, hideTyping: Bool) {
         step(
             dt: rawDt,
             animDt: rawAnimDt,
             sample: s,
             scale: scale,
-            typingAvoidance: hideTyping ? .hide : .off,
-            screenFrame: nil,
-            shrinkOnMenu: shrinkOnMenu,
-            yarnPresent: false
+            typingAvoidance: hideTyping ? .halfHide : .off,
+            yarnBusy: false
         )
     }
 
@@ -392,75 +442,47 @@ final class Follower {
         sample s: MouseSample,
         scale: Float,
         typingAvoidance: TypingAvoidanceMode,
-        screenFrame: CGRect? = nil,
-        shrinkOnMenu: Bool = true,
-        yarnPresent: Bool = false
+        yarnBusy: Bool = false,
+        grabbedYarnPos: CGPoint? = nil,
+        idleActionDelay: Double = IdleTimerLimits.defaultActionDelay,
+        idleSleepDelay: Double = IdleTimerLimits.defaultSleepDelay
     ) {
         let dt = min(0.05, max(0.0005, rawDt))
         let dtF = Float(dt)
         // 解耦物理子步 dt (<=0.05s) 与动画/状态时钟 animDt (<=0.25s)，防止 5Hz 深睡呼吸周期被拖慢 4 倍
         let animDt = min(0.25, max(dt, rawAnimDt ?? rawDt))
         let animDtF = Float(animDt)
+        activeIdleActionDelay = min(IdleTimerLimits.maxActionDelay, max(IdleTimerLimits.minActionDelay, idleActionDelay))
+        activeIdleSleepDelay = min(IdleTimerLimits.maxSleepDelay, max(activeIdleActionDelay + IdleTimerLimits.minSleepGapAfterAction, idleSleepDelay))
 
         let input = updateInteractionInputs(
             dt: dt, dtF: dtF, animDt: animDt, sample: s, scale: scale,
-            typingAvoidance: typingAvoidance, screenFrame: screenFrame, shrinkOnMenu: shrinkOnMenu
+            typingAvoidance: typingAvoidance
         )
         let coords = stepKinematics(
             dt: dt, dtF: dtF, animDt: animDt, sample: s,
             effScale: input.effScale, movePx: input.movePx,
             mdx: input.mdx, mdy: input.mdy,
-            pointerActive: input.pointerActive, wakeDist: input.wakeDist
+            pointerActive: input.pointerActive, wakeDist: input.wakeDist,
+            grabbedYarnPos: grabbedYarnPos
         )
         advanceStateMachine(
             dt: dt, dtF: dtF, animDt: animDt, animDtF: animDtF, sample: s,
             movePx: input.movePx, wakeDist: input.wakeDist, anyClick: input.anyClick,
-            yarnPresent: yarnPresent,
+            yarnBusy: yarnBusy,
             ptrGx: coords.ptrGx, ptrGz: coords.ptrGz, catGx: coords.catGx, catGz: coords.catGz
         )
         composePoseAndHitRings(dtF: dtF, animDtF: animDtF, sample: s, effScale: input.effScale)
     }
 
-    /// 计算打字侧移安全目标点：优先向距屏幕中心更宽裕的一侧偏移 125*scale，并严格夹紧在屏幕安全边距内
-    static func computeStepAsideTarget(anchor: CGPoint, screenFrame: CGRect?, effScale: Float) -> CGPoint {
-        let offset = CGFloat(typingAsideOffsetPt * max(0.5, effScale))
-        guard let sf = screenFrame, sf.width > 160, sf.height > 160 else {
-            return CGPoint(x: anchor.x + offset, y: anchor.y)
-        }
-        let margin = min(typingScreenMarginPt, min(sf.width, sf.height) * 0.25)
-        let minX = sf.minX + margin
-        let maxX = sf.maxX - margin
-        let minY = sf.minY + margin
-        let maxY = sf.maxY - margin
-        let preferRight = anchor.x <= sf.midX
-        var tx = max(minX, min(maxX, anchor.x + (preferRight ? offset : -offset)))
-        if abs(tx - anchor.x) < 60.0 {
-            let alt = max(minX, min(maxX, anchor.x + (preferRight ? -offset : offset)))
-            if abs(alt - anchor.x) > abs(tx - anchor.x) {
-                tx = alt
-            }
-        }
-        let ty = max(minY, min(maxY, anchor.y))
-        return CGPoint(x: tx, y: ty)
-    }
-
     private func updateInteractionInputs(
         dt: Double, dtF: Float, animDt: Double,
         sample s: MouseSample, scale: Float,
-        typingAvoidance: TypingAvoidanceMode, screenFrame: CGRect?, shrinkOnMenu: Bool
+        typingAvoidance: TypingAvoidanceMode
     ) -> (effScale: Float, movePx: Float, mdx: Float, mdy: Float, pointerActive: Bool, wakeDist: Float, anyClick: Bool) {
         clockSec += animDt
         let k = max(0.5, scale)
-
-        // 菜单弹出时快速缩身至 0.58（传给 Shader 内部缩放，绝不重建窗口纹理；exp(-28*dt) 约 80~100ms 到位）
-        let targetShrink: Float = (shrinkOnMenu && s.menuOpen) ? 0.58 : 1.0
-        if abs(targetShrink - shrinkFactor) < 1e-4 {
-            shrinkFactor = targetShrink
-        } else {
-            shrinkFactor += (targetShrink - shrinkFactor) * (1.0 - exp(-28.0 * dtF))
-        }
-
-        let effScale = k * shrinkFactor
+        let effScale = k
         lastEffectiveScale = effScale
         let prevM = lastMousePos ?? s.position
         lastMousePos = s.position
@@ -504,61 +526,25 @@ final class Follower {
             }
         }
 
-        // 打字避让三态闭环（关闭 / 侧移观看 / 透明隐身）
+        // 打字避让极简二态（关闭 / 原地半隐身 45%：不位移、不打断动作或睡眠）
         switch typingAvoidance {
         case .off:
-            typingHidden = false
-            typingSteppedAside = false
-            typingActiveInStepAside = false
-        case .hide:
-            typingSteppedAside = false
-            typingActiveInStepAside = false
-            if s.keyPresses > 0 && idleDuration > 0.3 {
-                if !typingHidden {
-                    typingAnchorPos = s.position
+            typingDimmed = false
+        case .halfHide:
+            if typingDimmed {
+                if distanceFromTypingAnchor(s.position) > 2.0 || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld {
+                    typingDimmed = false
                 }
-                typingHidden = true
-            }
-            if pointerActive || anyClick || abs(s.scrollDelta) > 0.5 {
-                typingHidden = false
-            }
-        case .stepAside:
-            typingHidden = false
-            let sleepingOrLying = (state == .sleep || state == .lieDown)
-            if typingSteppedAside {
-                let movedFromAnchor = distanceFromTypingAnchor(s.position) > 2.0
-                if movedFromAnchor || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld {
-                    typingSteppedAside = false
-                    typingActiveInStepAside = false
-                    idleDuration = 0
-                } else if s.keyPresses > 0 {
-                    typingLastKeyClock = clockSec
-                    if !sleepingOrLying {
-                        typingActiveInStepAside = true
-                        if state == .stretch || state == .play {
-                            transition(to: .sit, blend: 0.14)
-                        }
-                    }
-                } else if typingActiveInStepAside && (clockSec - typingLastKeyClock) >= Self.typingPauseReleaseSec {
-                    typingActiveInStepAside = false
-                }
-            } else if !sleepingOrLying && s.keyPresses > 0 && idleDuration > 0.3 {
-                typingSteppedAside = true
-                typingActiveInStepAside = true
+            } else if s.keyPresses > 0 && (idleDuration > 0.3 || state == .sleep || state == .lieDown || state == .sit) {
                 typingAnchorPos = s.position
-                typingLastKeyClock = clockSec
-                typingAsideTarget = Self.computeStepAsideTarget(anchor: s.position, screenFrame: screenFrame, effScale: effScale)
-                restAnchorPos = s.position
-                if state == .stretch || state == .play {
-                    transition(to: .idle, blend: 0.12)
-                }
+                typingDimmed = true
             }
         }
-        let targetTypingAlpha: Float = typingHidden ? 0.0 : 1.0
+        let targetTypingAlpha: Float = typingDimmed ? Self.typingDimAlpha : 1.0
         if abs(targetTypingAlpha - typingAlpha) < 1e-4 {
             typingAlpha = targetTypingAlpha
         } else {
-            typingAlpha += (targetTypingAlpha - typingAlpha) * (1.0 - exp(-10.0 * dtF))
+            typingAlpha += (targetTypingAlpha - typingAlpha) * (1.0 - exp(-9.0 * dtF))
         }
 
         // 滚轮滚动检测
@@ -573,14 +559,10 @@ final class Follower {
         let targetRollRate = CatMath.lerp(1.15, 3.0, CatMath.smoothstep(250, 4500, instScrollRate))
         scrollRate += (targetRollRate - scrollRate) * (1.0 - exp(-8.0 * dtF))
 
-        // 音量变化触发喵叫（调高大声喵叫，调低轻声咪叫；打字全透明隐身时仅播音效不挂气泡防复显陈旧弹窗）
+        // 音量变化触发喵叫（半隐身 45% 仍清晰可见，正常触发气泡与叫声）
         if let _ = s.volumeChanged {
             let loud: Float = s.volumeIncreased ? 0.9 : 0.35
-            if typingHidden {
-                onMeow?(loud)
-            } else {
-                triggerMeow(loud: loud)
-            }
+            triggerMeow(loud: loud)
         }
 
         // 鼠标左键拖拽检测（长按 > 220ms 或移动 > 4px）
@@ -618,14 +600,10 @@ final class Follower {
         }
 
         // 休眠/静坐态仅当真正达到唤醒阈值才计为活跃，免疫 <wakePx 微抖误拉满 120Hz
-        let asideMoving = isTypingSteppedAsideMoving
         let significantMove = restingNow ? (wakeDist > wakeThresholdForCurrentState) : pointerActive
-        let hadInput = significantMove || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || catchupDash != nil || clockSec < demoHoldUntil || asideMoving
+        let hadInput = significantMove || anyClick || abs(s.scrollDelta) > 0.5 || s.leftHeld || catchupDash != nil || clockSec < demoHoldUntil
         if hadInput {
             idleDuration = 0
-        } else if typingSteppedAside && typingActiveInStepAside {
-            // 持续打字期间允许进入坐下端坐，但冻结在 sleep/stretch 触发阈值之前保持安静等待
-            idleDuration = min(idleDuration + animDt, Self.sitAfter + 0.2)
         } else {
             idleDuration += animDt
         }
@@ -636,7 +614,8 @@ final class Follower {
     private func stepKinematics(
         dt: Double, dtF: Float, animDt: Double,
         sample s: MouseSample, effScale: Float, movePx: Float,
-        mdx: Float, mdy: Float, pointerActive: Bool, wakeDist: Float
+        mdx: Float, mdy: Float, pointerActive: Bool, wakeDist: Float,
+        grabbedYarnPos: CGPoint?
     ) -> (ptrGx: Float, ptrGz: Float, catGx: Float, catGz: Float) {
         // 瞬移冲刺与水平拉拽（判断未截断的 animDt，防止 5Hz 唤醒首帧常速滑动误触发冲刺）
         if movePx > Self.jumpPx && animDt < 0.07 {
@@ -645,9 +624,8 @@ final class Follower {
         if dashTimer > 0 { dashTimer = max(0, dashTimer - dt) }
 
         let sinE = max(0.25, CatMath.sinElev)
-        // 打字侧移态将导航目标切至屏幕安全侧位点，停稳后朝向光标端坐
-        let targetScreenPos = typingSteppedAside ? typingAsideTarget : s.position
-        let targetReach: Float = typingSteppedAside ? 2.0 : Self.reach
+        let targetScreenPos = s.position
+        let followRadiusPt = Self.visualFollowRadiusPt(effScale: effScale)
 
         // 精确地面坐标映射：Cocoa +Y 指向屏幕上 => 3D 地面 -Z（符号取反！）
         let ptrGx = Float(targetScreenPos.x) / effScale
@@ -655,54 +633,134 @@ final class Follower {
         var catGx = Float(catPos.x) / effScale
         var catGz = -Float(catPos.y) / (effScale * sinE)
 
-        // 平滑估计指针地面速度，用于拐弯速度前瞻（lead）
-        let instPtrVx = (mdx / effScale) / dtF
-        let instPtrVz = (-mdy / (effScale * sinE)) / dtF
-        let vAlpha = 1.0 - exp(-18.0 * dtF)
-        ptrVelGx += (instPtrVx - ptrVelGx) * vAlpha
-        ptrVelGz += (instPtrVz - ptrVelGz) * vAlpha
-        let ptrSpd = hypot(ptrVelGx, ptrVelGz * pow(sinE, 0.62))
+        // 连续时间停手门控（>=45ms 才判定停稳），彻底免疫 120Hz/75Hz 屏幕 × 90~125Hz 鼠标拍频空帧引发的急刹闪烁
+        let isTrulyStill = (pointerStillSec >= 0.045)
+        if movePx > 0.05 {
+            let vAlpha = 1.0 - exp(-22.0 * dtF)
+            ptrVelScreenX += (mdx / dtF - ptrVelScreenX) * vAlpha
+            ptrVelScreenY += (mdy / dtF - ptrVelScreenY) * vAlpha
+        } else if isTrulyStill {
+            let decay = exp(-42.0 * dtF)
+            ptrVelScreenX *= decay
+            ptrVelScreenY *= decay
+        } else {
+            let decay = exp(-8.0 * dtF)
+            ptrVelScreenX *= decay
+            ptrVelScreenY *= decay
+        }
+        let ptrScreenSpd = hypot(ptrVelScreenX, ptrVelScreenY)
+
+        if movePx > 0.3 {
+            moveDirAccumX += mdx
+            moveDirAccumY += mdy
+            let accumLen = hypot(moveDirAccumX, moveDirAccumY)
+            if accumLen > 16.0 {
+                moveDirAccumX *= 16.0 / accumLen
+                moveDirAccumY *= 16.0 / accumLen
+            }
+            if accumLen >= 4.0 || ptrScreenSpd >= 45.0 {
+                let srcX = accumLen >= 4.0 ? moveDirAccumX : mdx
+                let srcY = accumLen >= 4.0 ? moveDirAccumY : mdy
+                let srcLen = hypot(srcX, srcY)
+                if srcLen > 0.001 {
+                    let tx = srcX / srcLen
+                    let ty = srcY / srcLen
+                    let curAng = atan2(followDirY, followDirX)
+                    let tgtAng = atan2(ty, tx)
+                    let angDiff = CatMath.wrapAngle(tgtAng - curAng)
+                    let dirRate: Float = ptrScreenSpd > 260.0 ? 22.0 : 16.0
+                    let maxStep = dirRate * dtF
+                    let stepAng = CatMath.clamp(angDiff * (1.0 - exp(-dirRate * dtF)), -maxStep, maxStep)
+                    let nextAng = curAng + stepAng
+                    followDirX = cos(nextAng)
+                    followDirY = sin(nextAng)
+                }
+            }
+        } else {
+            let decay = exp(-8.0 * dtF)
+            moveDirAccumX *= decay
+            moveDirAccumY *= decay
+        }
+
+        // 以屏幕视觉中心计算 360° 对称反方向目标点，再扣除躯干高度得到脚底目标（向上移耳尖也稳落鼠标下方）
+        let baseGoalScreen = Self.computeVisualFollowFootGoal(
+            pointer: targetScreenPos,
+            dirScreenX: followDirX,
+            dirScreenY: followDirY,
+            effScale: effScale
+        )
+        var navGoalScreen = baseGoalScreen
+        var evadeWeight: Float = 0
+        if catchupDash == nil && !isTrulyStill {
+            let relVisX = Float(catPos.x - targetScreenPos.x)
+            let relVisY = Float(catPos.y + CGFloat(Self.visualBodyCenterY * effScale) - targetScreenPos.y)
+            let relDist = hypot(relVisX, relVisY)
+            let aheadDot = relVisX * followDirX + relVisY * followDirY
+            if aheadDot > 0 && relDist < followRadiusPt * 1.7 {
+                let perpX = -followDirY
+                let perpY = followDirX
+                let sideProj = relVisX * perpX + relVisY * perpY
+                if abs(sideProj) > 2.5 {
+                    evadeSideSign = sideProj >= 0 ? 1.0 : -1.0
+                }
+                let blockRatio = CatMath.clamp(aheadDot / (followRadiusPt * 1.1), 0.0, 1.0)
+                let distFade = 1.0 - CatMath.smoothstep(followRadiusPt * 1.0, followRadiusPt * 1.7, relDist)
+                evadeWeight = blockRatio * distFade
+                navGoalScreen.x += CGFloat(perpX * evadeSideSign * evadeWeight * followRadiusPt * 0.65)
+                navGoalScreen.y += CGFloat(perpY * evadeSideSign * evadeWeight * followRadiusPt * 0.65)
+            }
+        }
+        let baseGoalGx = Float(baseGoalScreen.x) / effScale
+        let baseGoalGz = -Float(baseGoalScreen.y) / (effScale * sinE)
 
         let leashDx = Float(targetScreenPos.x - trailPos.x)
         let leashDy = Float(targetScreenPos.y - trailPos.y)
         let leashDist = hypot(leashDx, leashDy)
         let leashMax: Float = 12.0 * effScale
 
-        // 速度前瞻偏移（lead: [0.045, 0.115]，上限 1.6 * reach）
-        let leadT = typingSteppedAside ? Float(0.0) : CatMath.lerp(0.045, 0.115, CatMath.smoothstep(150.0, 420.0, ptrSpd))
-        var leadX = ptrVelGx * leadT
-        var leadZ = ptrVelGz * leadT
-        let leadLen = hypot(leadX, leadZ)
-        let leadCap = 1.6 * Self.reach
-        if leadLen > leadCap {
-            leadX *= leadCap / leadLen
-            leadZ *= leadCap / leadLen
-        }
-        let aimDx = (ptrGx - catGx) + leadX
-        let aimDz = (ptrGz - catGz) + leadZ
-        let aimDist = hypot(aimDx, aimDz)
+        // 以视觉中心 -> 指针向量换算地面朝向，确保上下左右四方向停稳后都能准确看向鼠标
+        let visToPtrScreenX = Float(targetScreenPos.x - catPos.x)
+        let visToPtrScreenY = Float(targetScreenPos.y - (catPos.y + CGFloat(Self.visualBodyCenterY * effScale)))
+        let visToPtrGx = visToPtrScreenX / effScale
+        let visToPtrGz = -visToPtrScreenY / (effScale * sinE)
 
-        let asideMoving = isTypingSteppedAsideMoving
-        if typingSteppedAside && !asideMoving && state != .spinFall && state != .purr360 {
-            // 侧位停稳后面向光标锚点观看
-            let anchorGx = Float(typingAnchorPos.x) / effScale
-            let anchorGz = -Float(typingAnchorPos.y) / (effScale * sinE)
-            if hypot(anchorGx - catGx, anchorGz - catGz) > 1.0 {
-                desiredHeading = atan2(anchorGx - catGx, anchorGz - catGz)
+        let preVelScreenSpd = hypot(catVelScreenX, catVelScreenY)
+        let preErrPt = hypot(Float(baseGoalScreen.x - catPos.x), Float(baseGoalScreen.y - catPos.y))
+        let isPushingYarn = (grabbedYarnPos != nil)
+        let yarnGx: Float = grabbedYarnPos.map { Float($0.x) / effScale } ?? 0
+        let yarnGz: Float = grabbedYarnPos.map { -Float($0.y) / (effScale * sinE) } ?? 0
+
+        if isPushingYarn && state != .spinFall && state != .purr360 {
+            catchupDash = nil
+            if movePx > 0.35 {
+                desiredHeading = atan2(followDirX, -followDirY / sinE)
+            } else {
+                let yDx = yarnGx - catGx
+                let yDz = yarnGz - catGz
+                if hypot(yDx, yDz) > 6.0 {
+                    desiredHeading = atan2(yDx, yDz)
+                }
             }
-        } else if (catchupDash != nil || asideMoving) && state != .spinFall && state != .purr360 {
-            let cDx = ptrGx - catGx
-            let cDz = ptrGz - catGz
+        } else if catchupDash != nil && state != .spinFall && state != .purr360 {
+            let cDx = baseGoalGx - catGx
+            let cDz = baseGoalGz - catGz
             if hypot(cDx, cDz) > 4.0 {
                 desiredHeading = atan2(cDx, cDz)
             }
-        } else if leashDist > leashMax || (pointerActive && aimDist > 0.45 * Self.reach) {
+        } else if (pointerActive || preErrPt > 8.0) && preVelScreenSpd > 25.0 && state != .spinFall && state != .purr360 {
+            let catVelDirGx = catVelScreenX / effScale
+            let catVelDirGz = -catVelScreenY / (effScale * sinE)
+            // 仅当速度方向与指向视觉目标方向一致（或正在主动侧弧绕行）时才沿速度导引朝向，杜绝收脚回拉晃头
+            if evadeWeight > 0.1 || (catVelDirGx * visToPtrGx + catVelDirGz * visToPtrGz) >= 0 {
+                desiredHeading = atan2(catVelDirGx, catVelDirGz)
+            }
+        } else if leashDist > leashMax || pointerActive {
             if leashDist > leashMax {
                 trailPos.x = targetScreenPos.x - CGFloat(leashDx / leashDist * leashMax)
                 trailPos.y = targetScreenPos.y - CGFloat(leashDy / leashDist * leashMax)
             }
-            if aimDist > CatMath.lerp(0.45, 0.2, CatMath.smoothstep(150.0, 420.0, ptrSpd)) * Self.reach {
-                desiredHeading = atan2(aimDx, aimDz)
+            if hypot(visToPtrScreenX, visToPtrScreenY) > 0.45 * followRadiusPt {
+                desiredHeading = atan2(visToPtrGx, visToPtrGz)
             }
         } else if idleDuration > Self.faceAfter && !s.leftHeld && state != .spinFall && state != .purr360 {
             // 静止转正至镜头前微侧 [-1.25,-0.55] 或 [0.55,1.25]（cos > 0 面向玩家）
@@ -713,13 +771,33 @@ final class Follower {
             }
         }
 
-        // <= 5ms 固定子步长解算临界阻尼转向弹簧与追随拉拽
-        // 睡眠/趴卧微抖未达唤醒阈值时锁定位姿，杜绝睡梦中轻微平移 1~2pt
+        // <= 5ms 固定子步长解算阻尼转向弹簧 + 纯屏幕空间各向同性软弹性追赶（消除垂直 2.67× 压扁限速）
         let locked = (state == .spinFall || state == .purr360 || ((state == .sleep || state == .lieDown) && wakeDist <= Self.wakePx))
         let subSteps = max(1, Int(ceil(dtF / 0.005)))
         let sdt = dtF / Float(subSteps)
-        let omega: Float = 21.0
+        let omega: Float = isPushingYarn ? 18.0 : 15.0
+        let maxYaw: Float = isPushingYarn ? 15.0 : 12.0
+        let softStretchPt: Float = 58.0
+        let maxScreenSpd: Float = 6800.0
+        let navGoalSx = Float(navGoalScreen.x)
+        let navGoalSy = Float(navGoalScreen.y)
+        var catSx = Float(catPos.x)
+        var catSy = Float(catPos.y)
         var totalMoveGround: Float = 0
+
+        // 推球前先执行一次与球等量的刚体平动（杜绝子步循环重复叠加鼠标位移导致超调穿模）
+        let pushStartCatGx = catGx
+        let pushStartCatGz = catGz
+        if isPushingYarn && !locked, let yarnPos = grabbedYarnPos, let prevYarn = lastGrabbedYarnPos {
+            if hypot(yarnPos.x - prevYarn.x, yarnPos.y - prevYarn.y) <= 200.0 {
+                let dYarnGx = Float(yarnPos.x - prevYarn.x) / effScale
+                let dYarnGz = -Float(yarnPos.y - prevYarn.y) / (effScale * sinE)
+                catGx += dYarnGx
+                catGz += dYarnGz
+                catSx = catGx * effScale
+                catSy = -catGz * effScale * sinE
+            }
+        }
 
         for _ in 0..<subSteps {
             if !locked {
@@ -734,23 +812,32 @@ final class Follower {
                     turnSign = abs(diff) > 0.6 ? diffSign : 0.0
                 }
                 let acc = omega * omega * diff - 2.0 * omega * yawVel
-                yawVel = CatMath.clamp(yawVel + acc * sdt, -17.0, 17.0)
+                yawVel = CatMath.clamp(yawVel + acc * sdt, -maxYaw, maxYaw)
                 heading = CatMath.wrapAngle(heading + yawVel * sdt)
             } else {
                 yawVel = 0
                 turnSign = 0
             }
 
-            let dx = ptrGx - catGx
-            let dz = ptrGz - catGz
-            let dist = hypot(dx, dz)
-
             if locked {
-                // spinFall 与 purr360 期间完全锁定原地演完动作，彻底消除停住->硬拖->停住卡顿
-            } else if dist > targetReach {
-                let excess = dist - targetReach
-                let advance: Float
-                if var dash = catchupDash {
+                catVelScreenX = 0
+                catVelScreenY = 0
+            } else if isPushingYarn {
+                // 刚体随球平动已完成 100% 位移同步，子步内仅指数收拢残余朝向/接触偏差（零超调零穿模）
+                let pGx = yarnGx - sin(heading) * Self.yarnPushContactDist
+                let pGz = yarnGz - cos(heading) * Self.yarnPushContactDist
+                let gain = 1.0 - exp(-sdt / 0.022)
+                catGx += (pGx - catGx) * gain
+                catGz += (pGz - catGz) * gain
+                catSx = catGx * effScale
+                catSy = -catGz * effScale * sinE
+            } else if var dash = catchupDash {
+                let dx = baseGoalGx - catGx
+                let dz = baseGoalGz - catGz
+                let excess = hypot(dx, dz)
+                if excess < 5.0 {
+                    catchupDash = nil
+                } else {
                     // 仅在最后 50pt 才启动柔和收脚刹车；若刹车中鼠标再次被甩远(>1.4×刹车区)，立刻解除锁存恢复二次加速
                     let brakeZone: Float = 50.0 / effScale
                     if dash.brakeEntryV != nil && excess > brakeZone * 1.4 {
@@ -768,56 +855,112 @@ final class Follower {
                         let endV: Float = 65.0
                         dash.v = endV + max(0.0, entryV - endV) * pow(u, 1.5)
                     }
-                    advance = min(excess, dash.v * sdt)
+                    let advance = min(excess, dash.v * sdt)
+                    let mx = (dx / excess) * advance
+                    let mz = (dz / excess) * advance
+                    catGx += mx
+                    catGz += mz
+                    catSx = catGx * effScale
+                    catSy = -catGz * effScale * sinE
+                    catVelScreenX = (mx * effScale) / sdt
+                    catVelScreenY = (-mz * effScale * sinE) / sdt
+                    totalMoveGround += hypot(mx, mz)
                     if (excess - advance) < 5.0 {
                         catchupDash = nil
                     } else {
                         catchupDash = dash
                     }
-                } else if typingSteppedAside {
-                    // 侧移让路采用稳健慢跑/散步速度（上限 210 ground/s），视觉柔和不突兀
-                    let stepV = min(210.0, max(55.0, excess * 3.2))
-                    advance = min(excess, stepV * sdt)
-                } else {
-                    // 核心修复：towMax=34 是「最大允许落后距离」，而非单步最大步长！
-                    let rem = min(excess * exp(-sdt / 0.026), 34.0)
-                    advance = max(0.0, excess - rem)
                 }
-                let mx = (dx / dist) * advance
-                let mz = (dz / dist) * advance
-                catGx += mx
-                catGz += mz
-                totalMoveGround += hypot(mx, mz)
             } else {
-                catchupDash = nil
-                if !typingSteppedAside {
-                    // 鼠标在身旁/内侧时柔和对齐到前爪理想位置 (backLag = 0.06)
-                    let goalGx = ptrGx - sin(heading) * Self.reach
-                    let goalGz = ptrGz - cos(heading) * Self.reach
-                    let ex = goalGx - catGx
-                    let ez = goalGz - catGz
-                    let err = hypot(ex, ez)
-                    if err > 0.05 {
-                        let maxBack: Float = 200.0 * sdt
-                        let stepBack = min(err * (1.0 - exp(-sdt / 0.06)), maxBack)
-                        let mx = (ex / err) * stepBack
-                        let mz = (ez / err) * stepBack
-                        catGx += mx
-                        catGz += mz
-                        totalMoveGround += hypot(mx, mz)
-                    }
+                // 纯屏幕空间速度前馈 + 各向同性软弹性追赶（横竖斜 360° 均 6800pt/s，且免疫拍频空帧急刹）
+                let ex = navGoalSx - catSx
+                let ey = navGoalSy - catSy
+                let err = hypot(ex, ey)
+                var ffVx: Float = 0
+                var ffVy: Float = 0
+                if !isTrulyStill && err > 0.5 && ptrScreenSpd > 1.0 {
+                    let align = (ptrVelScreenX * ex + ptrVelScreenY * ey) / (err * ptrScreenSpd)
+                    let lagGate = CatMath.smoothstep(softStretchPt * 0.18, softStretchPt * 0.73, err)
+                    let ffWeight = CatMath.clamp(align, 0.0, 1.0) * lagGate * (1.0 - evadeWeight) * 0.92
+                    let ffCap = min(1.0, 6200.0 / ptrScreenSpd)
+                    ffVx = ptrVelScreenX * ffWeight * ffCap
+                    ffVy = ptrVelScreenY * ffWeight * ffCap
+                }
+                let settling = isTrulyStill && !s.leftHeld && err < 18.0
+                let pullSpd: Float
+                if settling {
+                    pullSpd = 14.0 * err
+                } else if err <= softStretchPt {
+                    pullSpd = 18.0 * err
+                } else {
+                    let over = err - softStretchPt
+                    pullSpd = 18.0 * err + 44.0 * (over * over) / (softStretchPt + over)
+                }
+                var desVx = ffVx + (err > 0.1 ? (ex / err * pullSpd) : 0.0)
+                var desVy = ffVy + (err > 0.1 ? (ey / err * pullSpd) : 0.0)
+                let desSpd = hypot(desVx, desVy)
+                if desSpd > maxScreenSpd {
+                    let k = maxScreenSpd / desSpd
+                    desVx *= k
+                    desVy *= k
+                }
+                let accelK: Float = settling ? 54.0 : (err > softStretchPt ? 48.0 : 34.0)
+                let alpha = 1.0 - exp(-accelK * sdt)
+                catVelScreenX += (desVx - catVelScreenX) * alpha
+                catVelScreenY += (desVy - catVelScreenY) * alpha
+                let curSpd = hypot(catVelScreenX, catVelScreenY)
+                if curSpd > maxScreenSpd {
+                    let k = maxScreenSpd / curSpd
+                    catVelScreenX *= k
+                    catVelScreenY *= k
+                }
+                if (err < 0.25 && curSpd < 3.0) || (settling && err < 1.2 && curSpd < 16.0) {
+                    catVelScreenX = 0
+                    catVelScreenY = 0
+                } else {
+                    let dSx = catVelScreenX * sdt
+                    let dSy = catVelScreenY * sdt
+                    catSx += dSx
+                    catSy += dSy
+                    catGx = catSx / effScale
+                    catGz = -catSy / (effScale * sinE)
+                    totalMoveGround += hypot(dSx / effScale, dSy / (effScale * sinE))
                 }
             }
         }
 
+        // 推球最大接触分离保护：钳位后再以真实净位移统一写回速度与步速，不把回拉距离重复计入步速
+        if isPushingYarn && !locked {
+            let finalGoalGx = yarnGx - sin(heading) * Self.yarnPushContactDist
+            let finalGoalGz = yarnGz - cos(heading) * Self.yarnPushContactDist
+            let dScreenX = (catGx - finalGoalGx) * effScale
+            let dScreenY = -(catGz - finalGoalGz) * effScale * sinE
+            let gapPt = hypot(dScreenX, dScreenY)
+            let maxGapPt = max(10.0, 14.0 * effScale)
+            if gapPt > maxGapPt && gapPt > 0.001 {
+                let k = maxGapPt / gapPt
+                catGx = finalGoalGx + (dScreenX * k) / effScale
+                catGz = finalGoalGz - (dScreenY * k) / (effScale * sinE)
+            }
+            catSx = catGx * effScale
+            catSy = -catGz * effScale * sinE
+            let netDx = catGx - pushStartCatGx
+            let netDz = catGz - pushStartCatGz
+            totalMoveGround = hypot(netDx, netDz)
+            catVelScreenX = (netDx * effScale) / dtF
+            catVelScreenY = (-netDz * effScale * sinE) / dtF
+        }
+        lastGrabbedYarnPos = grabbedYarnPos
+
         // 地面坐标写回 Cocoa 屏幕坐标（静止态跳过写回，彻底消除 Float/Double 往返漂移）
         if totalMoveGround > 0 {
-            catPos.x = CGFloat(catGx * effScale)
-            catPos.y = CGFloat(-catGz * effScale * sinE)
+            catPos.x = CGFloat(catSx)
+            catPos.y = CGFloat(catSy)
         }
 
         // 静止转正产生的微位移不计入步态速度；鼠标停稳且靠近目标时迅速刹停，彻底消灭原地踏步抽搐
-        let activelyMoving = (pointerActive || dashTimer > 0 || catchupDash != nil || s.leftHeld || asideMoving)
+        let finalErrPt = hypot(Float(baseGoalScreen.x) - catSx, Float(baseGoalScreen.y) - catSy)
+        let activelyMoving = (pointerActive || dashTimer > 0 || catchupDash != nil || s.leftHeld || (finalErrPt > 4.0 && hypot(catVelScreenX, catVelScreenY) > 15.0))
         let instSpeed: Float = activelyMoving ? (totalMoveGround / dtF) : 0.0
         let speedSmoothK: Float = activelyMoving ? 10.0 : 22.0
         prevSmoothSpeed = smoothSpeed
@@ -855,7 +998,7 @@ final class Follower {
     private func advanceStateMachine(
         dt: Double, dtF: Float, animDt: Double, animDtF: Float,
         sample s: MouseSample, movePx: Float, wakeDist: Float, anyClick: Bool,
-        yarnPresent: Bool,
+        yarnBusy: Bool,
         ptrGx: Float, ptrGz: Float, catGx: Float, catGz: Float
     ) {
         // 状态机主跳转逻辑
@@ -909,28 +1052,18 @@ final class Follower {
                 transition(to: .loading, blend: 0.18)
             } else if wakeDist > Self.sitWakePx || anyClick || isDragging {
                 transition(to: isDragging ? .drag : .idle, blend: 0.12)
-            } else if !typingActiveInStepAside {
-                if yarnPresent {
-                    if !stretchDoneThisRest && idleDuration >= Self.autoStretchAfter {
-                        stretchDoneThisRest = true
-                        transition(to: .stretch, blend: 0.14)
-                    } else if idleDuration > Self.yarnPresentSleepAfter {
-                        transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt(for: animal))
-                    }
-                } else {
-                    if !stretchDoneThisRest && !playDoneThisRest && idleDuration >= Self.autoStretchAfter {
-                        let pickPlay = forcePlayOverStretchForTest ?? (Double.random(in: 0..<1) < 0.75)
-                        if pickPlay {
-                            transition(to: .play, blend: 0.16)
-                        } else {
-                            stretchDoneThisRest = true
-                            transition(to: .stretch, blend: 0.14)
-                        }
-                    } else if stretchDoneThisRest && !playDoneThisRest && idleDuration >= Self.autoStretchAfter + 3.3 {
-                        transition(to: .play, blend: 0.16)
-                    } else if playDoneThisRest && idleDuration >= Self.sleepAfter {
-                        transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt(for: animal))
-                    }
+            } else {
+                // 固定自然作息链：端坐 -> 到互动时长先伸懒腰 -> 停顿 0.3s 自动玩玩具 -> 到入睡时长柔和收起入睡
+                if idleDuration >= activeIdleSleepDelay {
+                    transition(to: .lieDown, blend: 0.14, startNorm: CatClips.sitToLieAt(for: animal))
+                } else if !stretchDoneThisRest && idleDuration >= activeIdleActionDelay {
+                    stretchDoneThisRest = true
+                    transition(to: .stretch, blend: 0.14)
+                } else if stretchDoneThisRest && !playDoneThisRest && !yarnBusy
+                            && stretchFinishedAtIdleSec >= 0
+                            && (idleDuration - stretchFinishedAtIdleSec) >= 0.30
+                            && (activeIdleSleepDelay - idleDuration) >= 1.5 {
+                    transition(to: .play, blend: 0.16)
                 }
             }
         } else if state == .play {
@@ -947,9 +1080,13 @@ final class Follower {
                     onPlayBeat?(bt.accent)
                 }
             }
-            if wakeDist > Self.sitWakePx || anyClick || isDragging || yarnPresent || (typingSteppedAside && typingActiveInStepAside) {
+            if wakeDist > Self.sitWakePx || anyClick || isDragging || yarnBusy {
                 playDoneThisRest = true
-                transition(to: isDragging ? .drag : (typingSteppedAside ? .sit : .idle), blend: 0.12)
+                transition(to: isDragging ? .drag : .idle, blend: 0.12)
+            } else if clockSec >= demoHoldUntil && idleDuration >= activeIdleSleepDelay {
+                // 达到用户设定的入睡时长时柔和收起玩具并入睡
+                playDoneThisRest = true
+                transition(to: .lieDown, blend: 0.16, startNorm: CatClips.sitToLieAt(for: animal))
             } else if clockSec >= demoHoldUntil && playTime >= playTargetDuration {
                 playDoneThisRest = true
                 transition(to: .sit, blend: 0.18)
@@ -972,7 +1109,10 @@ final class Follower {
             clipTime += animDtF / info.duration
             if wakeDist > Self.sitWakePx || anyClick {
                 transition(to: .idle, blend: 0.12)
+            } else if clockSec >= demoHoldUntil && idleDuration >= activeIdleSleepDelay {
+                transition(to: .lieDown, blend: 0.16, startNorm: CatClips.sitToLieAt(for: animal))
             } else if clockSec >= demoHoldUntil && clipTime >= 1.0 {
+                stretchFinishedAtIdleSec = idleDuration
                 transition(to: .sit, blend: 0.18)
             }
         } else {
@@ -1032,7 +1172,7 @@ final class Follower {
         }
         let lookFront = CatMath.wrapAngle(-heading)
         if state == .sit || state == .loading {
-            rawPose.head.yaw += CatMath.clamp(lookFront, -0.38, 0.38) * (typingSteppedAside ? 0.35 : 0.65)
+            rawPose.head.yaw += CatMath.clamp(lookFront, -0.38, 0.38) * 0.65
         } else if state == .idle {
             rawPose.head.yaw += CatMath.clamp(lookFront, -0.20, 0.20) * 0.5
         }

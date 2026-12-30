@@ -10,6 +10,10 @@ final class YarnPhysics {
     static let floorBounce: Float = 0.42
     static let frictionExp: Float = 1.05
     static let groundDrag: Float = 46.0
+    static let grabMoveThresholdPt: Float = 5.0
+    static let grabHoldThresholdSec: Double = 0.14
+    static let shortTapMaxSec: Double = 0.16
+    static let pawHitCooldownSec: Double = 0.12
 
     var active = false
     var center = CGPoint.zero       // 屏幕坐标（Cocoa Y 向上）
@@ -20,8 +24,17 @@ final class YarnPhysics {
     var scale: Float = 1.16
     var grabbed = false
     var tail: [CGPoint] = []
+    var onShortTap: ((CGPoint) -> Void)?
+    private(set) var justHitByPaw = false
+    var isPointerInteracting: Bool { grabbed || pendingGrab }
 
     private var lastPointer: CGPoint?
+    private var clockSec: Double = 0
+    private var lastPawHitClock: Double = -10
+    private var pendingGrab = false
+    private var pendingGrabClock: Double = 0
+    private var pendingPressPos = CGPoint.zero
+    private var grabOffset = CGVector.zero
 
     var radius: Float { 17.0 * scale }
     var moving: Bool {
@@ -39,6 +52,12 @@ final class YarnPhysics {
         grabbed = false
         spin = 0
         lastPointer = nil
+        pendingGrab = false
+        pendingGrabClock = 0
+        pendingPressPos = .zero
+        grabOffset = .zero
+        justHitByPaw = false
+        lastPawHitClock = -10
         resetTail()
     }
 
@@ -48,7 +67,44 @@ final class YarnPhysics {
         velocity = .zero
         height = 0
         vy = 0
+        pendingGrab = false
+        pendingGrabClock = 0
+        pendingPressPos = .zero
+        grabOffset = .zero
+        justHitByPaw = false
+        lastPawHitClock = -10
         tail.removeAll()
+    }
+
+    /// 记录左键按下但不立即抓起，避免短促单击被误判为抓取并把刚拍飞的球拉回
+    func beginPointerPress(at screenPos: CGPoint) {
+        guard active else { return }
+        let speed = hypot(Float(velocity.dx), Float(velocity.dy))
+        if (clockSec - lastPawHitClock) < Self.pawHitCooldownSec || speed > 260.0 {
+            pendingGrab = false
+            return
+        }
+        pendingGrab = true
+        pendingGrabClock = clockSec
+        pendingPressPos = screenPos
+        grabOffset = CGVector(dx: center.x - screenPos.x, dy: center.y - screenPos.y)
+    }
+
+    func endPointerPress(at screenPos: CGPoint? = nil) {
+        guard pendingGrab else { return }
+        let held = clockSec - pendingGrabClock
+        let targetPos = screenPos ?? pendingPressPos
+        let moved = hypot(Float(targetPos.x - pendingPressPos.x), Float(targetPos.y - pendingPressPos.y))
+        pendingGrab = false
+        if held < Self.shortTapMaxSec && moved < Self.grabMoveThresholdPt {
+            onShortTap?(targetPos)
+        }
+    }
+
+    func consumeJustHitByPaw() -> Bool {
+        guard justHitByPaw else { return false }
+        justHitByPaw = false
+        return true
     }
 
     private func resetTail() {
@@ -59,10 +115,14 @@ final class YarnPhysics {
     }
 
     func hitByPaw(side: PawSide, from catPos: CGPoint, catHeading: Float) -> Bool {
-        guard active && !grabbed else { return false }
+        guard active && !grabbed && !pendingGrab else { return false }
+        guard (clockSec - lastPawHitClock) >= Self.pawHitCooldownSec else { return false }
         let dist = Float(hypot(center.x - catPos.x, center.y - catPos.y))
         let hitRad = radius + 26.0 * scale + 28.0 * scale
         guard dist <= hitRad else { return false }
+        pendingGrab = false
+        lastPawHitClock = clockSec
+        justHitByPaw = true
         let both = (side == .both)
         let impulse = (760.0 + 160.0 * scale) * (both ? 1.4 : 1.0)
         var dx = Float(center.x - catPos.x)
@@ -105,6 +165,7 @@ final class YarnPhysics {
         guard active else { return }
         let dt = Float(min(0.05, max(0.001, rawDt)))
         let d = CGFloat(dt)
+        clockSec += Double(dt)
 
         let pv: CGVector
         if let lp = lastPointer {
@@ -114,17 +175,49 @@ final class YarnPhysics {
         }
         lastPointer = pointer
 
+        if pendingGrab {
+            if !leftHeld {
+                let held = clockSec - pendingGrabClock
+                let moved = hypot(Float(pointer.x - pendingPressPos.x), Float(pointer.y - pendingPressPos.y))
+                pendingGrab = false
+                if held < Self.shortTapMaxSec && moved < Self.grabMoveThresholdPt {
+                    onShortTap?(pointer)
+                }
+            } else {
+                let moved = hypot(Float(pointer.x - pendingPressPos.x), Float(pointer.y - pendingPressPos.y))
+                if moved >= Self.grabMoveThresholdPt || (clockSec - pendingGrabClock) >= Self.grabHoldThresholdSec {
+                    pendingGrab = false
+                    grabbed = true
+                    velocity = .zero
+                    var ox = center.x - pointer.x
+                    var oy = center.y - pointer.y
+                    let cap = CGFloat(radius * 1.2)
+                    let ol = hypot(ox, oy)
+                    if ol > cap && ol > 0.001 {
+                        ox *= cap / ol
+                        oy *= cap / ol
+                    }
+                    grabOffset = CGVector(dx: ox, dy: oy)
+                }
+            }
+        }
+
         if grabbed {
             if leftHeld {
                 let smoothAlpha = CGFloat(1.0 - exp(-26.0 * dt))
                 velocity.dx += (pv.dx - velocity.dx) * smoothAlpha
                 velocity.dy += (pv.dy - velocity.dy) * smoothAlpha
-                spin -= Float(pointer.x - center.x) / max(radius, 1.0)
-                center = pointer
+                let offDecay = CGFloat(exp(-18.0 * dt))
+                grabOffset.dx *= offDecay
+                grabOffset.dy *= offDecay
+                let targetCenter = CGPoint(x: pointer.x + grabOffset.dx, y: pointer.y + grabOffset.dy)
+                spin -= Float(targetCenter.x - center.x) / max(radius, 1.0)
+                center = targetCenter
                 height += (24.0 - height) * (1.0 - exp(-12.0 * dt))
                 vy = 0
             } else {
                 grabbed = false
+                grabOffset = .zero
                 vy = max(120, Float(hypot(velocity.dx, velocity.dy)) * 0.15)
                 clampSpeed()
             }

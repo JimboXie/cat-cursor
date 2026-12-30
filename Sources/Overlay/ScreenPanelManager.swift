@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 
 /// 多显示器缓存与按需懒创建 CatPanel 管理器
-/// - 不预热非活跃副屏面板；10s 后或暂停/全屏/锁屏时彻底销毁闲置面板，真正释放已呈递 IOSurface
+/// - 不预热非活跃副屏面板；60s 后或暂停/全屏/锁屏时彻底销毁闲置面板，真正释放已呈递 IOSurface
 /// - `syncPanels(targetSize:isPaused:)` 同步刷新活跃屏元数据，暂停态绝不唤醒面板或分配显存
 final class ScreenPanelManager {
     struct CachedScreen {
@@ -237,7 +237,7 @@ final class ScreenPanelManager {
         inactiveReleaseWork = nil
     }
 
-    /// 10s 内切屏往返仍热复用；超过 10s 后彻底销毁非活跃副屏 CatPanel 释放 IOSurface
+    /// 60s 内切屏往返仍热复用（消除双屏办公冷建窗卡顿）；超过 60s 或暂停/锁屏/全屏后彻底销毁释放 IOSurface
     func scheduleInactiveRelease(isActive: @escaping () -> Bool) {
         cancelInactiveRelease()
         let work = DispatchWorkItem { [weak self] in
@@ -254,7 +254,7 @@ final class ScreenPanelManager {
             }
         }
         inactiveReleaseWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60.0, execute: work)
     }
 
     /// 切换/恢复活跃屏时按需懒创建目标屏 CatPanel

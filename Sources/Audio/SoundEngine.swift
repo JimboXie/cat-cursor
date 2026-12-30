@@ -1023,6 +1023,10 @@ final class SoundEngine {
         queue.sync { fadeTimerRunning }
     }
 
+    var isIdlePlaySoundEnabledForTest: Bool {
+        queue.sync { cfgIdlePlaySoundEnabled }
+    }
+
     var isFadeTimerRunningForTest: Bool {
         queue.sync { fadeTimerRunning }
     }

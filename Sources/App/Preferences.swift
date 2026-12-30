@@ -29,12 +29,18 @@ enum AppTheme: String, CaseIterable {
 final class Preferences: OverlayPreferencesProviding {
     static let shared = Preferences()
 
+    static let minIdleActionDelay: Double = IdleTimerLimits.minActionDelay
+    static let maxIdleActionDelay: Double = IdleTimerLimits.maxActionDelay
+    static let minSleepGapAfterAction: Double = IdleTimerLimits.minSleepGapAfterAction
+    static let maxIdleSleepDelay: Double = IdleTimerLimits.maxSleepDelay
+    static let defaultIdleActionDelay: Double = IdleTimerLimits.defaultActionDelay
+    static let defaultIdleSleepDelay: Double = IdleTimerLimits.defaultSleepDelay
+
     private struct State {
         var enabled: Bool
         var coat: CoatId
         var hideNativeCursor: Bool
         var typingAvoidance: TypingAvoidanceMode
-        var shrinkOnMenu: Bool
         var soundEnabled: Bool
         var volume: Float
         var idlePlaySoundEnabled: Bool
@@ -42,6 +48,8 @@ final class Preferences: OverlayPreferencesProviding {
         var pauseInFullscreen: Bool
         var theme: AppTheme
         var elementFX: ElementFXTheme
+        var idleActionDelay: Double
+        var idleSleepDelay: Double
     }
 
     private enum Key {
@@ -50,7 +58,6 @@ final class Preferences: OverlayPreferencesProviding {
         static let hideNativeCursor = "catcursor.hideNativeCursor"
         static let hideTyping = "catcursor.hideTyping"
         static let typingAvoidance = "catcursor.typingAvoidance"
-        static let shrinkOnMenu = "catcursor.shrinkOnMenu"
         static let soundEnabled = "catcursor.soundEnabled"
         static let volume = "catcursor.volume"
         static let idlePlaySoundEnabled = "catcursor.idlePlaySoundEnabled"
@@ -58,6 +65,8 @@ final class Preferences: OverlayPreferencesProviding {
         static let pauseInFullscreen = "catcursor.pauseInFullscreen"
         static let theme = "catcursor.theme"
         static let elementFX = "catcursor.elementFX"
+        static let idleActionDelay = "catcursor.idleActionDelay"
+        static let idleSleepDelay = "catcursor.idleSleepDelay"
     }
 
     private let defaults: UserDefaults
@@ -97,15 +106,7 @@ final class Preferences: OverlayPreferencesProviding {
 
     var hideTyping: Bool {
         get { state.withLock { $0.typingAvoidance != .off } }
-        set { typingAvoidance = newValue ? .hide : .off }
-    }
-
-    var shrinkOnMenu: Bool {
-        get { state.withLock { $0.shrinkOnMenu } }
-        set {
-            state.withLock { $0.shrinkOnMenu = newValue }
-            defaults.set(newValue, forKey: Key.shrinkOnMenu)
-        }
+        set { typingAvoidance = newValue ? .halfHide : .off }
     }
 
     var soundEnabled: Bool {
@@ -174,6 +175,61 @@ final class Preferences: OverlayPreferencesProviding {
         }
     }
 
+    var idleActionDelay: Double {
+        get { state.withLock { $0.idleActionDelay } }
+        set { setIdleActionDelay(newValue, persist: true) }
+    }
+
+    /// 夹紧静置互动时长至 2~10s；若当前入睡时长不足互动 + 10s 则自动同步顶起
+    @discardableResult
+    func setIdleActionDelay(_ newValue: Double, persist: Bool) -> (actionDelay: Double, sleepDelay: Double, sleepBumped: Bool) {
+        let clampedAction = min(Self.maxIdleActionDelay, max(Self.minIdleActionDelay, newValue)).rounded()
+        let result = state.withLock { st -> (Double, Double, Bool) in
+            st.idleActionDelay = clampedAction
+            let minSleep = clampedAction + Self.minSleepGapAfterAction
+            if st.idleSleepDelay < minSleep {
+                st.idleSleepDelay = minSleep
+                return (clampedAction, minSleep, true)
+            }
+            return (clampedAction, st.idleSleepDelay, false)
+        }
+        if persist {
+            defaults.set(result.0, forKey: Key.idleActionDelay)
+            if result.2 {
+                defaults.set(result.1, forKey: Key.idleSleepDelay)
+            }
+        }
+        return result
+    }
+
+    var idleSleepDelay: Double {
+        get { state.withLock { $0.idleSleepDelay } }
+        set { setIdleSleepDelay(newValue, persist: true) }
+    }
+
+    @discardableResult
+    func setIdleSleepDelay(_ newValue: Double, persist: Bool) -> Double {
+        let clamped = state.withLock { st -> Double in
+            let minSleep = st.idleActionDelay + Self.minSleepGapAfterAction
+            let next = min(Self.maxIdleSleepDelay, max(minSleep, newValue)).rounded()
+            st.idleSleepDelay = next
+            return next
+        }
+        if persist {
+            defaults.set(clamped, forKey: Key.idleSleepDelay)
+        }
+        return clamped
+    }
+
+    func resetIdleTimers() {
+        state.withLock { st in
+            st.idleActionDelay = Self.defaultIdleActionDelay
+            st.idleSleepDelay = Self.defaultIdleSleepDelay
+        }
+        defaults.set(Self.defaultIdleActionDelay, forKey: Key.idleActionDelay)
+        defaults.set(Self.defaultIdleSleepDelay, forKey: Key.idleSleepDelay)
+    }
+
     var audioSnapshot: AudioSettingsSnapshot {
         state.withLock { AudioSettingsSnapshot(soundEnabled: $0.soundEnabled, volume: $0.volume, idlePlaySoundEnabled: $0.idlePlaySoundEnabled) }
     }
@@ -193,28 +249,37 @@ final class Preferences: OverlayPreferencesProviding {
         let initialTheme = defaults.string(forKey: Key.theme).flatMap(AppTheme.init(rawValue:)) ?? .system
         let initialElementFX = defaults.string(forKey: Key.elementFX).flatMap(ElementFXTheme.init(rawValue:)) ?? .none
         let initialTypingAvoidance: TypingAvoidanceMode
-        if let rawMode = defaults.string(forKey: Key.typingAvoidance),
-           let parsed = TypingAvoidanceMode(rawValue: rawMode) {
-            initialTypingAvoidance = parsed
+        if let rawMode = defaults.string(forKey: Key.typingAvoidance) {
+            if rawMode == TypingAvoidanceMode.off.rawValue {
+                initialTypingAvoidance = .off
+            } else {
+                // halfHide 以及旧版 stepAside / hide 统一平滑迁移为原地「半隐身」
+                initialTypingAvoidance = .halfHide
+            }
         } else if defaults.object(forKey: Key.hideTyping) != nil && !defaults.bool(forKey: Key.hideTyping) {
             initialTypingAvoidance = .off
         } else {
-            // 全新安装或旧版默认开启用户统一升级为「侧移观看」
-            initialTypingAvoidance = .stepAside
+            initialTypingAvoidance = .halfHide
         }
+        let rawActionDelay = Double(readFloat(Key.idleActionDelay, default: Float(Self.defaultIdleActionDelay)))
+        let initialActionDelay = min(Self.maxIdleActionDelay, max(Self.minIdleActionDelay, rawActionDelay)).rounded()
+        let rawSleepDelay = Double(readFloat(Key.idleSleepDelay, default: Float(Self.defaultIdleSleepDelay)))
+        let minSleep = initialActionDelay + Self.minSleepGapAfterAction
+        let initialSleepDelay = min(Self.maxIdleSleepDelay, max(minSleep, rawSleepDelay)).rounded()
         let initial = State(
             enabled: readBool(Key.enabled, default: true),
             coat: initialCoat,
             hideNativeCursor: readBool(Key.hideNativeCursor, default: true),
             typingAvoidance: initialTypingAvoidance,
-            shrinkOnMenu: readBool(Key.shrinkOnMenu, default: true),
             soundEnabled: readBool(Key.soundEnabled, default: true),
             volume: CatMath.clamp(readFloat(Key.volume, default: 0.8), 0.0, 1.0),
             idlePlaySoundEnabled: readBool(Key.idlePlaySoundEnabled, default: false),
             scale: CatMath.clamp(readFloat(Key.scale, default: 1.16), 0.5, 1.5),
             pauseInFullscreen: readBool(Key.pauseInFullscreen, default: false),
             theme: initialTheme,
-            elementFX: initialElementFX
+            elementFX: initialElementFX,
+            idleActionDelay: initialActionDelay,
+            idleSleepDelay: initialSleepDelay
         )
         self.state = OSAllocatedUnfairLock(initialState: initial)
     }

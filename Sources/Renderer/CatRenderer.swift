@@ -37,7 +37,7 @@ final class RenderSlotPool {
 }
 
 /// Metal 3-Compute-Pass GPU SDF + 紧致 AABB Quad 矢量 FX 渲染器
-/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（2 槽共享上传缓冲配 3 缓冲 `CAMetalLayer`，防止 scanout 占槽导致主线程 `nextDrawable()` 阻塞），预览持有独立 1 槽实例
+/// - 支持独立实例化：桌面默认 `CatRenderer.shared`（2 槽上传缓冲配 3 缓冲 `CAMetalLayer`，预留 1 块 Drawable 给 Display Engine 扫描显示，防止主线程 `nextDrawable()` 同步等 VSync 阻塞），预览持有独立 1 槽实例
 /// - 暂停/隐藏时将私有纹理与共享上传缓冲全部标为 `.empty` 退页；恢复时按严格顺序切回 `.nonVolatile`
 /// - `renderToCGImage` 为纯静态无状态方法，暂停启动菜单栏头像绝不拉起 `CatRenderer.shared`
 final class CatRenderer {
@@ -47,8 +47,8 @@ final class CatRenderer {
     static let maxUnifiedVerts = 24576
     static let maxEllipsoids = SkeletonSolver.maxEllipsoids
     static let maxSegments = 260
-    static let gpuCongestionThresholdSec: CFTimeInterval = 0.016
-    static let gpuCongestionBackoffSec: CFTimeInterval = 0.12
+    static let gpuCongestionThresholdSec: CFTimeInterval = 0.032
+    static let gpuCongestionBackoffSec: CFTimeInterval = 0.045
 
     static func resolveCongestionBackoff(
         elapsedSec: CFTimeInterval,

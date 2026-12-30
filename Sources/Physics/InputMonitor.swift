@@ -17,7 +17,6 @@ struct MouseSample {
     var volumeIncreased = true
     var remoteInputActive = false
     var systemBusy = false
-    var menuOpen = false
 }
 
 /// 零权限全局输入监控
@@ -32,28 +31,8 @@ final class InputMonitor {
 
     var onUrgentInput: ((UrgentInputKind) -> Void)?
     var onFullscreenChange: ((Bool) -> Void)?
-    var onMenuOpenChange: ((Bool) -> Void)?
     var onAppActivated: (() -> Void)?
-
-    static let menuProbeDelaysMs: [Int] = [15, 55, 130]
-
-    static func shouldTriggerMenuBurst(
-        eventType: NSEvent.EventType,
-        controlPressed: Bool,
-        menuCurrentlyOpen: Bool,
-        nearMenubarTop: Bool
-    ) -> Bool {
-        switch eventType {
-        case .rightMouseDown, .rightMouseUp:
-            return true
-        case .leftMouseDown:
-            return controlPressed || menuCurrentlyOpen || nearMenubarTop
-        case .leftMouseUp:
-            return menuCurrentlyOpen
-        default:
-            return false
-        }
-    }
+    var shouldSuppressLeftClick: (() -> Bool)?
 
     struct EventDeduplicator {
         var lastEventNumber: Int = Int.min
@@ -71,14 +50,13 @@ final class InputMonitor {
         hasGlobalMonitor ? eventClicks : counterDelta
     }
 
-    static func shouldQueryWindowList(idleSeconds: Double, checkFullscreen: Bool, menuCurrentlyOpen: Bool, idleTick: Int) -> Bool {
-        if menuCurrentlyOpen { return true }
+    static func shouldQueryWindowList(idleSeconds: Double, checkFullscreen: Bool, idleTick: Int) -> Bool {
         guard checkFullscreen else { return false }
         return idleSeconds > 2.5 ? (idleTick % 3 == 0) : true
     }
 
-    static func shouldSuspendPollTimer(idleSeconds: Double, checkFullscreen: Bool, menuOpen: Bool, volumeWatching: Bool) -> Bool {
-        !checkFullscreen && !menuOpen && volumeWatching
+    static func shouldSuspendPollTimer(idleSeconds: Double, checkFullscreen: Bool, volumeWatching: Bool) -> Bool {
+        !checkFullscreen && volumeWatching
     }
 
     static func shouldIgnoreLocalEvent(windowLevelRaw: Int?) -> Bool {
@@ -105,12 +83,9 @@ final class InputMonitor {
         var lastVolume: Float?
         var pendingVolume: Float?
         var pendingVolumeUp = true
-        var menuOpen = false
-        var menuCheckEnabled = true
         var fullscreenActive = false
         var fullscreenCheckEnabled = false
         var screenFramesCG: [CGRect] = []
-        var screenFramesCocoa: [CGRect] = []
         var lastActivityUptime: CFTimeInterval = 0
         var pollTimer: DispatchSourceTimer?
         var pollTimerSuspended = false
@@ -121,9 +96,6 @@ final class InputMonitor {
     private let volumeWatcher = SystemVolumeWatcher()
     private var remoteDetector = RemoteInputDetector()
     private var workspaceDebounceWork: DispatchWorkItem?
-    private var menuProbeWorks: [DispatchWorkItem] = []
-    private var menuClosePollWork: DispatchWorkItem?
-    private var menuProbeSerial: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
 
     private var coreMonitors: [Any] = []
@@ -166,153 +138,6 @@ final class InputMonitor {
         let cgFrames = WindowStateProbe.toCGScreenFrames(frames)
         shared.withLock {
             $0.screenFramesCG = cgFrames
-            $0.screenFramesCocoa = frames
-        }
-    }
-
-    func setMenuCheckEnabled(_ enabled: Bool) {
-        let changedToDisabled = shared.withLock { st -> Bool in
-            st.menuCheckEnabled = enabled
-            if !enabled {
-                st.menuOpen = false
-                return true
-            }
-            return false
-        }
-        if changedToDisabled {
-            pollQueue.async { [weak self] in
-                self?.cancelMenuProbeStateOnQueue()
-            }
-        }
-    }
-
-    private func cancelMenuProbeWorksOnQueue() {
-        menuProbeSerial &+= 1
-        for w in menuProbeWorks { w.cancel() }
-        menuProbeWorks.removeAll(keepingCapacity: true)
-    }
-
-    private func cancelMenuProbeStateOnQueue() {
-        cancelMenuProbeWorksOnQueue()
-        menuClosePollWork?.cancel()
-        menuClosePollWork = nil
-    }
-
-    private func scheduleMenuProbeBurst() {
-        let (enabled, gen) = shared.withLock { ($0.menuCheckEnabled, $0.pollGeneration) }
-        guard enabled, started, !monitorsSuspended else { return }
-        pollQueue.async { [weak self] in
-            self?.startMenuProbeBurstOnQueue(expectedGen: gen)
-        }
-    }
-
-    private func startMenuProbeBurstOnQueue(expectedGen gen: UInt64) {
-        let startState = shared.withLock { st -> Bool? in
-            guard st.pollGeneration == gen, st.menuCheckEnabled else { return nil }
-            return st.menuOpen
-        }
-        guard let startMenuOpen = startState else { return }
-
-        cancelMenuProbeWorksOnQueue()
-        let serial = menuProbeSerial
-        for (idx, delayMs) in Self.menuProbeDelaysMs.enumerated() {
-            let isLast = (idx == Self.menuProbeDelaysMs.count - 1)
-            let work = DispatchWorkItem { [weak self] in
-                autoreleasepool {
-                    guard let self, self.menuProbeSerial == serial else { return }
-                    defer {
-                        if isLast && self.menuProbeSerial == serial {
-                            self.menuProbeWorks.removeAll(keepingCapacity: true)
-                        }
-                    }
-                    let stillValid = self.shared.withLock { $0.pollGeneration == gen && $0.menuCheckEnabled }
-                    guard stillValid else { return }
-                    let res = WindowStateProbe.probe(myPID: self.myPID, screenFramesCG: [], checkFullscreen: false)
-                    guard res.menuOpen != startMenuOpen else { return }
-                    let changed: Bool? = self.shared.withLock { st in
-                        guard st.pollGeneration == gen, st.menuCheckEnabled else { return nil }
-                        guard st.menuOpen != res.menuOpen else { return nil }
-                        st.menuOpen = res.menuOpen
-                        return res.menuOpen
-                    }
-                    guard let nextOpen = changed else { return }
-                    self.cancelMenuProbeWorksOnQueue()
-                    if nextOpen {
-                        self.scheduleMenuCloseWatchOnQueue(expectedGen: gen)
-                    } else {
-                        self.menuClosePollWork?.cancel()
-                        self.menuClosePollWork = nil
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        let valid = self.shared.withLock { $0.pollGeneration == gen && $0.menuCheckEnabled }
-                        guard valid else { return }
-                        self.onMenuOpenChange?(nextOpen)
-                    }
-                }
-            }
-            menuProbeWorks.append(work)
-            pollQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
-        }
-    }
-
-    /// 仅在 menuOpen == true 期间每 150ms 轻量探测一次，兜底 Esc / 快捷键 / 切应用关闭菜单
-    private func scheduleMenuCloseWatchOnQueue(expectedGen gen: UInt64) {
-        menuClosePollWork?.cancel()
-        menuClosePollWork = nil
-        let work = DispatchWorkItem { [weak self] in
-            autoreleasepool {
-                guard let self else { return }
-                self.menuClosePollWork = nil
-                let shouldCheck = self.shared.withLock { $0.pollGeneration == gen && $0.menuCheckEnabled && $0.menuOpen }
-                guard shouldCheck else { return }
-                let res = WindowStateProbe.probe(myPID: self.myPID, screenFramesCG: [], checkFullscreen: false)
-                if res.menuOpen {
-                    self.scheduleMenuCloseWatchOnQueue(expectedGen: gen)
-                } else {
-                    let changed = self.shared.withLock { st -> Bool in
-                        guard st.pollGeneration == gen, st.menuOpen else { return false }
-                        st.menuOpen = false
-                        return true
-                    }
-                    guard changed else { return }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        let valid = self.shared.withLock { $0.pollGeneration == gen }
-                        guard valid else { return }
-                        self.onMenuOpenChange?(false)
-                    }
-                }
-            }
-        }
-        menuClosePollWork = work
-        pollQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
-    }
-
-    private func maybeScheduleMenuBurst(for ev: NSEvent) {
-        let evType = ev.type
-        guard evType == .leftMouseDown || evType == .leftMouseUp || evType == .rightMouseDown || evType == .rightMouseUp else {
-            return
-        }
-        let control = ev.modifierFlags.contains(.control)
-        let info = shared.withLock { st -> (enabled: Bool, menuOpen: Bool, cocoaFrames: [CGRect]) in
-            let needFrames = (evType == .leftMouseDown && !st.menuOpen && !control && st.menuCheckEnabled)
-            return (st.menuCheckEnabled, st.menuOpen, needFrames ? st.screenFramesCocoa : [])
-        }
-        guard info.enabled else { return }
-        if evType == .leftMouseUp && !info.menuOpen { return }
-        var nearTop = false
-        if !info.cocoaFrames.isEmpty {
-            let pt = NSEvent.mouseLocation
-            nearTop = info.cocoaFrames.contains { $0.contains(pt) && ($0.maxY - pt.y) <= 44.0 }
-        }
-        if Self.shouldTriggerMenuBurst(
-            eventType: evType,
-            controlPressed: control,
-            menuCurrentlyOpen: info.menuOpen,
-            nearMenubarTop: nearTop
-        ) {
-            scheduleMenuProbeBurst()
         }
     }
 
@@ -355,7 +180,6 @@ final class InputMonitor {
             st.pollGeneration &+= 1
             st.lastVolume = nil
             st.pendingVolume = nil
-            st.menuOpen = false
             st.fullscreenActive = false
             st.lastActivityUptime = nowUptime
             return st.pollGeneration
@@ -469,7 +293,7 @@ final class InputMonitor {
             coreMonitors.append(l)
         }
 
-        let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown]
+        let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         let onClick: (NSEvent) -> Void = { [weak self] ev in
             guard let self, !self.monitorsSuspended else { return }
             self.remoteDetector.inspect(ev)
@@ -479,7 +303,9 @@ final class InputMonitor {
                     if self.traceClicks { print(String(format: "[click-ev] btn=0 num=%ld DUP ignored", ev.eventNumber)) }
                     return
                 }
-                self.eventClickL += 1
+                if self.shouldSuppressLeftClick?() != true {
+                    self.eventClickL += 1
+                }
                 self.notifyUrgent(.click)
             case .rightMouseDown:
                 guard self.dedupR.accept(eventNumber: ev.eventNumber) else { return }
@@ -489,12 +315,9 @@ final class InputMonitor {
                 guard self.dedupO.accept(eventNumber: ev.eventNumber) else { return }
                 self.eventClickO += 1
                 self.notifyUrgent(.click)
-            case .leftMouseUp, .rightMouseUp:
-                break
             default:
                 break
             }
-            self.maybeScheduleMenuBurst(for: ev)
         }
         if let gm = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: onClick) {
             hasGlobalClickMonitor = true
@@ -503,7 +326,6 @@ final class InputMonitor {
         if let lm = NSEvent.addLocalMonitorForEvents(matching: clickMask, handler: { [weak self] ev in
             if Self.shouldIgnoreLocalEvent(windowLevelRaw: ev.window?.level.rawValue) {
                 self?.remoteDetector.inspect(ev)
-                self?.maybeScheduleMenuBurst(for: ev)
                 return ev
             }
             onClick(ev)
@@ -579,10 +401,6 @@ final class InputMonitor {
             remoteDetector.reset()
             shared.withLock {
                 $0.pendingVolume = nil
-                $0.menuOpen = false
-            }
-            pollQueue.async { [weak self] in
-                self?.cancelMenuProbeStateOnQueue()
             }
             eventClickL = 0; eventClickR = 0; eventClickO = 0
             pendingScroll = 0
@@ -592,7 +410,7 @@ final class InputMonitor {
             shared.withLock { st in
                 st.pendingVolume = nil
                 st.lastActivityUptime = ProcessInfo.processInfo.systemUptime
-                if st.fullscreenCheckEnabled || st.menuOpen || !volWatching {
+                if st.fullscreenCheckEnabled || !volWatching {
                     resumePollTimerIfNeededLocked(&st)
                 }
             }
@@ -603,7 +421,7 @@ final class InputMonitor {
 
     private func scheduleWorkspacePoll(expectedGen gen: UInt64) {
         let volWatching = volumeWatcher.isWatching
-        let needPoll = shared.withLock { $0.fullscreenCheckEnabled || $0.menuOpen || !volWatching }
+        let needPoll = shared.withLock { $0.fullscreenCheckEnabled || !volWatching }
         guard needPoll else { return }
         workspaceDebounceWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -623,7 +441,7 @@ final class InputMonitor {
             let volWatching = volumeWatcher.isWatching
             shared.withLock { st in
                 st.lastActivityUptime = now
-                if st.fullscreenCheckEnabled || st.menuOpen || !volWatching {
+                if st.fullscreenCheckEnabled || !volWatching {
                     resumePollTimerIfNeededLocked(&st)
                 }
             }
@@ -658,16 +476,12 @@ final class InputMonitor {
         let oldTimer = shared.withLock { st -> DispatchSourceTimer? in
             st.pollGeneration &+= 1
             st.fullscreenActive = false
-            st.menuOpen = false
             let t = st.pollTimer
             let wasSuspended = st.pollTimerSuspended
             st.pollTimer = nil
             st.pollTimerSuspended = false
             if wasSuspended { t?.resume() }
             return t
-        }
-        pollQueue.async { [weak self] in
-            self?.cancelMenuProbeStateOnQueue()
         }
         volumeWatcher.stop()
         oldTimer?.cancel()
@@ -687,9 +501,9 @@ final class InputMonitor {
 
     private func backgroundSlowPoll(expectedGen gen: UInt64) {
         autoreleasepool {
-            let params = shared.withLock { st -> (framesCG: [CGRect], checkFS: Bool, checkMenu: Bool, wasMenu: Bool, lastAct: CFTimeInterval)? in
+            let params = shared.withLock { st -> (framesCG: [CGRect], checkFS: Bool, lastAct: CFTimeInterval)? in
                 guard st.pollGeneration == gen else { return nil }
-                return (st.screenFramesCG, st.fullscreenCheckEnabled, st.menuCheckEnabled, st.menuOpen, st.lastActivityUptime)
+                return (st.screenFramesCG, st.fullscreenCheckEnabled, st.lastActivityUptime)
             }
             guard let params else { return }
 
@@ -697,23 +511,21 @@ final class InputMonitor {
             let idleSec = ProcessInfo.processInfo.systemUptime - params.lastAct
             let curTick = idlePollTick
             idlePollTick &+= 1
-            let shouldQuery = (params.checkFS || params.checkMenu) && Self.shouldQueryWindowList(
+            let shouldQuery = params.checkFS && Self.shouldQueryWindowList(
                 idleSeconds: idleSec,
                 checkFullscreen: params.checkFS,
-                menuCurrentlyOpen: params.wasMenu,
                 idleTick: curTick
             )
 
             let result: WindowProbeResult? = shouldQuery
-                ? WindowStateProbe.probe(myPID: myPID, screenFramesCG: params.framesCG, checkFullscreen: params.checkFS)
+                ? WindowStateProbe.probe(myPID: myPID, screenFramesCG: params.framesCG, checkFullscreen: true)
                 : nil
             // 提前在 shared 锁外读取 volumeWatcher.isWatching，消除跨对象嵌套锁
             let volWatchingNow = volumeWatcher.isWatching
 
-            let changes: (fs: Bool?, menu: Bool?) = shared.withLock { st in
-                guard st.pollGeneration == gen else { return (nil, nil) }
-                var fsChange: Bool? = nil
-                var menuChange: Bool? = nil
+            let fsChange: Bool? = shared.withLock { st in
+                guard st.pollGeneration == gen else { return nil }
+                var changed: Bool? = nil
                 if let v = vol {
                     if let old = st.lastVolume, abs(old - v) > 0.004 {
                         st.pendingVolume = v
@@ -722,50 +534,25 @@ final class InputMonitor {
                     st.lastVolume = v
                 }
                 if let res = result {
-                    if st.menuCheckEnabled {
-                        if res.menuOpen != st.menuOpen {
-                            st.menuOpen = res.menuOpen
-                            menuChange = res.menuOpen
-                        }
-                    } else if st.menuOpen {
-                        st.menuOpen = false
-                        menuChange = false
-                    }
                     // 二次加锁复检当前 fullscreenCheckEnabled，防开关关闭后写脏状态
                     if st.fullscreenCheckEnabled && res.fullscreenActive != st.fullscreenActive {
                         st.fullscreenActive = res.fullscreenActive
-                        fsChange = res.fullscreenActive
+                        changed = res.fullscreenActive
                     }
                 }
                 let latestIdle = ProcessInfo.processInfo.systemUptime - st.lastActivityUptime
                 if Self.shouldSuspendPollTimer(
                     idleSeconds: latestIdle,
                     checkFullscreen: st.fullscreenCheckEnabled,
-                    menuOpen: st.menuOpen,
                     volumeWatching: volWatchingNow
                 ), !st.pollTimerSuspended, let t = st.pollTimer {
                     t.suspend()
                     st.pollTimerSuspended = true
                 }
-                return (fsChange, menuChange)
+                return changed
             }
 
-            if let menuOpenNow = changes.menu {
-                if menuOpenNow {
-                    scheduleMenuCloseWatchOnQueue(expectedGen: gen)
-                } else {
-                    menuClosePollWork?.cancel()
-                    menuClosePollWork = nil
-                }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    let valid = self.shared.withLock { $0.pollGeneration == gen && (!menuOpenNow || $0.menuCheckEnabled) }
-                    guard valid else { return }
-                    self.onMenuOpenChange?(menuOpenNow)
-                }
-            }
-
-            if let flag = changes.fs {
+            if let flag = fsChange {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     let valid = self.shared.withLock { $0.pollGeneration == gen }
@@ -864,16 +651,15 @@ final class InputMonitor {
                 syncMoveWakeMonitors()
             }
         }
-        let snap = shared.withLock { st -> (Float?, Bool, Bool) in
+        let snap = shared.withLock { st -> (Float?, Bool) in
             let v = st.pendingVolume
             let vUp = st.pendingVolumeUp
             st.pendingVolume = nil
-            return (v, vUp, st.menuOpen)
+            return (v, vUp)
         }
         s.volumeChanged = snap.0
         s.volumeIncreased = snap.1
         s.remoteInputActive = remoteDetector.active
-        s.menuOpen = snap.2
         s.systemBusy = now < busyUntil
         return s
     }

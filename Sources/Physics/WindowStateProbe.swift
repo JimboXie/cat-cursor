@@ -2,9 +2,8 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// 零桥接 WindowServer 探针：检测系统菜单展开与前台全屏应用（校验 CG 屏幕 origin 归属 + layer=24 菜单栏区分普通最大化）
+/// 零桥接 WindowServer 探针：检测前台全屏应用（多语言白名单与刘海屏兼容）
 struct WindowProbeResult {
-    var menuOpen: Bool
     var fullscreenActive: Bool
 }
 
@@ -40,14 +39,13 @@ enum WindowStateProbe {
         var rect: CGRect?
     }
 
-    private static func readRawWindow(_ dict: CFDictionary, readFullscreenFields: Bool) -> RawWindowInfo {
+    private static func readRawWindow(_ dict: CFDictionary) -> RawWindowInfo {
         var layerNum: Int32 = -1
         if let lPtr = CFDictionaryGetValue(dict, keyLayer) {
             let num = Unmanaged<CFNumber>.fromOpaque(lPtr).takeUnretainedValue()
             CFNumberGetValue(num, .sInt32Type, &layerNum)
         }
         var info = RawWindowInfo(layer: layerNum)
-        guard readFullscreenFields else { return info }
 
         if layerNum == 24 {
             if let aPtr = CFDictionaryGetValue(dict, keyAlpha) {
@@ -132,78 +130,71 @@ enum WindowStateProbe {
         hasVisibleMenubar: [Bool],
         checkFullscreen: Bool,
         bundleIDResolver: (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
-    ) -> (isMenu: Bool, isFullscreen: Bool) {
-        let info = readRawWindow(dict, readFullscreenFields: checkFullscreen && !screenFramesCG.isEmpty)
-        if info.layer == 101 {
-            return (true, false)
-        }
-        guard checkFullscreen && info.layer == 0 && !screenFramesCG.isEmpty else {
-            return (false, false)
-        }
+    ) -> Bool {
+        guard checkFullscreen && !screenFramesCG.isEmpty else { return false }
+        let info = readRawWindow(dict)
+        guard info.layer == 0 else { return false }
         if info.pid == myPID || info.alpha <= 0.9 {
-            return (false, false)
+            return false
         }
         guard let rect = info.rect,
               isFullscreenRect(rect, matching: screenFramesCG, hasVisibleMenubar: hasVisibleMenubar) else {
-            return (false, false)
+            return false
         }
         if isIgnoredFullscreenOwner(ownerName: info.ownerName, pid: info.pid, bundleIDResolver: bundleIDResolver) {
-            return (false, false)
+            return false
         }
-        return (false, true)
+        return true
     }
 
-    static func probe(myPID: pid_t, screenFramesCG: [CGRect], checkFullscreen: Bool) -> WindowProbeResult {
-        var isMenu = false
-        var isFullscreen = false
-        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) else {
-            return WindowProbeResult(menuOpen: false, fullscreenActive: false)
+    static func probe(
+        myPID: pid_t,
+        screenFramesCG: [CGRect],
+        checkFullscreen: Bool
+    ) -> WindowProbeResult {
+        guard checkFullscreen && !screenFramesCG.isEmpty else {
+            return WindowProbeResult(fullscreenActive: false)
         }
-        let count = CFArrayGetCount(rawList)
-        let shouldScanFullscreen = checkFullscreen && !screenFramesCG.isEmpty
+        return autoreleasepool {
+            var isFullscreen = false
+            guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) else {
+                return WindowProbeResult(fullscreenActive: false)
+            }
+            let count = CFArrayGetCount(rawList)
 
-        var hasVisibleMenubar = [Bool](repeating: false, count: screenFramesCG.count)
-        var candidates: [(rect: CGRect, pid: pid_t, ownerName: String?)] = []
-        var minScrW: CGFloat = .greatestFiniteMagnitude
-        var minScrH: CGFloat = .greatestFiniteMagnitude
-        if shouldScanFullscreen {
+            var hasVisibleMenubar = [Bool](repeating: false, count: screenFramesCG.count)
+            var candidates: [(rect: CGRect, pid: pid_t, ownerName: String?)] = []
+            var minScrW: CGFloat = .greatestFiniteMagnitude
+            var minScrH: CGFloat = .greatestFiniteMagnitude
             candidates.reserveCapacity(8)
             for scr in screenFramesCG {
                 if scr.width < minScrW { minScrW = scr.width }
                 if scr.height < minScrH { minScrH = scr.height }
             }
             minScrH = max(0, minScrH - notchHeightTolerance)
-        }
 
-        for idx in 0..<count {
-            guard let ptr = CFArrayGetValueAtIndex(rawList, idx) else { continue }
-            let dict = Unmanaged<CFDictionary>.fromOpaque(ptr).takeUnretainedValue()
-            let info = readRawWindow(dict, readFullscreenFields: shouldScanFullscreen)
-            if info.layer == 101 {
-                isMenu = true
-                if !shouldScanFullscreen { break }
-                continue
-            }
-            guard shouldScanFullscreen else { continue }
+            for idx in 0..<count {
+                guard let ptr = CFArrayGetValueAtIndex(rawList, idx) else { continue }
+                let dict = Unmanaged<CFDictionary>.fromOpaque(ptr).takeUnretainedValue()
+                let info = readRawWindow(dict)
 
-            if info.layer == 24 {
-                if let rect = info.rect, rect.height >= 18.0 && rect.height <= 50.0 {
-                    for (si, scr) in screenFramesCG.enumerated() {
-                        if abs(rect.minX - scr.minX) <= 2.0 && abs(rect.width - scr.width) <= 2.0 && abs(rect.minY - scr.minY) <= 2.0 {
-                            hasVisibleMenubar[si] = true
+                if info.layer == 24 {
+                    if let rect = info.rect, rect.height >= 18.0 && rect.height <= 50.0 {
+                        for (si, scr) in screenFramesCG.enumerated() {
+                            if abs(rect.minX - scr.minX) <= 2.0 && abs(rect.width - scr.width) <= 2.0 && abs(rect.minY - scr.minY) <= 2.0 {
+                                hasVisibleMenubar[si] = true
+                            }
                         }
                     }
+                    continue
                 }
-                continue
+
+                guard info.layer == 0, info.pid != myPID, info.alpha > 0.9, let rect = info.rect else { continue }
+                guard rect.width >= minScrW - 2.0 && rect.height >= minScrH - 2.0 else { continue }
+                if let owner = info.ownerName, ignoredFullscreenOwners.contains(owner) { continue }
+                candidates.append((rect: rect, pid: info.pid, ownerName: info.ownerName))
             }
 
-            guard info.layer == 0, info.pid != myPID, info.alpha > 0.9, let rect = info.rect else { continue }
-            guard rect.width >= minScrW - 2.0 && rect.height >= minScrH - 2.0 else { continue }
-            if let owner = info.ownerName, ignoredFullscreenOwners.contains(owner) { continue }
-            candidates.append((rect: rect, pid: info.pid, ownerName: info.ownerName))
-        }
-
-        if shouldScanFullscreen {
             for cand in candidates {
                 guard isFullscreenRect(cand.rect, matching: screenFramesCG, hasVisibleMenubar: hasVisibleMenubar) else {
                     continue
@@ -213,7 +204,7 @@ enum WindowStateProbe {
                     break
                 }
             }
+            return WindowProbeResult(fullscreenActive: isFullscreen)
         }
-        return WindowProbeResult(menuOpen: isMenu, fullscreenActive: isFullscreen)
     }
 }

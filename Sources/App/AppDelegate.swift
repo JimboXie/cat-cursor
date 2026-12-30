@@ -35,7 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         installSignalHandlers()
-        soundEngine.applyConfig(enabled: preferences.soundEnabled, volume: preferences.volume)
+        soundEngine.applyConfig(
+            enabled: preferences.soundEnabled,
+            volume: preferences.volume,
+            idlePlaySoundEnabled: preferences.idlePlaySoundEnabled
+        )
         NSApp.appearance = preferences.theme.nsAppearance
         setupStatusItem()
         registerHotKey()
@@ -201,9 +205,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         sc.onHideTypingChanged = { [weak self] in
             self?.coordinatorStorage?.refreshHideTyping()
-        }
-        sc.onShrinkOnMenuChanged = { [weak self] in
-            self?.coordinatorStorage?.refreshShrinkOnMenu()
         }
         sc.onPauseFullscreenChanged = { [weak self] in
             self?.coordinatorStorage?.refreshFullscreenPause()

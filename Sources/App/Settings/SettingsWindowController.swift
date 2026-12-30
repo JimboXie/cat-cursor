@@ -12,7 +12,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onScaleChanged: (() -> Void)?
     var onCursorHideChanged: (() -> Void)?
     var onHideTypingChanged: (() -> Void)?
-    var onShrinkOnMenuChanged: (() -> Void)?
     var onPauseFullscreenChanged: (() -> Void)?
     var onSoundEnabledChanged: ((Bool) -> Void)?
     var onThemeChanged: ((AppTheme) -> Void)?
@@ -31,6 +30,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var enabledSwitch: NSSwitch?
     var loginItemSwitch: NSSwitch?
     var loginItemSubtitle: NSTextField?
+    var idleActionSlider: ScrollableSlider?
+    var idleActionValueLabel: NSTextField?
+    var idleSleepSlider: ScrollableSlider?
+    var idleSleepValueLabel: NSTextField?
+    var idleSleepSubtitle: NSTextField?
+    var idleSleepMinTickLabel: NSTextField?
+    var idleSleepMidTickLabel: NSTextField?
     var themeControl: ThemeSegmentedControl?
     var typingAvoidanceControl: TypingAvoidanceSegmentedControl?
     var hideCursorSwitch: NSSwitch?
@@ -66,10 +72,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // 滑块防抖持久化任务
     private var scalePersistWork: DispatchWorkItem?
     private var volumePersistWork: DispatchWorkItem?
+    private var idleTimerPersistWork: DispatchWorkItem?
     private var pendingScaleValue: Float?
     private var pendingVolumeValue: Float?
+    private var pendingIdleActionValue: Double?
+    private var pendingIdleSleepValue: Double?
     var lastAppliedScalePct: Int = -1
     var lastAppliedVolumePct: Int = -1
+    var lastAppliedIdleActionSec: Int = -1
+    var lastAppliedIdleSleepSec: Int = -1
     // 递增试听会话令牌，防止旧试听延迟回调误复位新按钮状态
     private var previewSessionToken: UInt64 = 0
 
@@ -83,6 +94,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var previewSessionTokenForTest: UInt64 { previewSessionToken }
     var windowObserverCountForTest: Int { windowObservers.count }
     var actionPillCountForTest: Int { actionPillButtons.count }
+    var previewBadgeTextForTest: String? { previewBadgeLabel?.stringValue }
     func actionPillTitleForTest(_ clip: ClipId) -> String? { actionPillButtons[clip]?.attributedTitle.string }
 
     func beginPreviewSessionForTest(_ kind: SoundPreviewKind) -> UInt64 {
@@ -149,6 +161,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             preferences.setVolume(v, persist: true)
             pendingVolumeValue = nil
         }
+        idleTimerPersistWork?.cancel()
+        idleTimerPersistWork = nil
+        if let a = pendingIdleActionValue {
+            preferences.setIdleActionDelay(a, persist: true)
+            pendingIdleActionValue = nil
+        }
+        if let s = pendingIdleSleepValue {
+            preferences.setIdleSleepDelay(s, persist: true)
+            pendingIdleSleepValue = nil
+        }
     }
 
     private func registerWindowObservers(for win: NSWindow) {
@@ -170,6 +192,41 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         windowObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refreshLoginItemStatus()
         })
+    }
+
+    func refreshIdleTimerUI() {
+        let actionSec = Int(preferences.idleActionDelay.rounded())
+        let sleepSec = Int(preferences.idleSleepDelay.rounded())
+        let minSleepSec = actionSec + Int(Preferences.minSleepGapAfterAction)
+        lastAppliedIdleActionSec = actionSec
+        lastAppliedIdleSleepSec = sleepSec
+        idleActionSlider?.doubleValue = Double(actionSec)
+        idleActionValueLabel?.stringValue = "\(actionSec)s"
+        idleSleepSlider?.minValue = Double(minSleepSec)
+        idleSleepSlider?.maxValue = Preferences.maxIdleSleepDelay
+        idleSleepSlider?.doubleValue = Double(sleepSec)
+        idleSleepValueLabel?.stringValue = "\(sleepSec)s"
+        idleSleepSubtitle?.stringValue = "最低 \(minSleepSec)s（不小于互动时长 + 10s），到点柔和收起玩具并入睡"
+        idleSleepMinTickLabel?.stringValue = "\(minSleepSec)s"
+        let midSec = (minSleepSec + Int(Preferences.maxIdleSleepDelay)) / 2
+        idleSleepMidTickLabel?.stringValue = "\(midSec)s"
+    }
+
+    private func scheduleIdleTimerPersist() {
+        idleTimerPersistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if let a = self.pendingIdleActionValue {
+                self.preferences.setIdleActionDelay(a, persist: true)
+                self.pendingIdleActionValue = nil
+            }
+            if let s = self.pendingIdleSleepValue {
+                self.preferences.setIdleSleepDelay(s, persist: true)
+                self.pendingIdleSleepValue = nil
+            }
+        }
+        idleTimerPersistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     func refreshLoginItemStatus() {
@@ -416,7 +473,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func refreshSpeciesLabels() {
         let animal = preferences.coat.speciesId
         refreshActionPillSelection(active: selectedPreviewClip)
-        previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: selectedPreviewClip, animal: animal)) · \(selectedPreviewClip.englishName(for: animal))"
+        if selectedPreviewClip == .play {
+            let badge = previewView?.sequencer.badgeTitle ?? "自主玩耍 · \(PlayToyKind.pounce.chineseName(for: animal))"
+            previewBadgeLabel?.stringValue = badge
+        } else {
+            previewBadgeLabel?.stringValue = "\(PreviewActionSequencer.chineseName(for: selectedPreviewClip, animal: animal)) · \(selectedPreviewClip.englishName(for: animal))"
+        }
         previewTriggerLabel?.stringValue = PreviewActionSequencer.triggerDescription(for: selectedPreviewClip, animal: animal)
         soundHeaderLabel?.stringValue = "触发场景与试听（当前：\(preferences.coat.chineseName)原声）"
         let labels = SoundEngine.speciesLabels(for: animal)
@@ -543,21 +605,40 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onCursorHideChanged?()
     }
 
-    @objc func onHideTypingSwitch(_ sender: NSSwitch) {
-        preferences.hideTyping = (sender.state == .on)
-        typingAvoidanceControl?.setSelectedMode(preferences.typingAvoidance)
-        onHideTypingChanged?()
-    }
-
     func applyTypingAvoidance(_ mode: TypingAvoidanceMode) {
         preferences.typingAvoidance = mode
         typingAvoidanceControl?.setSelectedMode(mode)
         onHideTypingChanged?()
     }
 
-    @objc func onShrinkOnMenuSwitch(_ sender: NSSwitch) {
-        preferences.shrinkOnMenu = (sender.state == .on)
-        onShrinkOnMenuChanged?()
+    @objc func onIdleActionSlider(_ sender: NSSlider) {
+        let sec = Int(sender.doubleValue.rounded())
+        guard sec != lastAppliedIdleActionSec else { return }
+        let updated = preferences.setIdleActionDelay(Double(sec), persist: false)
+        pendingIdleActionValue = updated.actionDelay
+        if updated.sleepBumped {
+            pendingIdleSleepValue = updated.sleepDelay
+        }
+        refreshIdleTimerUI()
+        scheduleIdleTimerPersist()
+    }
+
+    @objc func onIdleSleepSlider(_ sender: NSSlider) {
+        let sec = Int(sender.doubleValue.rounded())
+        guard sec != lastAppliedIdleSleepSec else { return }
+        let clamped = preferences.setIdleSleepDelay(Double(sec), persist: false)
+        pendingIdleSleepValue = clamped
+        refreshIdleTimerUI()
+        scheduleIdleTimerPersist()
+    }
+
+    @objc func onResetIdleTimers() {
+        idleTimerPersistWork?.cancel()
+        idleTimerPersistWork = nil
+        pendingIdleActionValue = nil
+        pendingIdleSleepValue = nil
+        preferences.resetIdleTimers()
+        refreshIdleTimerUI()
     }
 
     @objc func onPauseFullscreenSwitch(_ sender: NSSwitch) {
@@ -569,9 +650,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         preferences.coat = coat
         for (c, card) in coatCards { card.setSelected(c == coat) }
         previewView?.coat = coat
-        if previewView == nil && selectedPreviewClip == .play {
-            previewBadgeLabel?.stringValue = "自主玩耍 · \(PlayToyKind.pounce.chineseName(for: coat.speciesId))"
-        }
         refreshSpeciesLabels()
         if currentTab == 3, let iv = aboutIconView {
             iv.image = CatAvatarRenderer.loadBundledOrRender(

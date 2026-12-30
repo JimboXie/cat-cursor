@@ -3,8 +3,8 @@ import Foundation
 
 /// 固定 64 槽零堆分配元素特效粒子模拟器（局部 2D 逻辑坐标，Y 向下）
 /// - 宠物世界位移反向推入存活粒子形成紧凑尾流（<= 108 逻辑单位）
-/// - 严格遵循省电红线：仅 `.idle` / `.play`（且非打字避让态）允许偶发微逸散，
-///   `.sit` / `.lieDown` / `.sleep` / `.stepAside` / `.hide` 绝不发射新粒子，`.hide` 或 `.none` 立即清槽
+/// - 严格遵循省电红线：仅 `.idle` / `.play`（且非打字半隐身态）允许偶发微逸散，
+///   `.sit` / `.lieDown` / `.sleep` / 打字半隐身态绝不发射新粒子，`.none` 立即清槽
 final class ElementFXSim {
     static let maxParticles = 64
 
@@ -68,10 +68,9 @@ final class ElementFXSim {
         speed: Float,
         deltaScreenPt: CGPoint,
         effScale: Float,
-        typingHidden: Bool,
-        typingSteppedAside: Bool
+        typingDimmed: Bool
     ) {
-        guard theme != .none && !typingHidden else {
+        guard theme != .none else {
             if !particles.isEmpty || trailAccum != 0 || idleAccum != 0 {
                 clear()
             }
@@ -121,10 +120,10 @@ final class ElementFXSim {
             particles.removeSubrange(writeIdx..<particles.count)
         }
 
-        // 2. 运动尾流发射（打字避让稳态不发尾流）
+        // 2. 运动尾流发射（打字半隐身稳态不发尾流）
         let isFastMove = (state == .run)
         let isMidMove = (state == .walk || state == .drag || state == .roll) && speed > 28.0
-        if (isFastMove || isMidMove) && !typingSteppedAside {
+        if (isFastMove || isMidMove) && !typingDimmed {
             let rate: Float = isFastMove ? 36.0 : 16.0
             trailAccum += dt * rate
             while trailAccum >= 1.0 {
@@ -135,8 +134,8 @@ final class ElementFXSim {
             trailAccum = 0
         }
 
-        // 3. 静止微逸散白名单：严格仅 .idle / .play 且非打字避让态允许触发
-        let allowAmbient = (state == .idle || state == .play) && !typingSteppedAside
+        // 3. 静止微逸散白名单：严格仅 .idle / .play 且非打字半隐身态允许触发
+        let allowAmbient = (state == .idle || state == .play) && !typingDimmed
         if allowAmbient {
             idleAccum += dt
             if idleAccum >= nextIdleGap {

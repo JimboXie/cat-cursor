@@ -191,7 +191,7 @@ enum DiagnosticsRunner {
             let sim = ElementFXSim()
             sim.emitThemePreviewBurst(theme: item.0)
             for _ in 0..<12 {
-                sim.step(dt: 0.016, theme: item.0, state: .run, speed: 260, deltaScreenPt: CGPoint(x: 4.0, y: 0), effScale: 1.25, typingHidden: false, typingSteppedAside: false)
+                sim.step(dt: 0.016, theme: item.0, state: .run, speed: 260, deltaScreenPt: CGPoint(x: 4.0, y: 0), effScale: 1.25, typingDimmed: false)
             }
             var pose = CatClips.sample(.run, t: 0.30, animal: item.1.speciesId, heading: 55 * CatMath.deg)
             pose.root.yaw = CatMath.wrapAngle(pose.root.yaw + 55 * CatMath.deg)
@@ -578,29 +578,40 @@ enum DiagnosticsRunner {
         }
         check(!walkedWhileStill, "鼠标静止后转正不误触发原地 walk/run")
 
-        // 10. 跟手度回归
+        // 10. 零瞬移物理奔跑追赶回归（单帧无硬瞬移跳变、疾跑加速且停鼠 0.5s 内追回）
         let fFast = Follower()
         fFast.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
+        let prevPos10 = fFast.catPos
         fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 1200, y: 400)), scale: 1.16, hideTyping: false)
-        let snapDist = Float(hypot(1200 - fFast.catPos.x, 400 - fFast.catPos.y))
-        let maxAllowedSnap: Float = (Follower.reach + 40.0) * 1.16
-        var worstDist = snapDist
+        var maxStep10 = Float(hypot(fFast.catPos.x - prevPos10.x, fFast.catPos.y - prevPos10.y))
+        var sawRun10 = (fFast.state == .run)
+        var lastPx: CGFloat = 1200
         for i in 1...10 {
             let px = CGFloat(1200 + i * 120)
+            lastPx = px
+            let before = fFast.catPos
             fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: px, y: 400)), scale: 1.16, hideTyping: false)
-            let d = Float(hypot(px - fFast.catPos.x, 400 - fFast.catPos.y))
-            if d > worstDist { worstDist = d }
+            maxStep10 = max(maxStep10, Float(hypot(fFast.catPos.x - before.x, fFast.catPos.y - before.y)))
+            if fFast.state == .run { sawRun10 = true }
         }
-        check(worstDist <= maxAllowedSnap, "高速甩鼠标紧跟不掉队 (最大距离=\(Int(worstDist))pt <= \(Int(maxAllowedSnap))pt)")
+        for _ in 0..<32 {
+            let before = fFast.catPos
+            fFast.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: lastPx, y: 400)), scale: 1.16, hideTyping: false)
+            maxStep10 = max(maxStep10, Float(hypot(fFast.catPos.x - before.x, fFast.catPos.y - before.y)))
+            if fFast.state == .run { sawRun10 = true }
+        }
+        let settleDist10 = Float(hypot(lastPx - fFast.catPos.x, 400 - fFast.catPos.y))
+        let maxAllowedSettle10: Float = (Follower.reach + 35.0) * 1.16
+        check(sawRun10 && maxStep10 < 120.0 && settleDist10 <= maxAllowedSettle10, "高速甩鼠标零瞬移丝滑奔跑追回 (run=\(sawRun10), maxStep=\(Int(maxStep10))pt, settle=\(Int(settleDist10))pt <= \(Int(maxAllowedSettle10))pt)")
 
-        // 11. 边走边拍爪不中断 walk 主步态
+        // 11. 边走边拍爪不中断 walk 主步态（以稳态散步速度 ~160 ground/s 驱动，排除 937pt/s 自然切入 run）
         let fWalkPaw = Follower()
         fWalkPaw.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
-        for i in 1...6 {
-            fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400 + CGFloat(i * 15), y: 400)), scale: 1.16, hideTyping: false)
+        for i in 1...10 {
+            fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 400 + CGFloat(i * 3), y: 400)), scale: 1.16, hideTyping: false)
         }
         let gaitBefore = fWalkPaw.state
-        fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 505, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
+        fWalkPaw.step(dt: 0.016, sample: MouseSample(position: CGPoint(x: 433, y: 400), leftClicks: 1), scale: 1.16, hideTyping: false)
         check((gaitBefore == .walk || gaitBefore == .run) && fWalkPaw.state == gaitBefore && fWalkPaw.effectiveState == .pawLeft, "边走边点击叠加拍爪不打断步态 (gait=\(fWalkPaw.state), eff=\(fWalkPaw.effectiveState))")
 
         // 12. 异构 DPI 接缝偏移 Shader 补偿验证
@@ -704,7 +715,7 @@ enum DiagnosticsRunner {
             let wasSpin = (fDizzy.state == .spinFall)
             fDizzy.step(dt: dt120, sample: MouseSample(position: CGPoint(x: dpx, y: 400)), scale: 1.16, hideTyping: false)
             let jp = hypot(fDizzy.catPos.x - prevCat.x, fDizzy.catPos.y - prevCat.y)
-            let distNow = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
+            let distNow = hypot(dpx - fDizzy.visualCenter.x, 400 - fDizzy.visualCenter.y)
             if wasSpin && fDizzy.state == .spinFall {
                 if jp > maxJumpDuringSpin { maxJumpDuringSpin = jp }
             } else {
@@ -713,13 +724,13 @@ enum DiagnosticsRunner {
                 if jp > maxJumpRecovery { maxJumpRecovery = jp }
                 if arrivedFrame < 0 {
                     recoverySteps.append(jp)
-                    if distNow < 55.0 { arrivedFrame = i }
+                    if distNow < 64.0 { arrivedFrame = i }
                 }
             }
             prevCat = fDizzy.catPos
         }
         let recoveryFrames = (spinEndFrame >= 0 && arrivedFrame >= spinEndFrame) ? (arrivedFrame - spinEndFrame) : 0
-        let finalDizzyDist = hypot(dpx - fDizzy.catPos.x, 400 - fDizzy.catPos.y)
+        let finalDizzyDist = hypot(dpx - fDizzy.visualCenter.x, 400 - fDizzy.visualCenter.y)
         let earlyCount = min(15, recoverySteps.count)
         let earlyAvgSpd: Double = earlyCount > 0 ? (recoverySteps.prefix(earlyCount).reduce(0, +) / CGFloat(earlyCount)) / dt120 : 0
         let peakIdx = recoverySteps.indices.max(by: { recoverySteps[$0] < recoverySteps[$1] }) ?? 0
@@ -1131,13 +1142,12 @@ enum DiagnosticsRunner {
         check(paceSkip && pacePass && paceImm && constrainOk, "软件帧率门控(5Hz公约数)与 CatPanel 无约束顶栏放行通过")
 
         // 37. InputMonitor 默认关闭全屏检测时 0Hz 零定期 WindowServer 轮询门控校验
-        let qIdleNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 0)
-        let qActiveNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 0.4, checkFullscreen: false, menuCurrentlyOpen: false, idleTick: 5)
-        let qMenuOpen = InputMonitor.shouldQueryWindowList(idleSeconds: 10.0, checkFullscreen: false, menuCurrentlyOpen: true, idleTick: 5)
-        let qIdleFS0 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 0)
-        let qIdleFS1 = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 1)
-        let qIdleFS3 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, menuCurrentlyOpen: false, idleTick: 3)
-        check(qIdleNoFS && qActiveNoFS && qMenuOpen && qIdleFS0 && qIdleFS1 && qIdleFS3, "InputMonitor 活跃/闲置零定期 WindowServer 轮询门控校验通过")
+        let qIdleNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: false, idleTick: 0)
+        let qActiveNoFS = !InputMonitor.shouldQueryWindowList(idleSeconds: 0.4, checkFullscreen: false, idleTick: 5)
+        let qIdleFS0 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, idleTick: 0)
+        let qIdleFS1 = !InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, idleTick: 1)
+        let qIdleFS3 = InputMonitor.shouldQueryWindowList(idleSeconds: 5.0, checkFullscreen: true, idleTick: 3)
+        check(qIdleNoFS && qActiveNoFS && qIdleFS0 && qIdleFS1 && qIdleFS3, "InputMonitor 活跃/闲置零定期 WindowServer 轮询门控校验通过")
 
         // 38. 睡眠静止零浮点漂移收敛 + 复数旋转递推版橘猫条纹全 16 动作有限性与容量校验
         let fDrift = Follower()
@@ -1150,7 +1160,7 @@ enum DiagnosticsRunner {
         for _ in 0..<30 {
             fDrift.step(dt: 1.0 / 60.0, sample: MouseSample(position: driftPtr), scale: 1.16, hideTyping: false)
         }
-        let zeroDriftOk = (fDrift.catPos == posBeforeSleep) && (fDrift.shrinkFactor == 1.0) && (fDrift.typingAlpha == 1.0)
+        let zeroDriftOk = (fDrift.catPos == posBeforeSleep) && (fDrift.typingAlpha == 1.0)
 
         var stripeRotOk = true
         var stripePeak = 0
@@ -1408,7 +1418,7 @@ enum DiagnosticsRunner {
         uiDefaults.removePersistentDomain(forName: uiSuite)
         check(uiLazyOk, "设置页预览与关于头像按 Tab 懒加载释放且关音效复位试听态")
 
-        // 49. WindowStateProbe.parseWindowDict 真实解析 Int32 kCGWindowLayer（101 菜单 / 0 全屏）
+        // 49. WindowStateProbe.parseWindowDict 真实解析 Int32 kCGWindowLayer（非 0 层忽略 / 0 全屏 / 忽略 Finder）
         let menuDict: [String: Any] = [
             kCGWindowLayer as String: Int32(101),
             kCGWindowOwnerPID as String: Int32(99999),
@@ -1423,8 +1433,8 @@ enum DiagnosticsRunner {
             kCGWindowOwnerName as String: "Safari",
             kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
         ]
-        let menuParsed = WindowStateProbe.parseWindowDict(menuDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
-        let fsParsed = WindowStateProbe.parseWindowDict(fsDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
+        let nonZeroIgnored = !WindowStateProbe.parseWindowDict(menuDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
+        let fsDetected = WindowStateProbe.parseWindowDict(fsDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
         let ignoredOwnerDict: [String: Any] = [
             kCGWindowLayer as String: Int32(0),
             kCGWindowOwnerPID as String: Int32(99999),
@@ -1432,8 +1442,8 @@ enum DiagnosticsRunner {
             kCGWindowOwnerName as String: "Finder",
             kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
         ]
-        let finderIgnored = !WindowStateProbe.parseWindowDict(ignoredOwnerDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true).isFullscreen
-        check(menuParsed.isMenu && !menuParsed.isFullscreen && !fsParsed.isMenu && fsParsed.isFullscreen && finderIgnored, "WindowStateProbe Int32 层级解析(101菜单/0全屏/忽略Finder)通过")
+        let finderIgnored = !WindowStateProbe.parseWindowDict(ignoredOwnerDict as CFDictionary, myPID: 1, screenFramesCG: [CGRect(x: 0, y: 0, width: 1512, height: 982)], hasVisibleMenubar: [false], checkFullscreen: true)
+        check(nonZeroIgnored && fsDetected && finderIgnored, "WindowStateProbe Int32 层级解析(非0层忽略/0全屏/忽略Finder)通过")
 
         // 50. SystemVolumeWatcher C 函数指针监听器多次启停后全局注册表零残留
         let regBase = SystemVolumeWatcher.activeRegistryCountForTest
@@ -1717,7 +1727,7 @@ enum DiagnosticsRunner {
             fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 403, y: 400)), scale: 1.16, hideTyping: true)
         }
         fTyp.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 403, y: 400), keyPresses: 1), scale: 1.16, hideTyping: true)
-        let typingAnchorOk = fTyp.typingHidden && fTyp.distanceFromTypingAnchor(CGPoint(x: 403, y: 400)) < 0.01 && fTyp.distanceFromRestAnchor(CGPoint(x: 403, y: 400)) > 2.5 && fTyp.distanceFromTypingAnchor(CGPoint(x: 406, y: 400)) > 2.5
+        let typingAnchorOk = fTyp.typingDimmed && fTyp.distanceFromTypingAnchor(CGPoint(x: 403, y: 400)) < 0.01 && fTyp.distanceFromRestAnchor(CGPoint(x: 403, y: 400)) > 2.5 && fTyp.distanceFromTypingAnchor(CGPoint(x: 406, y: 400)) > 2.5
 
         let yOverlap = YarnPhysics()
         yOverlap.spawn(at: CGPoint(x: 500, y: 500), scale: 1.0)
@@ -1735,14 +1745,14 @@ enum DiagnosticsRunner {
         let seamCrossed = (yCross.center.x > 1020.0 && yCross.velocity.dx > 0)
         check(typingAnchorOk && microLocked && overlapDirOk && seamCrossed, "Follower 打字锚点/睡眠锁位与 YarnPhysics 重合方向/接缝穿透通过 (typ=\(typingAnchorOk), lock=\(microLocked), dy=\(overlapDirOk), cross=\(seamCrossed))")
 
-        // 63. 打字全透明 2Hz 快捷路径精确归零 CatPanel.alphaValue 并停止进行中的 .sleep 呼噜循环
+        // 63. 打字原地半隐身平滑淡至 0.45 并同步至 CatPanel.alphaValue（不打断动作或睡眠）
         let t63Suite = "local.catcursor.t63"
         guard let t63Defaults = makeIsolatedDefaults(t63Suite) else {
             print("[FAIL] 无法创建 t63 测试 UserDefaults suite")
             return 1
         }
         let t63Prefs = Preferences(defaults: t63Defaults)
-        t63Prefs.typingAvoidance = .hide
+        t63Prefs.typingAvoidance = .halfHide
         t63Prefs.hideNativeCursor = false
         t63Prefs.soundEnabled = true
         t63Prefs.volume = 0.0
@@ -1755,34 +1765,30 @@ enum DiagnosticsRunner {
         for _ in 0..<sleepSteps63 {
             t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr), scale: 1.16, hideTyping: true)
         }
-        t63Snd.syncLoops(state: .sleep, coat: .black, allowSleepLoop: true)
-        Thread.sleep(forTimeInterval: 0.06)
         t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr, keyPresses: 1), scale: 1.16, hideTyping: true)
         for _ in 0..<60 {
             t63OC.follower.step(dt: 0.02, sample: MouseSample(position: curPtr), scale: 1.16, hideTyping: true)
         }
-        let shortcutRes = t63OC.runTypingHiddenShortcutCheckForTest(now: CACurrentMediaTime(), pointer: curPtr)
-        Thread.sleep(forTimeInterval: 0.12)
-        let alphaZeroed = (shortcutRes.panelAlpha == 0.0)
-        let loopTurnedOff = (shortcutRes.loopState == .idle)
+        let dimRes = t63OC.runTypingDimCheckForTest(now: CACurrentMediaTime(), pointer: curPtr)
+        let alphaDimmed = abs(dimRes.panelAlpha - CGFloat(Follower.typingDimAlpha)) < 0.02
         t63OC.stop(waitAudio: true)
         t63Defaults.removePersistentDomain(forName: t63Suite)
-        check(alphaZeroed && loopTurnedOff, "打字全透明 2Hz 快捷路径精确归零 alpha 并停呼噜循环 (alpha=\(shortcutRes.panelAlpha), loop=\(String(describing: shortcutRes.loopState)))")
+        check(alphaDimmed && dimRes.dimmed, "打字原地半隐身同步 alpha=0.45 且不打断睡眠 (alpha=\(String(format: "%.2f", dimRes.panelAlpha)), dim=\(dimRes.dimmed))")
 
-        // 64. Follower.reset 完整清零 typingHidden/typingAlpha/shrinkFactor 等全部瞬态字段
+        // 64. Follower.reset 完整清零 typingDimmed/typingAlpha 等瞬态字段
         let fRst = Follower()
         fRst.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
         for _ in 0..<30 {
-            fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), menuOpen: true), scale: 1.16, hideTyping: true)
+            fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: true)
         }
-        fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), keyPresses: 1, menuOpen: true), scale: 1.16, hideTyping: true)
+        fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), keyPresses: 1), scale: 1.16, hideTyping: true)
         for _ in 0..<60 {
-            fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), menuOpen: true), scale: 1.16, hideTyping: true)
+            fRst.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: true)
         }
-        let dirtyBeforeReset = fRst.typingHidden && fRst.typingAlpha < 0.05 && fRst.shrinkFactor < 0.7
+        let dirtyBeforeReset = fRst.typingDimmed && abs(fRst.typingAlpha - Follower.typingDimAlpha) < 0.02
         fRst.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
-        let cleanAfterReset = !fRst.typingHidden && fRst.typingAlpha == 1.0 && fRst.shrinkFactor == 1.0
-        check(dirtyBeforeReset && cleanAfterReset, "Follower.reset 完整清零 typingHidden/typingAlpha/shrinkFactor (dirty=\(dirtyBeforeReset), clean=\(cleanAfterReset))")
+        let cleanAfterReset = !fRst.typingDimmed && fRst.typingAlpha == 1.0
+        check(dirtyBeforeReset && cleanAfterReset, "Follower.reset 完整清零 typingDimmed/typingAlpha (dirty=\(dirtyBeforeReset), clean=\(cleanAfterReset))")
 
         // 65. YarnPhysics 39pt 菜单栏间隙上下拼屏穿透 + 大小错位屏最短距回退 + YarnPanel 静止缩放重定位
         let realMain = (frame: CGRect(x: 0, y: 0, width: 2056, height: 1329), visibleFrame: CGRect(x: 0, y: 51, width: 2056, height: 1239))
@@ -1833,9 +1839,9 @@ enum DiagnosticsRunner {
             fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: true)
         }
         fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400), keyPresses: 1), scale: 1.16, hideTyping: true)
-        let enteredHidden = fHideOff.typingHidden
+        let enteredHidden = fHideOff.typingDimmed
         fHideOff.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: 400, y: 400)), scale: 1.16, hideTyping: false)
-        let exitedOnToggleOff = enteredHidden && !fHideOff.typingHidden
+        let exitedOnToggleOff = enteredHidden && !fHideOff.typingDimmed
         check(volRecoveredOk && exitedOnToggleOff, "试听失败早退音量恢复(0.15)与关闭打字隐藏即刻复显通过 (vol=\(String(format: "%.2f", volRec.restoredVolume)), sched=\(volRec.scheduledIdle), exited=\(exitedOnToggleOff))")
 
         // 68. WindowStateProbe 中文/日文系统全屏白名单（Bundle ID 兜底，第三方真全屏不受影响）
@@ -1849,10 +1855,10 @@ enum DiagnosticsRunner {
                 kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1512, "Height": 982]
             ] as CFDictionary
         }
-        let zhFinderIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "访达", pid: 100), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in nil }).isFullscreen
-        let jpFinderIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "ファインダー", pid: 101), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.finder" }).isFullscreen
-        let wmIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "WindowManager", pid: 102), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.WindowManager" }).isFullscreen
-        let thirdPartyFS = WindowStateProbe.parseWindowDict(makeFSDict(owner: "Safari浏览器", pid: 103), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.Safari" }).isFullscreen
+        let zhFinderIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "访达", pid: 100), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in nil })
+        let jpFinderIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "ファインダー", pid: 101), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.finder" })
+        let wmIgnored = !WindowStateProbe.parseWindowDict(makeFSDict(owner: "WindowManager", pid: 102), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.WindowManager" })
+        let thirdPartyFS = WindowStateProbe.parseWindowDict(makeFSDict(owner: "Safari浏览器", pid: 103), myPID: 1, screenFramesCG: t68Scr, hasVisibleMenubar: [false], checkFullscreen: true, bundleIDResolver: { _ in "com.apple.Safari" })
         check(zhFinderIgnored && jpFinderIgnored && wmIgnored && thirdPartyFS, "WindowStateProbe 多语言系统白名单与第三方真全屏区分通过 (zh=\(zhFinderIgnored), jp=\(jpFinderIgnored), wm=\(wmIgnored), third=\(thirdPartyFS))")
 
         // 69. ShakeDetector 折返初始弧长修正（大半径画圆不误触且不破坏现有直线摇晃判定）
@@ -1878,18 +1884,16 @@ enum DiagnosticsRunner {
         let fWakeSlow = Follower()
         fWakeSlow.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
         fWakeSlow.step(dt: 0.05, animDt: 0.20, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
-        for _ in 0..<12 {
-            fWakeSlow.step(dt: 0.016, animDt: 0.016, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
-        }
-        let slowWakeNoDash = (fWakeSlow.state != .run)
+        let slowWakeNoDash = !fWakeSlow.isDashTimerActiveForTest
 
         let fWakeFast = Follower()
         fWakeFast.reset(at: CGPoint(x: 400, y: 400), scale: 1.16)
         fWakeFast.step(dt: 0.016, animDt: 0.016, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
+        let fastTimerSet = fWakeFast.isDashTimerActiveForTest
         for _ in 0..<12 {
             fWakeFast.step(dt: 0.016, animDt: 0.016, sample: MouseSample(position: CGPoint(x: 560, y: 400)), scale: 1.16, hideTyping: false)
         }
-        let fastSnapDashed = (fWakeFast.state == .run)
+        let fastSnapDashed = fastTimerSet && (fWakeFast.state == .run)
         check(anchorFilterOk && slowWakeNoDash && fastSnapDashed, "滚轮/点击绕过锚点过滤且 animDt>=0.07 不误冲刺 (filter=\(anchorFilterOk), noDash=\(slowWakeNoDash), fastDash=\(fastSnapDashed))")
 
         // 71. YarnPhysics 60/120Hz 拖拽速度一致性 (<3%) + YarnPanel 120Hz 60Hz节流重绘与停稳补画
@@ -1933,11 +1937,10 @@ enum DiagnosticsRunner {
         check(pDeferTooSoon && pDeferDue && pIdleSkip && pIdleDue && dMin && dMid && dMax, "PointerOverlay deferred 补刷决策与 SoundEngine 短音试听 80ms 尾音余量通过")
 
         // 73. InputMonitor.pollTimer 无需轮询时即刻 0Hz 挂起真值表与安全恢复/取消生命周期
-        let suspTableOk = InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
-            && InputMonitor.shouldSuspendPollTimer(idleSeconds: 1.0, checkFullscreen: false, menuOpen: false, volumeWatching: true)
-            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: true, menuOpen: false, volumeWatching: true)
-            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: true, volumeWatching: true)
-            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, menuOpen: false, volumeWatching: false)
+        let suspTableOk = InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, volumeWatching: true)
+            && InputMonitor.shouldSuspendPollTimer(idleSeconds: 1.0, checkFullscreen: false, volumeWatching: true)
+            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: true, volumeWatching: true)
+            && !InputMonitor.shouldSuspendPollTimer(idleSeconds: 5.0, checkFullscreen: false, volumeWatching: false)
         let im73 = InputMonitor()
         im73.setFullscreenCheckEnabled(false)
         im73.start()
@@ -2221,11 +2224,11 @@ enum DiagnosticsRunner {
         }
         let enteredSleep83 = (f83.state == .sleep)
         let sleepTh83 = f83.wakeThresholdForCurrentState
-        let dSleepSync = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 3.5, wakeThreshold: sleepTh83)
-        let dSleepNoHide = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: false, distFromRestAnchor: 3.5, wakeThreshold: sleepTh83)
-        let dSitWake = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 3.5, wakeThreshold: sitTh83)
-        let dSitMicro = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 2.0, wakeThreshold: sitTh83)
-        let dSleepWake = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingHidden: false, hideNativeCursor: true, distFromRestAnchor: 5.5, wakeThreshold: sleepTh83)
+        let dSleepSync = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingDimmed: false, hideNativeCursor: true, distFromRestAnchor: 3.5, wakeThreshold: sleepTh83)
+        let dSleepNoHide = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingDimmed: false, hideNativeCursor: false, distFromRestAnchor: 3.5, wakeThreshold: sleepTh83)
+        let dSitWake = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingDimmed: false, hideNativeCursor: true, distFromRestAnchor: 3.5, wakeThreshold: sitTh83)
+        let dSitMicro = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingDimmed: false, hideNativeCursor: true, distFromRestAnchor: 2.0, wakeThreshold: sitTh83)
+        let dSleepWake = OverlayCoordinator.shouldSyncPointerDuringRestingMicroMove(isResting: true, typingDimmed: false, hideNativeCursor: true, distFromRestAnchor: 5.5, wakeThreshold: sleepTh83)
         let microOk83 = (sitTh83 == 3.0 && lieTh83 == 5.0 && enteredSleep83 && sleepTh83 == 5.0
             && dSleepSync.filterCatWake && dSleepSync.syncPointer
             && dSleepNoHide.filterCatWake && !dSleepNoHide.syncPointer
@@ -2235,51 +2238,6 @@ enum DiagnosticsRunner {
         check(
             microOk83,
             "低频端坐/睡眠微移阈值统一且仅同步圆点光标不唤醒渲染通过 (sit=\(sitTh83), sleep=\(sleepTh83), entered=\(enteredSleep83))"
-        )
-
-        // 84. 弹出菜单自动缩小偏好开关、快速缩身/回弹收敛与事件驱动菜单探测决策
-        let mSuite = "local.catcursor.shrinkmenu"
-        guard let mDefaults = makeIsolatedDefaults(mSuite) else {
-            print("[FAIL] 无法创建菜单缩身测试 UserDefaults suite")
-            return 1
-        }
-        let mPrefsDefault = Preferences(defaults: mDefaults)
-        let defaultShrinkOn = mPrefsDefault.shrinkOnMenu
-        mDefaults.set("NO", forKey: "catcursor.shrinkOnMenu")
-        let mPrefsOff = Preferences(defaults: mDefaults)
-        let strOffOk = !mPrefsOff.shrinkOnMenu
-        mDefaults.set("YES", forKey: "catcursor.shrinkOnMenu")
-        let mPrefsOn = Preferences(defaults: mDefaults)
-        let strOnOk = mPrefsOn.shrinkOnMenu
-        mPrefsOn.shrinkOnMenu = false
-        let writeOffOk = !Preferences(defaults: mDefaults).shrinkOnMenu
-        mDefaults.removePersistentDomain(forName: mSuite)
-
-        let f84 = Follower()
-        let p84 = CGPoint(x: 400, y: 400)
-        f84.reset(at: p84, scale: 1.16)
-        var sMenu = MouseSample(position: p84)
-        sMenu.menuOpen = true
-        for _ in 0..<6 {
-            f84.step(dt: 1.0 / 60.0, sample: sMenu, scale: 1.16, hideTyping: false, shrinkOnMenu: true)
-        }
-        let shrunkFast = f84.shrinkFactor <= 0.62
-        for _ in 0..<6 {
-            f84.step(dt: 1.0 / 60.0, sample: sMenu, scale: 1.16, hideTyping: false, shrinkOnMenu: false)
-        }
-        let restoredFast = f84.shrinkFactor >= 0.96
-
-        let burstOk = InputMonitor.shouldTriggerMenuBurst(eventType: .rightMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
-            && InputMonitor.shouldTriggerMenuBurst(eventType: .rightMouseUp, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
-            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: true, menuCurrentlyOpen: false, nearMenubarTop: false)
-            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: true)
-            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: false, menuCurrentlyOpen: true, nearMenubarTop: false)
-            && InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseUp, controlPressed: false, menuCurrentlyOpen: true, nearMenubarTop: false)
-            && !InputMonitor.shouldTriggerMenuBurst(eventType: .leftMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
-            && !InputMonitor.shouldTriggerMenuBurst(eventType: .otherMouseDown, controlPressed: false, menuCurrentlyOpen: false, nearMenubarTop: false)
-        check(
-            defaultShrinkOn && strOffOk && strOnOk && writeOffOk && shrunkFast && restoredFast && burstOk,
-            "菜单自动缩小偏好开关、快速缩身回弹与事件驱动探测决策通过 (def=\(defaultShrinkOn), shrink=\(String(format: "%.3f", f84.shrinkFactor)), shrunkFast=\(shrunkFast), restoredFast=\(restoredFast), burst=\(burstOk))"
         )
 
         // 85. RemoteInputDetector 远控进程识别、PID 缓存、滚轮/中键/右拖接管恢复与活跃态按需单帧探针门控
@@ -2332,7 +2290,7 @@ enum DiagnosticsRunner {
         po86.handleOcclusionStateChange(isVisible: true, occlusionVisible: false, applySystemPointer: false)
         let occludedSet86 = po86.isOccludedBySystemForTest && po86.appliedAlphaForTest == 0.0
         po86.forceCursorHideCheck()
-        po86.update(dt: 0.016, pointer: CGPoint(x: 360, y: 320), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingHidden: false, deferLayerCommit: false)
+        po86.update(dt: 0.016, pointer: CGPoint(x: 360, y: 320), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingDimmed: false, deferLayerCommit: false)
         let stillOccluded86 = po86.isOccludedBySystemForTest && po86.appliedAlphaForTest == 0.0
         po86.handleOcclusionStateChange(isVisible: true, occlusionVisible: true, applySystemPointer: false)
         let occludedClear86 = !po86.isOccludedBySystemForTest
@@ -2544,10 +2502,10 @@ enum DiagnosticsRunner {
         var hideVol95 = MouseSample(position: p95)
         hideVol95.volumeChanged = 0.5; hideVol95.volumeIncreased = false
         f95Hide.step(dt: 0.02, sample: hideVol95, scale: 1.16, hideTyping: true)
-        let hideNoBubble95 = f95Hide.typingHidden && hideMeowFired95 && !f95Hide.isMeowing
+        let dimMeowOk95 = f95Hide.typingDimmed && hideMeowFired95 && f95Hide.isMeowing
         check(
-            endedInAnimDt95 && hideNoBubble95,
-            "睡眠调音量按 animDt 正常结束气泡且打字隐身仅播音不挂气泡通过 (animEnd=\(endedInAnimDt95), hideNoBubble=\(hideNoBubble95))"
+            endedInAnimDt95 && dimMeowOk95,
+            "睡眠调音量按 animDt 正常结束气泡且打字半隐身正常发声弹气泡通过 (animEnd=\(endedInAnimDt95), dimMeow=\(dimMeowOk95))"
         )
 
         // 96. SoundEngine.previewSound 连续切换试听物种时立即驱逐旧非驻留短音与循环缓冲
@@ -2625,14 +2583,15 @@ enum DiagnosticsRunner {
             "SoundEngine.stopAll 未建引擎态取消挂起叫声通过 (had=\(hadPending99), clr=\(cleared99), unalloc=\(stillUnalloc99))"
         )
 
-        // 100. CatRenderer.resolveCongestionBackoff 拥堵退避边界校验
+        // 100. CatRenderer.resolveCongestionBackoff 拥堵退避边界校验（32ms 阈值 / 45ms 退避，防偶发波动误冻帧）
         let bNormal = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.002, drawableNil: false, now: 10.0, currentBackoffUntil: 10.05)
+        let bNoFalsePos = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.020, drawableNil: false, now: 10.0, currentBackoffUntil: 0)
         let bNil = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.001, drawableNil: true, now: 10.0, currentBackoffUntil: 0)
-        let bSlow = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.020, drawableNil: false, now: 10.0, currentBackoffUntil: 10.05)
-        let bMono = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.020, drawableNil: false, now: 10.0, currentBackoffUntil: 10.50)
+        let bSlow = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.040, drawableNil: false, now: 10.0, currentBackoffUntil: 10.02)
+        let bMono = CatRenderer.resolveCongestionBackoff(elapsedSec: 0.040, drawableNil: false, now: 10.0, currentBackoffUntil: 10.50)
         check(
-            bNormal == 0 && abs(bNil - 10.12) < 1e-6 && abs(bSlow - 10.12) < 1e-6 && abs(bMono - 10.50) < 1e-6,
-            "CatRenderer.resolveCongestionBackoff 边界与单调性校验通过 (normal=\(bNormal), nil=\(bNil), slow=\(bSlow), mono=\(bMono))"
+            bNormal == 0 && bNoFalsePos == 0 && abs(bNil - 10.045) < 1e-6 && abs(bSlow - 10.045) < 1e-6 && abs(bMono - 10.50) < 1e-6,
+            "CatRenderer.resolveCongestionBackoff 边界与单调性校验通过 (normal=\(bNormal), noFP=\(bNoFalsePos), nil=\(bNil), slow=\(bSlow), mono=\(bMono))"
         )
 
         // 101. SoundEngine.speciesLabels 全 7 物种单一事实源非空且文案准确
@@ -2713,7 +2672,6 @@ enum DiagnosticsRunner {
         // 104. .drag 与静置 .stretch 拆分闭环 + 移动打断 .stretch
         do {
             let f104 = Follower()
-            f104.forcePlayOverStretchForTest = false
             let p104 = CGPoint(x: 500, y: 400)
             f104.reset(at: p104, scale: 1.16)
             // 拖拽 0.35s 进入 .drag，松手回 .idle
@@ -2724,7 +2682,7 @@ enum DiagnosticsRunner {
             f104.step(dt: 0.016, sample: MouseSample(position: p104, leftHeld: false), scale: 1.16, typingAvoidance: .off)
             let leftDrag = (f104.state == .idle)
 
-            // 静置触发 sit -> stretch -> sit -> lieDown -> sleep
+            // 静置固定触发 sit -> stretch -> sit -> play
             var stretchSeen = false
             var backToSit = false
             for _ in 0..<500 {
@@ -2734,7 +2692,6 @@ enum DiagnosticsRunner {
             }
             // 再次进入 stretch 后移动超过 sitWakePx 立即打断
             let f104b = Follower()
-            f104b.forcePlayOverStretchForTest = false
             f104b.reset(at: p104, scale: 1.16)
             for _ in 0..<260 {
                 f104b.step(dt: 0.02, sample: MouseSample(position: p104), scale: 1.16, typingAvoidance: .off)
@@ -2764,76 +2721,78 @@ enum DiagnosticsRunner {
             check(stretchSilent && dragPlayed, "SoundEngine rub/drop 仅绑定 .drag 且静置 .stretch 静音通过 (silent=\(stretchSilent), drag=\(dragPlayed))")
         }
 
-        // 106. Preferences TypingAvoidanceMode 三态升级迁移校验
+        // 106. Preferences TypingAvoidanceMode 二态升级迁移校验
         do {
             let suiteA = "local.catcursor.t106a"
             let suiteB = "local.catcursor.t106b"
             let suiteC = "local.catcursor.t106c"
-            if let dA = makeIsolatedDefaults(suiteA), let dB = makeIsolatedDefaults(suiteB), let dC = makeIsolatedDefaults(suiteC) {
+            let suiteD = "local.catcursor.t106d"
+            if let dA = makeIsolatedDefaults(suiteA), let dB = makeIsolatedDefaults(suiteB), let dC = makeIsolatedDefaults(suiteC), let dD = makeIsolatedDefaults(suiteD) {
                 let pFresh = Preferences(defaults: dA)
                 dB.set(false, forKey: "catcursor.hideTyping")
                 let pOldOff = Preferences(defaults: dB)
-                dC.set(true, forKey: "catcursor.hideTyping")
-                let pOldOn = Preferences(defaults: dC)
-                let ok106 = (pFresh.typingAvoidance == .stepAside && pOldOff.typingAvoidance == .off && pOldOn.typingAvoidance == .stepAside)
+                dC.set("stepAside", forKey: "catcursor.typingAvoidance")
+                let pOldAside = Preferences(defaults: dC)
+                dD.set("hide", forKey: "catcursor.typingAvoidance")
+                let pOldHide = Preferences(defaults: dD)
+                let ok106 = (pFresh.typingAvoidance == .halfHide && pOldOff.typingAvoidance == .off && pOldAside.typingAvoidance == .halfHide && pOldHide.typingAvoidance == .halfHide)
                 dA.removePersistentDomain(forName: suiteA)
                 dB.removePersistentDomain(forName: suiteB)
                 dC.removePersistentDomain(forName: suiteC)
-                check(ok106, "Preferences 打字避让三态迁移校验通过 (fresh=\(pFresh.typingAvoidance), oldOff=\(pOldOff.typingAvoidance), oldOn=\(pOldOn.typingAvoidance))")
+                dD.removePersistentDomain(forName: suiteD)
+                check(ok106, "Preferences 打字避让二态迁移校验通过 (fresh=\(pFresh.typingAvoidance), off=\(pOldOff.typingAvoidance), aside=\(pOldAside.typingAvoidance), hide=\(pOldHide.typingAvoidance))")
             } else {
                 check(false, "无法创建 t106 测试 UserDefaults suite")
             }
         }
 
-        // 107. 打字 .stepAside 完整闭环（防越屏、不透明、持续抑制、停敲3s解除自然挂机、移动归位、深睡不唤醒）
+        // 107. 打字 .halfHide 原地半隐身闭环（零位移、淡至 0.45、不打断动作或睡眠、动鼠标平滑恢复至 1.0）
         do {
             let f107 = Follower()
-            let scr = CGRect(x: 0, y: 0, width: 1440, height: 900)
-            let anchor = CGPoint(x: 1400, y: 400) // 贴近右边缘，应自动选左侧且不越界
+            let anchor = CGPoint(x: 800, y: 400)
             f107.reset(at: anchor, scale: 1.16)
             for _ in 0..<25 {
-                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
+                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .halfHide)
             }
-            f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: 1), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
-            let enteredAside = f107.typingSteppedAside && f107.typingActiveInStepAside && !f107.typingHidden && f107.typingAlpha == 1.0
-            let safeTarget = f107.typingAsideTargetForTest
-            let inBounds = safeTarget.x >= scr.minX + 60 && safeTarget.x <= scr.maxX - 60 && safeTarget.x < anchor.x
-            // 持续打字 6s：应留在侧位坐下，抑制 stretch / play 与 sleep
-            var suppressedOk = true
-            for i in 0..<300 {
-                let kp = (i % 20 == 0) ? 1 : 0
-                f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: kp), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
-                if f107.state == .stretch || f107.state == .play || f107.state == .lieDown || f107.state == .sleep { suppressedOk = false }
+            let posBefore = f107.catPos
+            f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: 1), scale: 1.16, typingAvoidance: .halfHide)
+            let enteredDim = f107.typingDimmed
+            for _ in 0..<45 {
+                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .halfHide)
             }
-            // 停敲满 3s 后解除抑制并自然进入挂机 -> sleep（仍留在侧位）
-            var releasedToRest = false
+            let stayedInPlace = (f107.catPos == posBefore)
+            let dimmedTo45 = abs(f107.typingAlpha - Follower.typingDimAlpha) < 0.02
+
+            // 继续自然进入睡眠并保持 45% 不被打断
             var naturalSleep = false
-            let releaseSleepSteps = Int(ceil((Follower.sleepAfter + 8.0) / 0.02))
-            for _ in 0..<releaseSleepSteps {
-                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
-                if !f107.typingActiveInStepAside && f107.typingSteppedAside { releasedToRest = true }
+            for _ in 0..<Int(ceil((Follower.sleepAfter + 4.0) / 0.02)) {
+                f107.step(dt: 0.02, sample: MouseSample(position: anchor), scale: 1.16, typingAvoidance: .halfHide)
                 if f107.state == .sleep { naturalSleep = true; break }
             }
-            // 睡着后再敲键盘绝不唤醒
-            f107.step(dt: 0.02, sample: MouseSample(position: anchor, keyPresses: 3), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
-            let sleepNotWoken = (f107.state == .sleep)
-            // 移动超过 2pt 立刻退出侧移归位
-            f107.step(dt: 0.02, sample: MouseSample(position: CGPoint(x: anchor.x - 10, y: anchor.y)), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr)
-            let exitedOnMove = !f107.typingSteppedAside
+            let stillDimInSleep = f107.typingDimmed && abs(f107.typingAlpha - Follower.typingDimAlpha) < 0.02
+
+            // 移动超过 2pt 平滑恢复不透明
+            let movedPtr = CGPoint(x: anchor.x + 12, y: anchor.y)
+            f107.step(dt: 0.02, sample: MouseSample(position: movedPtr), scale: 1.16, typingAvoidance: .halfHide)
+            let exitedOnMove = !f107.typingDimmed
+            for _ in 0..<45 {
+                f107.step(dt: 0.02, sample: MouseSample(position: movedPtr), scale: 1.16, typingAvoidance: .halfHide)
+            }
+            let restoredAlpha = f107.typingAlpha > 0.98
 
             check(
-                enteredAside && inBounds && suppressedOk && releasedToRest && naturalSleep && sleepNotWoken && exitedOnMove,
-                "打字 .stepAside 闭环通过 (enter=\(enteredAside), bnd=\(inBounds), sup=\(suppressedOk), rel=\(releasedToRest), slp=\(naturalSleep), stay=\(sleepNotWoken), exit=\(exitedOnMove))"
+                enteredDim && stayedInPlace && dimmedTo45 && naturalSleep && stillDimInSleep && exitedOnMove && restoredAlpha,
+                "打字 .halfHide 原地半隐身闭环通过 (dim=\(enteredDim), still=\(stayedInPlace), a45=\(dimmedTo45), slp=\(naturalSleep), slpDim=\(stillDimInSleep), exit=\(exitedOnMove), rst=\(restoredAlpha))"
             )
         }
 
-        // 108. PointerOverlay 侧移放行原生光标 + 连按音量跳过前摇 + 设置页动态动作按钮数校验
+        // 108. PointerOverlay 半隐身放行原生光标 + 连按音量跳过前摇 + 设置页动态动作按钮数校验
         do {
             let po108 = PointerOverlay()
-            po108.update(dt: 0.016, pointer: CGPoint(x: 400, y: 400), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingHidden: false, typingStepAside: true, deferLayerCommit: false)
-            let asideOk108 = po108.isTypingStepAsideForTest && po108.appliedAlphaForTest == 0.0
-            po108.update(dt: 0.016, pointer: CGPoint(x: 420, y: 400), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingHidden: false, typingStepAside: false, deferLayerCommit: false)
-            let clearedAside108 = !po108.isTypingStepAsideForTest
+            po108.update(dt: 0.016, pointer: CGPoint(x: 400, y: 400), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingDimmed: true, deferLayerCommit: false)
+            let dimOk108 = po108.isTypingDimmedForTest && po108.appliedAlphaForTest == 0.0
+            po108.update(dt: 0.016, pointer: CGPoint(x: 420, y: 400), screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900), screenScale: 2.0, hideRequested: true, typingDimmed: false, deferLayerCommit: false)
+            let clearedDim108 = !po108.isTypingDimmedForTest
             po108.restore()
 
             let f108 = Follower()
@@ -2857,8 +2816,8 @@ enum DiagnosticsRunner {
                 d108.removePersistentDomain(forName: s108)
             }
             check(
-                asideOk108 && clearedAside108 && skippedIntro && pillCountOk,
-                "PointerOverlay 侧移放行、连按音量跳前摇与设置页动态按钮校验通过 (aside=\(asideOk108), clr=\(clearedAside108), skip=\(skippedIntro), pills=\(pillCountOk))"
+                dimOk108 && clearedDim108 && skippedIntro && pillCountOk,
+                "PointerOverlay 半隐身放行、连按音量跳前摇与设置页动态按钮校验通过 (dim=\(dimOk108), clr=\(clearedDim108), skip=\(skippedIntro), pills=\(pillCountOk))"
             )
         }
 
@@ -2894,20 +2853,20 @@ enum DiagnosticsRunner {
             )
         }
 
-        // 110. 快节奏挂机 .play 状态机闭环（1s 坐 -> 4.2s 玩 -> toyShow>0.9 -> 节拍回调 -> 回 sit 归零 -> 26s 睡）
+        // 110. 固定自然作息链闭环（1s 坐 -> 伸懒腰 -> 停顿 0.3s 玩玩具 -> toyShow>0.9 -> 节拍回调 -> 回 sit 归零 -> 入睡）
         do {
             let f110 = Follower()
             let p110 = CGPoint(x: 500, y: 400)
-            f110.forcePlayOverStretchForTest = true
             f110.nextToyOverrideForTest = .bat
             var beatCount = 0
             f110.onPlayBeat = { _ in beatCount += 1 }
             f110.reset(at: p110, scale: 1.16)
-            var sawSit = false, sawPlay = false, showHigh = false, returnedSit = false, sleptAfter = false
+            var sawSit = false, sawStretch = false, sawPlay = false, showHigh = false, returnedSit = false, sleptAfter = false
             let maxSteps = Int(ceil((Follower.sleepAfter + 4.0) / 0.02))
             for _ in 0..<maxSteps {
                 f110.step(dt: 0.02, sample: MouseSample(position: p110), scale: 1.16, typingAvoidance: .off)
-                if f110.state == .sit && !sawPlay { sawSit = true }
+                if f110.state == .sit && !sawStretch && !sawPlay { sawSit = true }
+                if f110.state == .stretch && !sawPlay { sawStretch = true }
                 if f110.state == .play {
                     sawPlay = true
                     if f110.toyShow > 0.9 { showHigh = true }
@@ -2916,19 +2875,18 @@ enum DiagnosticsRunner {
                 if returnedSit && f110.state == .sleep { sleptAfter = true; break }
             }
             check(
-                sawSit && sawPlay && showHigh && beatCount >= 3 && returnedSit && sleptAfter,
-                "快节奏挂机 .play 闭环通过 (sit=\(sawSit), play=\(sawPlay), show=\(showHigh), beats=\(beatCount), ret=\(returnedSit), sleep=\(sleptAfter))"
+                sawSit && sawStretch && sawPlay && showHigh && beatCount >= 3 && returnedSit && sleptAfter,
+                "固定自然作息链闭环通过 (sit=\(sawSit), str=\(sawStretch), play=\(sawPlay), show=\(showHigh), beats=\(beatCount), ret=\(returnedSit), sleep=\(sleptAfter))"
             )
         }
 
-        // 111. .play 即时打断（移动/点击/持续打字）且 toyShow 0.35s 内归零
+        // 111. .play 即时打断（移动/点击）且 toyShow 0.35s 内归零
         do {
             let f111 = Follower()
             let p111 = CGPoint(x: 500, y: 400)
-            f111.forcePlayOverStretchForTest = true
             f111.nextToyOverrideForTest = .kick
             f111.reset(at: p111, scale: 1.16)
-            for _ in 0..<260 {
+            for _ in 0..<400 {
                 f111.step(dt: 0.02, sample: MouseSample(position: p111), scale: 1.16, typingAvoidance: .off)
                 if f111.state == .play && f111.toyShow > 0.85 { break }
             }
@@ -2942,20 +2900,27 @@ enum DiagnosticsRunner {
             check(wasPlaying && leftOnMove && showCleared, ".play 移动打断且 toyShow 0.35s 内归零通过 (was=\(wasPlaying), left=\(leftOnMove), clr=\(showCleared))")
         }
 
-        // 112. 桌面毛线球互斥：yarnPresent == true 全程抑制 .play 并按 yarnPresentSleepAfter 入睡
+        // 112. 桌面毛线球仅在滚动/拖拽（yarnBusy == true）时抑制 .play；静止停放时照常先伸懒腰再玩玩具
         do {
-            let f112 = Follower()
+            let fBusy = Follower()
             let p112 = CGPoint(x: 500, y: 400)
-            f112.forcePlayOverStretchForTest = true
-            f112.reset(at: p112, scale: 1.16)
-            var neverPlayed = true, sawStretch = false, sleptEarly = false
-            for _ in 0..<600 {
-                f112.step(dt: 0.02, sample: MouseSample(position: p112), scale: 1.16, typingAvoidance: .off, yarnPresent: true)
-                if f112.state == .play { neverPlayed = false }
-                if f112.state == .stretch { sawStretch = true }
-                if f112.state == .sleep { sleptEarly = true; break }
+            fBusy.reset(at: p112, scale: 1.16)
+            var neverPlayedBusy = true, sawStretchBusy = false, sleptAtCustom = false
+            for _ in 0..<800 {
+                fBusy.step(dt: 0.02, sample: MouseSample(position: p112), scale: 1.16, typingAvoidance: .off, yarnBusy: true, idleActionDelay: 3.0, idleSleepDelay: 13.0)
+                if fBusy.state == .play { neverPlayedBusy = false }
+                if fBusy.state == .stretch { sawStretchBusy = true }
+                if fBusy.state == .sleep { sleptAtCustom = true; break }
             }
-            check(neverPlayed && sawStretch && sleptEarly, "桌面毛线球互斥抑制 .play 并提前入睡通过 (noPlay=\(neverPlayed), stretch=\(sawStretch), sleep=\(sleptEarly))")
+
+            let fStillYarn = Follower()
+            fStillYarn.reset(at: p112, scale: 1.16)
+            var playedWithStillYarn = false
+            for _ in 0..<400 {
+                fStillYarn.step(dt: 0.02, sample: MouseSample(position: p112), scale: 1.16, typingAvoidance: .off, yarnBusy: false, idleActionDelay: 2.0, idleSleepDelay: 12.0)
+                if fStillYarn.state == .play { playedWithStillYarn = true; break }
+            }
+            check(neverPlayedBusy && sawStretchBusy && sleptAtCustom && playedWithStillYarn, "毛线球滚动抑制 .play 且静止照常玩耍通过 (noPlay=\(neverPlayedBusy), stretch=\(sawStretchBusy), sleep=\(sleptAtCustom), stillPlay=\(playedWithStillYarn))")
         }
 
         // 113. 挂机玩耍音效独立开关默认关闭且关闭态零唤醒音频引擎
@@ -3035,35 +3000,35 @@ enum DiagnosticsRunner {
             )
         }
 
-        // 116. ElementFXSim 省电红线校验（.idle/.play 可逸散；.sit/.lieDown/.sleep/.stepAside/.hide 禁发且 0.6s 内耗尽）
+        // 116. ElementFXSim 省电红线校验（.idle/.play 可逸散；.sit/.lieDown/.sleep/打字半隐身禁发且 0.8s 内耗尽）
         do {
             let sim = ElementFXSim()
             for _ in 0..<25 {
-                sim.step(dt: 0.04, theme: .stardust, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
+                sim.step(dt: 0.04, theme: .stardust, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingDimmed: false)
             }
             let idleSpawned = sim.hasActiveParticles
 
             sim.clear()
             for _ in 0..<40 {
-                sim.step(dt: 0.04, theme: .fire, state: .sit, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
-                sim.step(dt: 0.04, theme: .fire, state: .sleep, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
-                sim.step(dt: 0.04, theme: .fire, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: true)
+                sim.step(dt: 0.04, theme: .fire, state: .sit, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingDimmed: false)
+                sim.step(dt: 0.04, theme: .fire, state: .sleep, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingDimmed: false)
+                sim.step(dt: 0.04, theme: .fire, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingDimmed: true)
             }
             let silentInRest = !sim.hasActiveParticles
 
             sim.emitThemePreviewBurst(theme: .frost)
             let hadBurst = sim.hasActiveParticles
             for _ in 0..<20 {
-                sim.step(dt: 0.04, theme: .frost, state: .sleep, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: false, typingSteppedAside: false)
+                sim.step(dt: 0.04, theme: .frost, state: .sleep, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingDimmed: false)
             }
             let drainedFast = !sim.hasActiveParticles
 
             sim.emitThemePreviewBurst(theme: .lightning)
-            sim.step(dt: 0.016, theme: .lightning, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingHidden: true, typingSteppedAside: false)
-            let clearedOnHide = !sim.hasActiveParticles
+            sim.step(dt: 0.016, theme: .none, state: .idle, speed: 0, deltaScreenPt: .zero, effScale: 1.16, typingDimmed: false)
+            let clearedOnOff = !sim.hasActiveParticles
             check(
-                idleSpawned && silentInRest && hadBurst && drainedFast && clearedOnHide,
-                "ElementFXSim 省电白名单/静息零新发/残留快速耗尽/隐身即清通过 (idle=\(idleSpawned), rest=\(silentInRest), burst=\(hadBurst), drain=\(drainedFast), hide=\(clearedOnHide))"
+                idleSpawned && silentInRest && hadBurst && drainedFast && clearedOnOff,
+                "ElementFXSim 省电白名单/静息零新发/残留快速耗尽/关闭即清通过 (idle=\(idleSpawned), rest=\(silentInRest), burst=\(hadBurst), drain=\(drainedFast), off=\(clearedOnOff))"
             )
         }
 
@@ -3121,39 +3086,410 @@ enum DiagnosticsRunner {
             }
         }
 
-        // 120. .stepAside 停敲 3s 后清醒期间持续轮询键盘（重新打字立刻打断玩耍）与统一停靠判定
+        // 120. OverlayCoordinator.shouldPollTyping 二态门控（.halfHide 进入后零轮询开销）
         do {
-            let pollSit = OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .sit, typingHidden: false, typingSteppedAside: true, idleDuration: 5.0)
-            let pollPlay = OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .play, typingHidden: false, typingSteppedAside: true, idleDuration: 10.0)
-            let noPollSleep = !OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .sleep, typingHidden: false, typingSteppedAside: true, idleDuration: 30.0)
-            let noPollLie = !OverlayCoordinator.shouldPollTyping(mode: .stepAside, state: .lieDown, typingHidden: false, typingSteppedAside: true, idleDuration: 27.0)
-            let noPollOff = !OverlayCoordinator.shouldPollTyping(mode: .off, state: .idle, typingHidden: false, typingSteppedAside: false, idleDuration: 5.0)
-            let noPollHidden = !OverlayCoordinator.shouldPollTyping(mode: .hide, state: .sit, typingHidden: true, typingSteppedAside: false, idleDuration: 5.0)
+            let pollSit = OverlayCoordinator.shouldPollTyping(mode: .halfHide, state: .sit, typingDimmed: false, idleDuration: 5.0)
+            let pollSleep = OverlayCoordinator.shouldPollTyping(mode: .halfHide, state: .sleep, typingDimmed: false, idleDuration: 30.0)
+            let noPollDimmed = !OverlayCoordinator.shouldPollTyping(mode: .halfHide, state: .sit, typingDimmed: true, idleDuration: 5.0)
+            let noPollOff = !OverlayCoordinator.shouldPollTyping(mode: .off, state: .idle, typingDimmed: false, idleDuration: 5.0)
+            check(pollSit && pollSleep && noPollDimmed && noPollOff, "shouldPollTyping 二态门控校验通过 (sit=\(pollSit), sleep=\(pollSleep), dimOff=\(noPollDimmed), off=\(noPollOff))")
+        }
 
-            let f120 = Follower()
-            let scr120 = CGRect(x: 0, y: 0, width: 1440, height: 900)
-            let anchor120 = CGPoint(x: 500, y: 400)
-            f120.forcePlayOverStretchForTest = true
-            f120.reset(at: anchor120, scale: 1.16)
-            for _ in 0..<25 { f120.step(dt: 0.02, sample: MouseSample(position: anchor120), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120) }
-            f120.step(dt: 0.02, sample: MouseSample(position: anchor120, keyPresses: 1), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120)
-            let movingInitially = f120.isTypingSteppedAsideMoving
-            // 停敲直至进入 .play
-            var sawPlay120 = false
-            for _ in 0..<600 {
-                f120.step(dt: 0.02, sample: MouseSample(position: anchor120), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120)
-                if f120.state == .play { sawPlay120 = true; break }
+        // 121. 毛线球长按锁球不截胡 + 短促单击抬手拍飞 + 120ms 冷却防连点回吸
+        do {
+            let y121 = YarnPhysics()
+            let scr121 = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+            var shortTapFired = false
+            y121.onShortTap = { _ in
+                shortTapFired = true
+                _ = y121.hitByPaw(side: .left, from: CGPoint(x: 380, y: 400), catHeading: 0)
             }
-            let settledAtAside = !f120.isTypingSteppedAsideMoving
-            // 玩耍途中再次敲键：应立即打断 .play 并恢复 typingActiveInStepAside
-            f120.step(dt: 0.02, sample: MouseSample(position: anchor120, keyPresses: 1), scale: 1.16, typingAvoidance: .stepAside, screenFrame: scr120)
-            let resumedTyping = f120.state == .sit && f120.typingActiveInStepAside
+            y121.spawn(at: CGPoint(x: 400, y: 400), scale: 1.16)
+            y121.velocity = .zero; y121.height = 0; y121.vy = 0
+
+            // 长按 160ms 期间：pendingGrab 拦截宠物拍球，超时自动升格 grabbed
+            y121.beginPointerPress(at: CGPoint(x: 400, y: 400))
+            let blockedDuringHold = y121.isPointerInteracting && !y121.hitByPaw(side: .left, from: CGPoint(x: 380, y: 400), catHeading: 0)
+            for _ in 0..<10 {
+                y121.step(dt: 0.02, pointer: CGPoint(x: 400, y: 400), leftHeld: true, screens: scr121)
+            }
+            let grabbedByLongHold = y121.grabbed && !shortTapFired
+            y121.step(dt: 0.02, pointer: CGPoint(x: 400, y: 400), leftHeld: false, screens: scr121)
+
+            // 静止短促单击（40ms 松手）：抬手立即触发 onShortTap 并拍飞 + 120ms 冷却防二连击
+            y121.velocity = .zero; y121.height = 0; y121.vy = 0
+            y121.center = CGPoint(x: 400, y: 400)
+            y121.beginPointerPress(at: CGPoint(x: 400, y: 400))
+            y121.step(dt: 0.02, pointer: CGPoint(x: 400, y: 400), leftHeld: true, screens: scr121)
+            y121.endPointerPress(at: CGPoint(x: 400, y: 400))
+            let tapLaunched = shortTapFired && y121.consumeJustHitByPaw() && hypot(Float(y121.velocity.dx), Float(y121.velocity.dy)) > 300.0
+            let secondHitBlocked = !y121.hitByPaw(side: .right, from: CGPoint(x: 380, y: 400), catHeading: 0)
+            y121.beginPointerPress(at: y121.center)
+            y121.step(dt: 0.016, pointer: y121.center, leftHeld: true, screens: scr121)
+            let noRecaptureFastBall = !y121.grabbed
 
             check(
-                pollSit && pollPlay && noPollSleep && noPollLie && noPollOff && noPollHidden
-                    && movingInitially && sawPlay120 && settledAtAside && resumedTyping,
-                ".stepAside 停敲后重新打字捕捉与统一停靠判定通过 (poll=\(pollSit && pollPlay && noPollSleep && noPollLie && noPollOff && noPollHidden), mv=\(movingInitially), play=\(sawPlay120), set=\(settledAtAside), res=\(resumedTyping))"
+                blockedDuringHold && grabbedByLongHold && tapLaunched && secondHitBlocked && noRecaptureFastBall,
+                "毛线球长按锁球/抬手短点拍飞/冷却防回吸通过 (holdBlk=\(blockedDuringHold), longGrab=\(grabbedByLongHold), tap=\(tapLaunched), cd=\(secondHitBlocked), noCap=\(noRecaptureFastBall))"
             )
+        }
+
+        // 122. 50% 缩放（0.5x）下高速甩鼠标（4000 pt/s）速度前馈软弹性紧跟不掉队
+        do {
+            let fHalf = Follower()
+            var ptr = CGPoint(x: 200, y: 500)
+            fHalf.reset(at: ptr, scale: 0.5)
+            var maxLagPt: Float = 0
+            var maxSingleStep: Float = 0
+            for _ in 0..<25 {
+                ptr.x += 64.0 // 64pt / 0.016s = 4000 pt/s
+                let prev = fHalf.catPos
+                fHalf.step(dt: 0.016, sample: MouseSample(position: ptr), scale: 0.5, typingAvoidance: .off)
+                maxSingleStep = max(maxSingleStep, hypot(Float(fHalf.catPos.x - prev.x), Float(fHalf.catPos.y - prev.y)))
+                maxLagPt = max(maxLagPt, hypot(Float(ptr.x - fHalf.catPos.x), Float(ptr.y - fHalf.catPos.y)))
+            }
+            let okHalfFast = maxLagPt <= 130.0 && maxSingleStep < 150.0 && fHalf.catPos.x < ptr.x
+            check(okHalfFast, "50% 缩放高速甩鼠(4000pt/s)软弹性紧跟通过 (maxLag=\(Int(maxLagPt))pt, maxStep=\(Int(maxSingleStep))pt, behind=\(fHalf.catPos.x < ptr.x))")
+        }
+
+        // 124. Preferences 静置互动/入睡时长夹紧与动态联动 + Follower 玩耍到点柔和入睡
+        do {
+            let s124 = "local.catcursor.t124"
+            if let d124 = makeIsolatedDefaults(s124) {
+                let p124 = Preferences(defaults: d124)
+                let defOk = p124.idleActionDelay == 4.0 && p124.idleSleepDelay == 26.0
+                p124.setIdleActionDelay(1.0, persist: true)
+                let minClamped = p124.idleActionDelay == 2.0
+                p124.setIdleSleepDelay(4.0, persist: true)
+                let sleepGapClamped = p124.idleSleepDelay == 12.0
+                p124.setIdleActionDelay(12.0, persist: true)
+                let bumpedOnMax = p124.idleActionDelay == 10.0 && p124.idleSleepDelay == 20.0
+
+                let f124 = Follower()
+                let pos124 = CGPoint(x: 500, y: 400)
+                f124.reset(at: pos124, scale: 1.16)
+                var sawStretchAt2s = false
+                var sawPlayAfterStretch = false
+                var sleptFromPlay = false
+                for i in 0..<750 {
+                    f124.step(dt: 0.02, sample: MouseSample(position: pos124), scale: 1.16, typingAvoidance: .off, idleActionDelay: 2.0, idleSleepDelay: 12.0)
+                    if i >= 95 && i <= 150 && f124.state == .stretch { sawStretchAt2s = true }
+                    if sawStretchAt2s && i >= 175 && i <= 595 && f124.state == .play { sawPlayAfterStretch = true }
+                    if i >= 590 && (f124.state == .lieDown || f124.state == .sleep) { sleptFromPlay = true; break }
+                }
+                d124.removePersistentDomain(forName: s124)
+                check(defOk && minClamped && sleepGapClamped && bumpedOnMax && sawStretchAt2s && sawPlayAfterStretch && sleptFromPlay, "2s/12s 完整固定作息链与到点柔和入睡通过 (def=\(defOk), min=\(minClamped), gap=\(sleepGapClamped), bump=\(bumpedOnMax), str=\(sawStretchAt2s), play=\(sawPlayAfterStretch), sleep=\(sleptFromPlay))")
+            } else {
+                check(false, "无法创建 t124 测试 UserDefaults suite")
+            }
+        }
+
+        // 125. 鼠标移动视觉中心 360° 反方向跟随（含 50% 缩放上移连耳尖在鼠标下方）+ 零瞬闪 + 掉头侧弧绕行零 NaN
+        do {
+            func runDirectionCheck(dx: CGFloat, dy: CGFloat, scale: Float = 1.0) -> (vis: CGPoint, foot: CGPoint) {
+                let f = Follower()
+                var ptr = CGPoint(x: 700, y: 500)
+                f.reset(at: ptr, scale: scale)
+                for _ in 0..<45 {
+                    ptr.x += dx
+                    ptr.y += dy
+                    f.step(dt: 0.016, sample: MouseSample(position: ptr), scale: scale, typingAvoidance: .off)
+                }
+                for _ in 0..<25 {
+                    f.step(dt: 0.016, sample: MouseSample(position: ptr), scale: scale, typingAvoidance: .off)
+                }
+                return (
+                    CGPoint(x: f.visualCenter.x - ptr.x, y: f.visualCenter.y - ptr.y),
+                    CGPoint(x: f.catPos.x - ptr.x, y: f.catPos.y - ptr.y)
+                )
+            }
+            let upOff = runDirectionCheck(dx: 0, dy: 8)      // 上移 -> 视觉中心在下方，连耳尖不越鼠标
+            let downOff = runDirectionCheck(dx: 0, dy: -8)   // 下移 -> 视觉中心在上方
+            let leftOff = runDirectionCheck(dx: -8, dy: 0)   // 左移 -> 视觉中心在右方
+            let rightOff = runDirectionCheck(dx: 8, dy: 0)   // 右移 -> 视觉中心在左方
+            let upHalf = runDirectionCheck(dx: 0, dy: 8, scale: 0.5) // 50% 缩放上移 -> 视觉中心 <-24pt 且耳尖(foot+38)仍在鼠标下方
+            let dirOk = upOff.vis.y < -28 && upOff.foot.y < -60
+                && downOff.vis.y > 28
+                && leftOff.vis.x > 28
+                && rightOff.vis.x < -28
+                && upHalf.vis.y < -24 && (upHalf.foot.y + 38.0) < 0
+
+            // 极快甩鼠：单帧跳跃 180pt，绝无 140pt+ 单帧硬瞬移，且 0.4s 内平滑跑近
+            let fFast = Follower()
+            let startP = CGPoint(x: 300, y: 400)
+            let jumpP = CGPoint(x: 480, y: 400)
+            fFast.reset(at: startP, scale: 1.0)
+            fFast.step(dt: 0.016, sample: MouseSample(position: startP), scale: 1.0, typingAvoidance: .off)
+            let beforeJump = fFast.catPos
+            fFast.step(dt: 0.016, sample: MouseSample(position: jumpP), scale: 1.0, typingAvoidance: .off)
+            let firstFrameStep = hypot(Float(fFast.catPos.x - beforeJump.x), Float(fFast.catPos.y - beforeJump.y))
+            var maxFrameStep = firstFrameStep
+            for _ in 0..<25 {
+                let prev = fFast.catPos
+                fFast.step(dt: 0.016, sample: MouseSample(position: jumpP), scale: 1.0, typingAvoidance: .off)
+                maxFrameStep = max(maxFrameStep, hypot(Float(fFast.catPos.x - prev.x), Float(fFast.catPos.y - prev.y)))
+            }
+            let finalDist = hypot(Float(fFast.visualCenter.x - jumpP.x), Float(fFast.visualCenter.y - jumpP.y))
+            let smoothChaseOk = firstFrameStep < 120.0 && maxFrameStep < 130.0 && finalDist < 68.0 && !fFast.catPos.x.isNaN && !fFast.catPos.y.isNaN
+
+            // 掉头朝宠物移动：不应产生 NaN，并最终绕到新反方向
+            var revP = jumpP
+            for _ in 0..<35 {
+                revP.x -= 6
+                fFast.step(dt: 0.016, sample: MouseSample(position: revP), scale: 1.0, typingAvoidance: .off)
+            }
+            for _ in 0..<20 {
+                fFast.step(dt: 0.016, sample: MouseSample(position: revP), scale: 1.0, typingAvoidance: .off)
+            }
+            let reverseOk = (fFast.visualCenter.x > revP.x + 15) && !fFast.catPos.x.isNaN && !fFast.catPos.y.isNaN
+
+            check(
+                dirOk && smoothChaseOk && reverseOk,
+                "鼠标视觉中心 360° 反方向丝滑走位通过 (dir=\(dirOk), upVis=\(Int(upOff.vis.y)), upFoot=\(Int(upOff.foot.y)), upHalfVis=\(Int(upHalf.vis.y)), upHalfEar=\(Int(upHalf.foot.y + 38)), dnVis=\(Int(downOff.vis.y)), lVis=\(Int(leftOff.vis.x)), rVis=\(Int(rightOff.vis.x)), step1=\(String(format: "%.1f", firstFrameStep)), maxS=\(String(format: "%.1f", maxFrameStep)), dist=\(String(format: "%.1f", finalDist)), rev=\(reverseOk))"
+            )
+        }
+
+        // 126. 长按推毛线球爪尖贴球零分离（1.0x 与 0.5x 四向推进 + 高速拐弯折返 + 松手平滑恢复）
+        do {
+            func maxPawYarnGap(scale: Float) -> (maxGap: Float, releaseFinite: Bool) {
+                let f = Follower()
+                var yarn = CGPoint(x: 600, y: 500)
+                f.reset(at: yarn, scale: scale)
+                let sinE = max(0.25, CatMath.sinElev)
+                let dirs: [(CGFloat, CGFloat)] = [(16, 0), (0, 12), (-16, 0), (0, -12), (24, 14)]
+                var worstGap: Float = 0
+                for (dx, dy) in dirs {
+                    for _ in 0..<25 {
+                        yarn.x += dx
+                        yarn.y += dy
+                        f.step(dt: 0.016, sample: MouseSample(position: yarn, leftHeld: true), scale: scale, typingAvoidance: .off, yarnBusy: true, grabbedYarnPos: yarn)
+                        let pawX = f.catPos.x + CGFloat(sin(f.heading) * Follower.reach * scale)
+                        let pawY = f.catPos.y - CGFloat(cos(f.heading) * Follower.reach * sinE * scale)
+                        let gap = Float(hypot(pawX - yarn.x, pawY - yarn.y))
+                        worstGap = max(worstGap, gap)
+                    }
+                }
+                // 松手抛球后回归常规跟随，确保无 NaN / 无异常跳变
+                for _ in 0..<20 {
+                    f.step(dt: 0.016, sample: MouseSample(position: yarn, leftHeld: false), scale: scale, typingAvoidance: .off)
+                }
+                return (worstGap, f.catPos.x.isFinite && f.catPos.y.isFinite)
+            }
+            let g100 = maxPawYarnGap(scale: 1.0)
+            let g50 = maxPawYarnGap(scale: 0.5)
+            let okPush = g100.maxGap <= 24.0 && g50.maxGap <= 24.0 && g100.releaseFinite && g50.releaseFinite
+            check(okPush, "长按推毛线球爪尖贴球零分离通过 (gap100=\(String(format: "%.1f", g100.maxGap))pt, gap50=\(String(format: "%.1f", g50.maxGap))pt, fin=\(g100.releaseFinite && g50.releaseFinite))")
+        }
+
+        // 128. IdleTimerLimits 常量一致性 + SoundEngine.applyConfig(idlePlaySoundEnabled:) 同步核验
+        do {
+            let limitsOk = Preferences.minIdleActionDelay == IdleTimerLimits.minActionDelay
+                && Preferences.maxIdleActionDelay == IdleTimerLimits.maxActionDelay
+                && Preferences.minSleepGapAfterAction == IdleTimerLimits.minSleepGapAfterAction
+                && Preferences.maxIdleSleepDelay == IdleTimerLimits.maxSleepDelay
+                && Preferences.defaultIdleActionDelay == IdleTimerLimits.defaultActionDelay
+                && Preferences.defaultIdleSleepDelay == IdleTimerLimits.defaultSleepDelay
+            let se128 = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: false, volume: 0.5, idlePlaySoundEnabled: false))
+            se128.applyConfig(enabled: true, volume: 0.7, idlePlaySoundEnabled: true)
+            let onOk = se128.isIdlePlaySoundEnabledForTest
+            se128.applyConfig(enabled: true, volume: 0.7, idlePlaySoundEnabled: false)
+            let offOk = !se128.isIdlePlaySoundEnabledForTest
+            se128.stopAll(wait: true)
+            check(limitsOk && onOk && offOk, "IdleTimerLimits 下沉一致且 SoundEngine 挂机音效配置同步通过 (limits=\(limitsOk), on=\(onOk), off=\(offOk))")
+        }
+
+        // 129. 长按推毛线球高速零超调/零穿模（匀速 20pt/帧与猛甩 60pt/帧）
+        do {
+            func measurePushOvershoot(stepX: CGFloat, frames: Int) -> (maxAhead: Float, maxCatMove: Float, finite: Bool) {
+                let f = Follower()
+                var yarn = CGPoint(x: 400, y: 500)
+                f.reset(at: yarn, scale: 1.0)
+                // 先沿 +X 稳态预热推动 50 帧，确保 followDir 与转向弹簧完全对齐推进方向后再测超调量
+                for _ in 0..<50 {
+                    yarn.x += 12
+                    f.step(dt: 0.016, sample: MouseSample(position: yarn, leftHeld: true), scale: 1.0, typingAvoidance: .off, yarnBusy: true, grabbedYarnPos: yarn)
+                }
+                var worstAhead: Float = -.greatestFiniteMagnitude
+                var worstCatStep: Float = 0
+                for _ in 0..<frames {
+                    let prevCat = f.catPos
+                    yarn.x += stepX
+                    f.step(dt: 0.016, sample: MouseSample(position: yarn, leftHeld: true), scale: 1.0, typingAvoidance: .off, yarnBusy: true, grabbedYarnPos: yarn)
+                    let catStep = Float(hypot(f.catPos.x - prevCat.x, f.catPos.y - prevCat.y))
+                    worstCatStep = max(worstCatStep, catStep)
+                    // 沿 +X 推动时猫中心若越过理想接触位前方过多即视为超调穿模
+                    let expectedCatX = yarn.x - CGFloat(sin(f.heading) * Follower.yarnPushContactDist)
+                    worstAhead = max(worstAhead, Float(f.catPos.x - expectedCatX))
+                }
+                return (worstAhead, worstCatStep, f.catPos.x.isFinite && f.catPos.y.isFinite)
+            }
+            let steady20 = measurePushOvershoot(stepX: 20, frames: 20)
+            let flick60 = measurePushOvershoot(stepX: 60, frames: 10)
+            // 刚体随球平动后，稳态下应严格零超调（<=0.5pt）、猫步长与球位移严格 1:1 且无速度相关漂移
+            let pushExactOk = steady20.maxAhead <= 0.5 && steady20.maxCatMove <= 20.5
+                && flick60.maxAhead <= 0.5 && flick60.maxCatMove <= 60.5
+                && abs(flick60.maxAhead - steady20.maxAhead) <= 0.1
+                && steady20.finite && flick60.finite
+            check(
+                pushExactOk,
+                "推毛线球刚体同步零超调零穿模通过 (a20=\(String(format: "%.2f", steady20.maxAhead)), s20=\(String(format: "%.1f", steady20.maxCatMove)), a60=\(String(format: "%.2f", flick60.maxAhead)), s60=\(String(format: "%.1f", flick60.maxCatMove)))"
+            )
+        }
+
+        // 132. 50% 缩放屏幕空间各向同性高速跟随（向上 5000pt/s & 斜向 3900pt/s）+ 120Hz/90Hz 拍频零急刹抽搐
+        do {
+            func runLagTest(dx: CGFloat, dy: CGFloat, dt: Double, frames: Int) -> (maxLag: Float, endLag: Float) {
+                let f = Follower()
+                var ptr = CGPoint(x: 500, y: 500)
+                f.reset(at: ptr, scale: 0.5)
+                var maxLag: Float = 0
+                var endLag: Float = 0
+                let len = hypot(dx, dy)
+                let dirX = Float(dx / max(0.001, len))
+                let dirY = Float(dy / max(0.001, len))
+                for _ in 0..<frames {
+                    ptr.x += dx
+                    ptr.y += dy
+                    f.step(dt: dt, sample: MouseSample(position: ptr), scale: 0.5, typingAvoidance: .off)
+                    let goal = Follower.computeVisualFollowFootGoal(pointer: ptr, dirScreenX: dirX, dirScreenY: dirY, effScale: 0.5)
+                    let lag = Float(hypot(f.catPos.x - goal.x, f.catPos.y - goal.y))
+                    maxLag = max(maxLag, lag)
+                    endLag = lag
+                }
+                return (maxLag, endLag)
+            }
+            let up5k = runLagTest(dx: 0, dy: CGFloat(5000.0 / 60.0), dt: 1.0 / 60.0, frames: 24)
+            let diag39 = runLagTest(dx: 50, dy: 42, dt: 1.0 / 60.0, frames: 24)
+
+            // 120Hz + 90Hz 拍频（每 4 帧 1 空帧，等效 2250pt/s）步长平滑无骤停闪烁
+            let fBeat = Follower()
+            var bp = CGPoint(x: 500, y: 500)
+            fBeat.reset(at: bp, scale: 0.5)
+            var midSteps: [Float] = []
+            for i in 0..<36 {
+                let prev = fBeat.catPos
+                if i % 4 != 3 { bp.x += 25.0 }
+                fBeat.step(dt: 1.0 / 120.0, sample: MouseSample(position: bp), scale: 0.5, typingAvoidance: .off)
+                if i >= 12 && i < 28 {
+                    midSteps.append(Float(hypot(fBeat.catPos.x - prev.x, fBeat.catPos.y - prev.y)))
+                }
+            }
+            let minS = midSteps.min() ?? 0
+            let maxS = midSteps.max() ?? 0
+            let ratio = maxS / max(0.01, minS)
+            let ok = up5k.maxLag <= 100.0 && up5k.endLag <= 25.0
+                && diag39.maxLag <= 100.0 && diag39.endLag <= 25.0
+                && ratio <= 1.6
+            check(
+                ok,
+                "50% 各向同性高速跟随与 120Hz 拍频丝滑无顿挫通过 (upMax=\(Int(up5k.maxLag))pt, upEnd=\(Int(up5k.endLag))pt, dMax=\(Int(diag39.maxLag))pt, dEnd=\(Int(diag39.endLag))pt, beatRatio=\(String(format: "%.2f", ratio))x)"
+            )
+        }
+
+        // 133. OverlayCoordinator.resolveDisplayLinkDt 硬件 VSync 时间戳过滤验证
+        do {
+            let firstNil = OverlayCoordinator.resolveDisplayLinkDt(currentTimestamp: 10.0, previousTimestamp: 0, nominalHz: 120) == nil
+            let normal120 = OverlayCoordinator.resolveDisplayLinkDt(currentTimestamp: 10.00833, previousTimestamp: 10.0, nominalHz: 120) ?? 0
+            let tooShort = OverlayCoordinator.resolveDisplayLinkDt(currentTimestamp: 10.0005, previousTimestamp: 10.0, nominalHz: 120) ?? 0
+            let tooLong = OverlayCoordinator.resolveDisplayLinkDt(currentTimestamp: 10.5, previousTimestamp: 10.0, nominalHz: 120) ?? 0
+            let dtOk = firstNil
+                && abs(normal120 - 0.00833) < 1e-5
+                && abs(tooShort - (1.0 / 120.0)) < 1e-5
+                && abs(tooLong - (1.0 / 120.0)) < 1e-5
+            check(dtOk, "CADisplayLink 硬件 VSync dt 过滤防 16x 速度尖峰通过 (norm=\(String(format: "%.5f", normal120)), short=\(String(format: "%.5f", tooShort)), long=\(String(format: "%.5f", tooLong)))")
+        }
+
+        // 134. resolveFirstDisplayLinkDt 首帧下界保护 + 2 槽 RenderSlotPool 防 nextDrawable 争抢校验
+        do {
+            let fClampLow = OverlayCoordinator.resolveFirstDisplayLinkDt(now: 10.001, lastTime: 10.0, nominalHz: 120)
+            let fNormal = OverlayCoordinator.resolveFirstDisplayLinkDt(now: 10.012, lastTime: 10.0, nominalHz: 120)
+            let fClampHigh = OverlayCoordinator.resolveFirstDisplayLinkDt(now: 10.5, lastTime: 10.0, nominalHz: 120)
+            let fNoLast = OverlayCoordinator.resolveFirstDisplayLinkDt(now: 10.0, lastTime: 0, nominalHz: 120)
+            let dtFirstOk = abs(fClampLow - (1.0 / 240.0)) < 1e-5
+                && abs(fNormal - 0.012) < 1e-5
+                && abs(fClampHigh - 0.05) < 1e-5
+                && abs(fNoLast - (1.0 / 120.0)) < 1e-5
+
+            let pool2 = RenderSlotPool(count: 2)
+            let s0 = pool2.tryAcquire()
+            let s1 = pool2.tryAcquire()
+            let s2 = pool2.tryAcquire()
+            let slotOk = (s0 != nil && s1 != nil && s2 == nil)
+            if let a = s0 { pool2.release(a) }
+            if let b = s1 { pool2.release(b) }
+            check(dtFirstOk && slotOk && pool2.isAllFree, "首帧 dt 下界保护与 2 槽防争抢校验通过 (low=\(String(format: "%.5f", fClampLow)), norm=\(String(format: "%.5f", fNormal)), high=\(String(format: "%.3f", fClampHigh)), slot2=\(slotOk))")
+        }
+
+        // 135. YarnPanel 120Hz 长按推球逐帧 deferPlacement 同帧原子落位且重绘维持 60Hz 节流
+        do {
+            let t135Bounds = [(frame: CGRect(x: 0, y: 0, width: 1600, height: 1000), visibleFrame: CGRect(x: 0, y: 0, width: 1600, height: 1000))]
+            let yp135 = YarnPanel()
+            yp135.spawn(at: CGPoint(x: 400, y: 400), scale: 1.0, screenScale: 2.0)
+            yp135.physics.grabbed = true
+            let startRenders = yp135.renderCountForTest
+            var allDeferredAndExact = true
+            for i in 1...12 {
+                let ptr = CGPoint(x: 400.0 + CGFloat(i) * 10.0, y: 400.0)
+                let originBefore = yp135.windowOriginForTest
+                yp135.step(
+                    dt: 1.0 / 120.0,
+                    pointer: ptr,
+                    leftHeld: true,
+                    scale: 1.0,
+                    screenScale: 2.0,
+                    catPos: CGPoint(x: ptr.x - 40.0, y: 400.0),
+                    catWindowNumber: 0,
+                    screenBounds: t135Bounds,
+                    deferDepthOrder: true,
+                    deferPlacement: true
+                )
+                let stayedBeforeCommit = (yp135.windowOriginForTest == originBefore) && yp135.hasPendingPlacementForTest
+                yp135.commitPendingPlacement()
+                let centerAfter = yp135.windowOriginForTest.x + yp135.panelSizeForTest * 0.5
+                let synced = !yp135.hasPendingPlacementForTest && abs(centerAfter - yp135.physics.center.x) <= 0.6
+                if !stayedBeforeCommit || !synced {
+                    allDeferredAndExact = false
+                }
+            }
+            let drawnCount = yp135.renderCountForTest - startRenders
+            yp135.dismiss()
+            let drawThrottled60 = (5...7).contains(drawnCount)
+            check(allDeferredAndExact && drawThrottled60, "YarnPanel 120Hz 推球同帧原子落位与 60Hz 重绘节流通过 (sync=\(allDeferredAndExact), draws=\(drawnCount))")
+        }
+
+        // 136. SettingsWindowController 外观页在 .play 态切换物种后徽章保留专属玩具名不被覆写
+        do {
+            let s136 = "local.catcursor.t136"
+            if let d136 = makeIsolatedDefaults(s136) {
+                let p136 = Preferences(defaults: d136)
+                let se136 = SoundEngine(initialConfig: AudioSettingsSnapshot(soundEnabled: false, volume: 0.5))
+                let sc136 = SettingsWindowController(preferences: p136, soundEngine: se136)
+                sc136.selectedPreviewClip = .play
+                sc136.applyCoat(.black)
+                let catBadge = sc136.previewBadgeTextForTest ?? ""
+                sc136.applyCoat(.dog)
+                let dogBadge = sc136.previewBadgeTextForTest ?? ""
+                sc136.applyCoat(.rabbit)
+                let rabBadge = sc136.previewBadgeTextForTest ?? ""
+                let ok136 = catBadge.contains("发条老鼠") && !catBadge.contains("Play")
+                    && dogBadge.contains("小网球") && !dogBadge.contains("Play")
+                    && rabBadge.contains("蹦跳胡萝卜") && !rabBadge.contains("Play")
+                se136.stopAll(wait: true)
+                d136.removePersistentDomain(forName: s136)
+                check(ok136, "外观页自主玩耍切换物种保留专属玩具名通过 (cat=\(catBadge), dog=\(dogBadge), rab=\(rabBadge))")
+            } else {
+                check(false, "无法创建 t136 测试 UserDefaults suite")
+            }
+        }
+
+        // 137. OverlayCoordinator.resolveTargetHz 伸懒腰封顶 60Hz、运动 120Hz、深睡 5Hz
+        do {
+            let stretchHz = OverlayCoordinator.resolveTargetHz(active: false, typingFading: false, playingToy: false, stretching: true, hasFX: false, state: .stretch, sleepAge: 0, maxHz: 120)
+            let activeHz = OverlayCoordinator.resolveTargetHz(active: true, typingFading: false, playingToy: false, stretching: false, hasFX: false, state: .run, sleepAge: 0, maxHz: 120)
+            let deepSleepHz = OverlayCoordinator.resolveTargetHz(active: false, typingFading: false, playingToy: false, stretching: false, hasFX: false, state: .sleep, sleepAge: 35, maxHz: 120)
+            let lightSleepHz = OverlayCoordinator.resolveTargetHz(active: false, typingFading: false, playingToy: false, stretching: false, hasFX: false, state: .sleep, sleepAge: 5, maxHz: 120)
+            let hzOk = (stretchHz == 60) && (activeHz == 120) && (deepSleepHz == 5) && (lightSleepHz == 10)
+            check(hzOk, "帧率档位决策（伸懒腰60Hz/运动120Hz/浅睡10Hz/深睡5Hz）通过 (stretch=\(Int(stretchHz)), active=\(Int(activeHz)), sleep=\(Int(deepSleepHz)))")
         }
 
         SoundEngine.shared.stopAll(wait: true)

@@ -88,7 +88,7 @@ final class PreviewActionSequencer {
         case .run: return "快速甩动鼠标或眩晕起身后远距追回时，四腿疾驰奔跑"
         case .sit: return "鼠标静止超过 1.0 秒时，自动端坐下来休息"
         case .loading: return "启动其他应用且系统处于加载忙碌状态时触发"
-        case .lieDown: return "端坐静止满 26 秒（或有桌面毛线球时 8.5 秒）后，自动蜷缩趴下准备入睡"
+        case .lieDown: return "端坐静止达到设定的入睡时长后，自动柔和收起玩具并蜷缩趴下准备入睡"
         case .sleep: return "趴下后进入闭眼沉睡，飘起 Z z 并在前 14 秒播放对应睡眠音"
         case .wake: return "趴下或沉睡时，移动鼠标超过 5pt 或点击即可唤醒起身"
         case .pawLeft: return "点击鼠标左键（或触控板轻点）时，挥动左爪快速拍击"
@@ -97,8 +97,8 @@ final class PreviewActionSequencer {
         case .spinFall: return "剧烈往复摇晃鼠标触发原地转圈仰摔并头顶冒金星"
         case .purr360: return "轻柔往复晃动鼠标触发开心转圈、呼噜波纹与爱心"
         case .drag: return "长按鼠标左键并拖拽时，双前爪抵住拉扯并交替迈动后腿"
-        case .stretch: return "端坐静止约 4.2 秒后，自动弓背闭眼舒展伸懒腰"
-        case .play: return "端坐静止约 4.2 秒后，自动掏出物种专属玩具玩耍一轮（一动鼠标或按键即收起）"
+        case .stretch: return "端坐静止达到设定的互动时长后，先弓背闭眼舒展伸懒腰"
+        case .play: return "伸懒腰后紧接着自动掏出物种专属玩具玩耍（一动鼠标即收起）"
         case .meow: return "调节系统音量变化时，抬头张嘴冒出 MEOW! 气泡并喵叫"
         case .roll: return "滑动鼠标滚轮或触控板双指滚动时，团成一球随方向翻滚"
         }
@@ -419,7 +419,7 @@ final class CatPreviewMetalView: NSView {
                 }
                 lastFXClip = clip
                 lastFXClipTime = ct
-                fxSim.step(dt: dtF, theme: elementFX, state: clip, speed: fakeSpeed, deltaScreenPt: fakeDelta, effScale: 1.15, typingHidden: false, typingSteppedAside: false)
+                fxSim.step(dt: dtF, theme: elementFX, state: clip, speed: fakeSpeed, deltaScreenPt: fakeDelta, effScale: 1.15, typingDimmed: false)
             } else if fxSim.hasActiveParticles {
                 fxSim.clear()
             }
